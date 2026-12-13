@@ -1,13 +1,13 @@
 # Processor and pipeline contract
 
-Status: proposed for EW-PR02. Intended Go interfaces, not current symbols.
+Status: PR02 processor port, immutable registry, and reference processor subset accepted and implemented on `feature/ew-pr02-domain` (`internal/application`, `internal/processor/passthrough`, `internal/processor/transform`). Pipeline config/schema persistence and runtime activation remain proposed for PR03–PR05.
 
 A processor is a trusted compiled implementation, registered by `(id, version)` and selected by a named approved pipeline. Runtime owns IDs, retries, persistence, routing, security and telemetry; processor returns business data, not an arbitrary destination or transport response. One processor per pipeline; no DAG, external I/O, scripts or dynamic library loading in MVP.
 
 ```go
-// Illustrative, confirm exact types in PR02.
+// Implemented in internal/application/processor.go (EW-PR02).
 type Processor interface {
-    Process(ctx context.Context, in ProcessInput) (ProcessResult, error)
+    Process(ctx context.Context, input ProcessInput) (ProcessResult, error)
 }
 ```
 Input: immutable job identity/context, validated JSON payload, restricted metadata and pinned config. Output: JSON business data and explicitly allowed metadata; validated against pinned output schema before event creation. Never overwrite runtime-owned event ID, source, principal, revision, correlation or timestamps. `json.RawMessage` is a candidate at the boundary; copy byte slices/maps to prevent aliasing, use typed domain values within business code. Preserve numeric semantics (avoid accidental float64 precision loss); define semantic vs byte-preservation policy.

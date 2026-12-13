@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_baseline": "9768873f12d538ebc92db9f4509efc121a4a0595",
-  "note": "Source baseline remains Foundation; DOC01 tooling and DESIGN01/DOC02 documents do not change runtime. Actual paths present; planned paths not existence assertions. HTTP health only. Symbols are navigation hints, verify source.",
+  "source_baseline": "c2b73278380bd1460a2be6e1cb8f6bd828664d34",
+  "note": "EW-PR02 candidate on feature/ew-pr02-domain based on master c2b73278380bd1460a2be6e1cb8f6bd828664d34. Adds pure domain, processor port/registry, passthrough/transform processors, and architecture conformance tests. Runtime HTTP server remains health-only; no business API, DB, Kafka, or worker runtime.",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -26,12 +26,15 @@
         "internal/bootstrap/server.go"
       ],
       "test_paths": [
-        "internal/bootstrap/server_test.go"
+        "internal/bootstrap/server_test.go",
+        "internal/bootstrap/processor_registry_test.go"
       ],
       "symbols": [
         "Run",
         "TestBindConflict",
-        "TestShutdown"
+        "TestShutdown",
+        "TestBootstrapProcessorCompositionAndExtension",
+        "TestBootstrapProcessorPortSubstitution"
       ],
       "target_paths": [],
       "contract": "docs/agent/code-navigation.md",
@@ -117,13 +120,33 @@
     },
     {
       "id": "CMP-DOMAIN",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/domain"
+      "status": "implemented",
+      "actual_paths": [
+        "internal/domain/errors.go",
+        "internal/domain/identity.go",
+        "internal/domain/state.go"
       ],
+      "test_paths": [
+        "internal/domain/domain_test.go"
+      ],
+      "symbols": [
+        "JobID",
+        "EventID",
+        "PipelineID",
+        "PipelineRevision",
+        "ProcessorID",
+        "ProcessorVersion",
+        "ProcessorKey",
+        "PipelineRef",
+        "JobState",
+        "TimelineMilestone",
+        "ValidateJobTransition",
+        "JobLifecycle",
+        "PublicationState",
+        "ValidatePublicationTransition",
+        "PublicationLifecycle"
+      ],
+      "target_paths": [],
       "contract": "docs/contracts/job-persistence.md",
       "requirements": [
         "R-02",
@@ -132,13 +155,29 @@
     },
     {
       "id": "CMP-APP",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/application"
+      "status": "implemented",
+      "actual_paths": [
+        "internal/application/errors.go",
+        "internal/application/jsonobject.go",
+        "internal/application/processor.go",
+        "internal/application/registry.go"
       ],
+      "test_paths": [
+        "internal/application/application_test.go",
+        "internal/archtest/dependency_test.go"
+      ],
+      "symbols": [
+        "Processor",
+        "ProcessInput",
+        "NewProcessInput",
+        "ProcessResult",
+        "NewProcessResult",
+        "ValidateJSONObject",
+        "ProcessorRegistration",
+        "ProcessorRegistry",
+        "NewProcessorRegistry"
+      ],
+      "target_paths": [],
       "contract": "docs/architecture/component-design.md",
       "requirements": [
         "R-02",
@@ -148,15 +187,24 @@
     },
     {
       "id": "CMP-PROC",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/processor",
-        "internal/processor/passthrough",
-        "internal/processor/transform"
+      "status": "implemented",
+      "actual_paths": [
+        "internal/processor/passthrough/processor.go",
+        "internal/processor/transform/processor.go"
       ],
+      "test_paths": [
+        "internal/processor/passthrough/processor_test.go",
+        "internal/processor/transform/processor_test.go"
+      ],
+      "symbols": [
+        "passthrough.New",
+        "passthrough.Key",
+        "passthrough.Processor",
+        "transform.New",
+        "transform.Key",
+        "transform.Processor"
+      ],
+      "target_paths": [],
       "contract": "docs/contracts/processor-pipeline.md",
       "requirements": [
         "R-02"
