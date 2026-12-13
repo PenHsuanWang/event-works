@@ -1,0 +1,21 @@
+{
+  "event_id": "demo-event-01",
+  "event_type": "data.processed",
+  "schema_version": "1.0",
+  "source": "event-works",
+  "timestamp": "2026-12-14T00:00:00Z",
+  "correlation_id": "demo-correlation",
+  "job_id": "demo-job-01",
+  "pipeline": {
+    "name": "default-transform",
+    "revision": "1"
+  },
+  "processor": {
+    "name": "transform",
+    "version": "1.0.0"
+  },
+  "data": {
+    "entity_id": "demo-01",
+    "processed_value": 9007199254740993
+  }
+}

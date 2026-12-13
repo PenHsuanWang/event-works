@@ -1,6 +1,6 @@
 # EventWorks documentation index
 
-Baseline EW-DOC01, 2026-12-14. English is the canonical engineering language to avoid maintaining duplicated translations. Start at [AGENTS.md](../AGENTS.md) and [task router](agent/task-router.md) for coding; read this catalog for navigation only.
+Baseline EW-DOC01 merged; EW-DESIGN01 candidate extension, 2026-12-14. English is the canonical engineering language to avoid maintaining duplicated translations. Start at [AGENTS.md](../AGENTS.md) and [task router](agent/task-router.md) for coding; read this catalog for navigation only.
 
 | Knowledge | Canonical document | Status/role |
 |---|---|---|
@@ -22,7 +22,7 @@ Baseline EW-DOC01, 2026-12-14. English is the canonical engineering language to 
 | Decisions | [ADR index](adr/README.md) | selected vs proposed |
 | Delivery sequence | [Roadmap](roadmap.md) | work packages / gates |
 | First package | [EW-PR01](ew-pr01.md) | qualification pending |
-| Documentation package | [EW-DOC01](engineering/work-packages/ew-doc01.md) | proposed, review before merge |
+| Documentation package | [EW-DOC01](engineering/work-packages/ew-doc01.md) | merged PR #2; basic CI passed |
 | Next package | [EW-PR02](engineering/work-packages/ew-pr02.md) | proposed, not started |
 | Development workflow | [Engineering guide](engineering/development.md) | process |
 | Verification | [Evidence](verification.md), [Verification map](agent/verification-map.md) | actual vs planned |
@@ -36,3 +36,8 @@ Baseline EW-DOC01, 2026-12-14. English is the canonical engineering language to 
 | Shared skills | [Skill catalog](agent/skills.md) | portable procedures |
 
 Authority: constitution/accepted ADR for intent; active contracts and current source/tests for behavior; evidence tied to commit/environment; work packages define authorized changes. Unresolved mismatch is drift, not a license to rewrite. Target documents never assert that future capabilities exist. For historical initial scaffold report see [foundation evidence history](history/foundation-pre-push.md).
+
+## Detailed software design (EW-DESIGN01)
+[Design index](design/README.md) links module implementation specifications, transaction protocols, execution, Kafka integration, configuration/bounds, operations, deployment, QA, review-only OpenAPI/schema fixtures and decision gates. [Roadmap](roadmap.md) links individual coding packets PR02–08. Read only the relevant section(s), not the entire design by default. Candidate ADRs 006–008 require review; active source and contracts remain Foundation. EW-DOC01 was merged as PR #2, basic CI passed; earlier proposed labels above describe the original design package, not remote status.
+
+Review work package: [EW-DESIGN01](engineering/work-packages/ew-design01.md).

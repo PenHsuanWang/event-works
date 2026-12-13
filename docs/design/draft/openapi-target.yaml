@@ -1,0 +1,1220 @@
+openapi: 3.1.0
+info:
+  title: EventWorks TARGET — review only
+  version: 0.1.0-design
+  description: Proposed target, not implemented API. See canonical HTTP contract and
+    work packages.
+security:
+- bearerAuth: []
+paths:
+  /api/v1/jobs:
+    post:
+      operationId: submitJob
+      description: New durable admission 202; exact-body same-key replay 200. Business
+        routes off until PR05.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[!-~]+$
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobRequest'
+      responses:
+        '202':
+          description: Accepted operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+              description: Canonical job status URL
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Payload too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: Unsupported media type
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Schema violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Capacity exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '200':
+          description: Existing durable job; identical key and body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+              description: Canonical job status URL
+    get:
+      operationId: listJobs
+      description: Authorized keyset page.
+      parameters:
+      - &id001
+        name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 50
+      - &id002
+        name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 1024
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: &id005
+          - ACCEPTED
+          - PROCESSING
+          - PROCESS_RETRYING
+          - PROCESSING_FAILED
+          - PUBLISH_PENDING
+          - PUBLISH_RETRYING
+          - PUBLISH_FAILED
+          - COMPLETED
+      - name: pipeline
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 128
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobPage'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/jobs/{id}:
+    get:
+      operationId: getJob
+      description: Authorized status snapshot.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/jobs/{id}/input:
+    get:
+      operationId: getInput
+      description: Restricted retained input.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payload'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Authorized resource payload expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/jobs/{id}/result:
+    get:
+      operationId: getResult
+      description: Restricted processed result.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payload'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Authorized resource payload expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/jobs/{id}/events:
+    get:
+      operationId: listJobEvents
+      description: Paginated job history.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      - *id001
+      - *id002
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TimelinePage'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/jobs/{id}/retry:
+    post:
+      operationId: retryProcessing
+      description: Only eligible PROCESSING_FAILED; audited.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetryRequest'
+      responses:
+        '202':
+          description: Accepted operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Capacity exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/pipelines:
+    get:
+      operationId: listPipelines
+      description: Authorized configured pipelines.
+      parameters: &id003
+      - *id001
+      - *id002
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PipelinePage'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/publications:
+    get:
+      operationId: listPublications
+      description: Authorized keyset page.
+      parameters: *id003
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicationPage'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/publications/{id}:
+    get:
+      operationId: getPublication
+      description: Receipt metadata.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Publication'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/publications/{id}/retry:
+    post:
+      operationId: retryPublication
+      description: Only eligible FAILED; immutable record requeue.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetryRequest'
+      responses:
+        '202':
+          description: Accepted operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Capacity exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/overview:
+    get:
+      operationId: getOverview
+      description: Bounded aggregates.
+      parameters: []
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Overview'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /api/v1/runtime/status:
+    get:
+      operationId: getRuntimeStatus
+      description: Restricted runtime observations.
+      parameters: []
+      responses:
+        '200':
+          description: Authorized result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Runtime'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            WWW-Authenticate:
+              description: Bearer authentication challenge
+              schema:
+                type: string
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found or not visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Durable dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+  /healthz:
+    get:
+      operationId: getHealth
+      responses:
+        '200':
+          description: Process HTTP endpoint is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    const: ok
+      security: []
+    head:
+      operationId: headHealth
+      responses:
+        '200':
+          description: Process HTTP endpoint is alive (no body)
+      security: []
+  /readyz:
+    get:
+      operationId: getReadiness
+      responses:
+        '200':
+          description: Foundation HTTP runtime is ready (not business readiness)
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    const: ready
+        '503':
+          description: Runtime is stopping or not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    const: not_ready
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+      security: []
+    head:
+      operationId: headReadiness
+      responses:
+        '200':
+          description: Foundation runtime is ready (no body)
+        '503':
+          description: Runtime is not ready (no body)
+          headers:
+            Retry-After:
+              description: Delay before retry when meaningful
+              schema:
+                type: string
+      security: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    Error:
+      type: object
+      required:
+      - code
+      - message
+      - correlation_id
+      properties:
+        code: &id004
+          type: string
+          minLength: 1
+          maxLength: 128
+        message:
+          type: string
+          maxLength: 512
+        correlation_id: *id004
+      additionalProperties: false
+    Job:
+      type: object
+      required:
+      - job_id
+      - status
+      - status_url
+      properties:
+        job_id: *id004
+        status: &id008
+          type: string
+          enum: *id005
+        status_url:
+          type: string
+        pipeline: *id004
+        revision: *id004
+        correlation_id: *id004
+        created_at: &id006
+          type: string
+          format: date-time
+        updated_at: *id006
+        processing_attempts: &id007
+          type: integer
+          minimum: 0
+        publication_attempts: *id007
+        failure_code:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    Publication:
+      type: object
+      required:
+      - event_id
+      - job_id
+      - status
+      - attempts
+      properties:
+        event_id: *id004
+        job_id: *id004
+        status:
+          type: string
+          enum:
+          - PENDING
+          - SENDING
+          - RETRYING
+          - FAILED
+          - ACKED
+        attempts: *id007
+        topic: *id004
+        partition:
+          type: integer
+          minimum: 0
+        offset:
+          type: integer
+          minimum: 0
+        ack_at: *id006
+        failure_code:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    JobPage:
+      type: object
+      required:
+      - items
+      - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Job'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    PublicationPage:
+      type: object
+      required:
+      - items
+      - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Publication'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    JobRequest:
+      type: object
+      required:
+      - pipeline
+      - payload
+      properties:
+        pipeline: *id004
+        payload:
+          type: object
+        metadata:
+          type: object
+          required: []
+          properties:
+            correlation_id:
+              type: string
+              pattern: ^[A-Za-z0-9._:-]{1,128}$
+          additionalProperties: false
+      additionalProperties: false
+    RetryRequest:
+      type: object
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 256
+      additionalProperties: false
+    RetryResponse:
+      type: object
+      required:
+      - job_id
+      - status
+      - audit_id
+      properties:
+        job_id: *id004
+        status: *id008
+        audit_id: *id004
+      additionalProperties: false
+    Payload:
+      type: object
+    TimelineEntry:
+      type: object
+      required:
+      - transition
+      - at
+      properties:
+        transition: *id004
+        at: *id006
+        reason:
+          type: string
+        attempt: *id007
+      additionalProperties: false
+    TimelinePage:
+      type: object
+      required:
+      - items
+      - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TimelineEntry'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    Pipeline:
+      type: object
+      required:
+      - name
+      - revision
+      - processor
+      - version
+      - enabled
+      properties:
+        name: *id004
+        revision: *id004
+        processor: *id004
+        version: *id004
+        enabled:
+          type: boolean
+      additionalProperties: false
+    PipelinePage:
+      type: object
+      required:
+      - items
+      - next_cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Pipeline'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      additionalProperties: false
+    Overview:
+      type: object
+      required:
+      - observed_at
+      - accepted
+      - completed
+      - failed
+      - backlog
+      properties:
+        observed_at: *id006
+        accepted: *id007
+        completed: *id007
+        failed: *id007
+        backlog: *id007
+      additionalProperties: false
+    Runtime:
+      type: object
+      required:
+      - observed_at
+      - version
+      - ready
+      properties:
+        observed_at: *id006
+        version: *id004
+        ready:
+          type: boolean
+        active_workers: *id007
+        active_publishers: *id007
+      additionalProperties: false

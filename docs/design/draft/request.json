@@ -1,0 +1,10 @@
+{
+  "pipeline": "default-transform",
+  "payload": {
+    "entity_id": "demo-01",
+    "value": 9007199254740993
+  },
+  "metadata": {
+    "correlation_id": "demo-correlation"
+  }
+}

@@ -12,6 +12,8 @@ Commands below are current only when explicitly marked available. Planned tests 
 | R-07/08 / US-04/09 | authorized query, redaction, bounded labels, trace propagation, health policy | planned PR06 |
 | R-09/11 / US-10 | non-root/TLS/secret/network, live drain, restart/replicas, load/soak, external service fault tests | planned PR07 |
 | R-10 / US-11 | UI states, permissions, real contract and reconnect | deferred PR08 |
-| R-12 / US-12 | `go run ./tools/doccheck`, `go test ./tools/doccheck`, agent route/usage study | EW-DOC01 tool proposed; actual agent runs pending |
+| R-12 / US-12 | `go run ./tools/doccheck`, `go test ./tools/doccheck`, agent route/usage study | doccheck implemented; actual agent runs pending |
 
 Do not fabricate exact future test names. Add tests with actual file names and links when implemented. For local fast feedback use targeted `go test` in actual package; `make check` includes format, vet, unit and binary build; `make race` separate. CI `go-check` runs pinned version and tidy. Extended qualification manual race/container; no real services in foundation. Fault tests need isolated test data/infra, no company production systems. Record toolchain, commit, commands, status, output summary, skips, artifact path/URL. Scope runtime performance metrics to reproducible workload.
+
+Detailed candidate test catalog [Q-F01, Q-02–08](../design/qualification.md) maps requirements, fault cases and work packages to acceptance. Those IDs are design cases, not existing tests. PR #2 DOC01 merged; [CI #3](https://github.com/PenHsuanWang/event-works/actions/runs/49139797631) and [CI #4](https://github.com/PenHsuanWang/event-works/actions/runs/49139867413) passed basic checks. Agent auto-load and token measurement still pending.

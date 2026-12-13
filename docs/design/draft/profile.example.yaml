@@ -1,0 +1,44 @@
+# REVIEW ONLY: not consumed by current EventWorks. No real credentials.
+business_enabled: false
+http:
+  addr: "127.0.0.1:8080"
+  max_body_bytes: 262144
+runtime:
+  workers: 4
+  relay_slots: 2
+  claim_batch: 4
+  poll_interval: 250ms
+  lease: 30s
+  renew_interval: 5s
+  processing_timeout: 10s
+  publish_timeout: 10s
+  process_attempts: 3
+  publish_attempts: 5
+  process_deadline: 120s
+  publish_deadline: 600s
+  retry_base: 1s
+  retry_cap: 30s
+  max_active_jobs: 1000
+  max_logical_bytes: 536870912
+  shutdown_timeout: 25s
+postgres:
+  dsn_env: EVENTWORKS_DATABASE_DSN
+  max_connections: 10
+  timeout: 2s
+kafka:
+  bootstrap_servers_env: EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS
+  client_id: eventworks
+  max_event_value_bytes: 262144
+  security_profile: REQUIRED_ENVIRONMENT_DECISION
+  acknowledgements: all
+  idempotent: true
+pipelines:
+  - name: default-transform
+    revision: "1"
+    processor: {name: transform, version: "1.0.0"}
+    input_schema: input-v1.schema.json
+    output_schema: output-v1.schema.json
+    event_type: data.processed
+    topic: demo.processed.v1
+    key_field: entity_id
+retention: REQUIRED_OWNER_DECISION
