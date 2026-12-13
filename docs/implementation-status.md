@@ -8,7 +8,7 @@ Observed `master` at `9768873f12d538ebc92db9f4509efc121a4a0595`, 2026-12-14 (Tai
 | OpenAPI | IMPLEMENTED (health only) | `api/openapi.yaml`; job POST 404 by design |
 | Go module / build / unit tests | IMPLEMENTED, basic PASS | local Go 1.27.5 darwin/arm64 and remote Linux CI #1 |
 | Dockerfile / Compose | CONFIGURED | static non-root/read-only/loopback review; execution not evidenced |
-| Domain, processor, registry | PLANNED | PR02; no paths yet |
+| Domain, processor, registry | IMPLEMENTED (PR02 candidate) | `internal/domain`, `internal/application`, `internal/processor/{passthrough,transform}`, `internal/archtest`; pure Go, no runtime wiring/HTTP jobs |
 | Business REST, auth, schemas | PLANNED | PR03–04; not exposed |
 | PostgreSQL, job worker, lease | PLANNED | PR04 |
 | Kafka publisher, outbox | PLANNED | PR05 |
@@ -25,3 +25,6 @@ Observed `master` at `c010abb3d9ef1f345e1e1316e746d578abeefa4d` (2026-12-14 Taip
 
 ## Post-DESIGN01 / DOC02 source snapshot
 Observed master `366446d363e7f4c5c770a68548c464e1f0de4819` (2026-12-14 Taipei), PR #4 merged; PR #3 and PR #4 basic master CI passed. Both are docs-only and do not add product capabilities. Foundation remains health-only, with the same runtime source and active API; no domain, processor, DB, Kafka or UI implementation. On 2026-12-14, the default branch was verified protected by active ruleset 29426335 (see [GitHub setup](github-setup.md) and [verification](verification.md)); this supersedes the historical unprotected observation. Required CI status checks are not enforced by that ruleset. Foundation live container/drain qualification remains unverified. EW-DOC03 only reorganizes human-facing documentation.
+
+## Post-DOC03 / EW-PR02 candidate snapshot
+Observed master `c2b73278380bd1460a2be6e1cb8f6bd828664d34` (PR #5 merged, post-merge master CI run `49151924901` succeeded). Local Foundation Q-F01 container smoke and idle SIGTERM exit-0 passed on `c2b73278380bd1460a2be6e1cb8f6bd828664d34` (active in-flight drain remains unverified; see [verification](verification.md)). On candidate branch `feature/ew-pr02-domain`, EW-PR02 implements pure domain identities and guarded 8-state job / 5-state publication lifecycles (`internal/domain`), application-owned `Processor` port, strict JSON object validator and immutable versioned `ProcessorRegistry` (`internal/application`), independent reference processors (`internal/processor/passthrough`, `internal/processor/transform`), bootstrap composition/substitution tests (`internal/bootstrap/processor_registry_test.go`), and executable ADR-009 dependency conformance tests (`internal/archtest/dependency_test.go`). No business HTTP endpoints, REST admission, PostgreSQL, Kafka, worker pool, outbox relay, or third-party Go dependencies are added; Foundation health/readiness runtime remains unchanged.

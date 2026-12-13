@@ -1,6 +1,6 @@
 # Engineering roadmap and release gates
 
-Status as of master `366446d363e7f4c5c770a68548c464e1f0de4819`; EW-DESIGN01 and EW-DOC02 documents merged, detailed sequencing still requires review. EW-DOC03 is a documentation candidate; no runtime promotion. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
+Status as of master `c2b73278380bd1460a2be6e1cb8f6bd828664d34` (PR #5 / EW-DOC03 merged, master CI `49151924901` passed); EW-PR02 is an implementation candidate on `feature/ew-pr02-domain`. Detailed PR03+ sequencing still requires review. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
 
 | Work package | Scope | Exit gate | State |
 |---|---|---|---|
@@ -8,8 +8,8 @@ Status as of master `366446d363e7f4c5c770a68548c464e1f0de4819`; EW-DESIGN01 and 
 | EW-DOC01 | Canonical product/design/agent knowledge | structural validation, no runtime edits; tool smoke/token study tracked | merged PR #2; basic CI PASS |
 | EW-DESIGN01 | Detailed contracts, LLD, draft fixtures, coding packets, QA | design review, doccheck, proposed decision gates | merged PR #3; basic master CI PASS; decisions pending |
 | [EW-DOC02](engineering/work-packages/ew-doc02.md) | Modular hexagonal architecture alignment | ADR-009, dependency policy, extension rules, Q-ARCH specs, doccheck | merged PR #4; basic CI PASS |
-| [EW-DOC03](engineering/work-packages/ew-doc03.md) | Human developer onboarding and README | architecture views, as-built quick start, contributor guide, doccheck | review candidate, no runtime edits |
-| [EW-PR02](engineering/work-packages/ew-pr02.md) | Domain, processor interface/registry and reference processors | pure Go invariant/registry/transform tests, dependency boundary | planned |
+| [EW-DOC03](engineering/work-packages/ew-doc03.md) | Human developer onboarding and README | architecture views, as-built quick start, contributor guide, doccheck | merged PR #5; master CI PASS |
+| [EW-PR02](engineering/work-packages/ew-pr02.md) | Domain, processor interface/registry and reference processors | pure Go invariant/registry/transform tests, dependency boundary | candidate on `feature/ew-pr02-domain` (review ready) |
 | [EW-PR03](engineering/work-packages/ew-pr03.md) | REST semantic contract, validation, auth/authorization, idempotency contract | negative/security/contract tests; no public unfinished admission | planned |
 | [EW-PR04](engineering/work-packages/ew-pr04.md) | PostgreSQL migrations, durable admission, worker, leases/fencing, minimum atomic outbox storage (proposed ADR-006) | transaction rollback, restart, concurrent claims, atomic result/outbox; isolated admission semantics | planned |
 | [EW-PR05](engineering/work-packages/ew-pr05.md) | franz-go relay, delivery receipt, integrated explicit business activation | real test broker, outage, ACK/SQL crash window, immutable retry, stable ID, real durable 202 | planned |

@@ -1,6 +1,6 @@
 # Job state, idempotency and persistence
 
-Status: proposed target; no database currently. PostgreSQL app-owned schema, pgx candidate; sqlc/Goose subject to PR04 review. No access to external systems' internal DBs.
+Status: pure domain job/publication state model accepted for EW-PR02 scope and implemented in `internal/domain/state.go` on `feature/ew-pr02-domain`. Database schema, PostgreSQL repositories, SQL fencing, and idempotency persistence remain proposed for PR04/05; no database currently. PostgreSQL app-owned schema, pgx candidate; sqlc/Goose subject to PR04 review. No access to external systems' internal DBs.
 
 ## Conceptual entities
 | Entity | Key facts |

@@ -33,8 +33,8 @@ The table is a navigation summary, not release certification. Implemented means 
 | Go HTTP runtime, health/readiness, environment bind address, JSON logs, signal handling and HTTP shutdown | Implemented | PR01 |
 | Make build/test tooling, basic GitHub Actions CI, documentation checker | Available | PR01 / DOC01 |
 | Non-root Docker image definition and loopback-only Compose | Configured; runtime qualification pending | PR01 |
-| Domain invariants, versioned processor registry, reference pass-through and transform | Planned | PR02 |
-| Architecture import/conformance tests | Planned | PR02–05 |
+| Domain invariants, versioned processor registry, reference pass-through and transform | Implemented (PR02 candidate; pure Go, not wired to HTTP) | PR02 |
+| Architecture import/conformance tests | Implemented for core/processors (PR02); extend for adapters in PR03–05 | PR02–05 |
 | Authenticated REST, authorization, strict JSON and schema validation | Planned | PR03–04 |
 | Durable job admission, scoped idempotency, PostgreSQL, worker leases/fencing and processing retries | Planned | PR04 |
 | Atomic result/outbox storage | Planned; proposed sequencing | PR04 |
@@ -257,9 +257,14 @@ Current major paths (not an exhaustive tree):
 
 ```text
 cmd/eventworks/main.go             Process entry, signals, exit
-internal/bootstrap/server.go       HTTP lifecycle / composition
+internal/bootstrap/                HTTP lifecycle / composition & registry tests
 internal/config/config.go          Typed environment config
 internal/adapter/inbound/httpapi/  Health and readiness handler/tests
+internal/domain/                   Pure identities, errors, job/publication state machine
+internal/application/              Processor port, JSON object contract, immutable registry
+internal/processor/passthrough/    Reference pass-through processor and tests
+internal/processor/transform/      Reference transform processor and tests
+internal/archtest/                 Executable ADR-009 dependency conformance tests
 api/openapi.yaml                   Active HTTP contract
 tools/doccheck/                    Documentation checker/tests
 docs/                              Canonical engineering knowledge
@@ -270,13 +275,9 @@ Makefile, Dockerfile, compose.yaml Build / runtime configuration
 Target additions (not present yet; create only when needed):
 
 ```text
-internal/domain/                   Pure identities and invariants
-internal/application/              Use cases, ports, registry
+internal/application/
   execution/                       Worker coordination (PR04)
   publication/                     Relay coordination (PR05)
-internal/processor/                Compiled business implementations
-  passthrough/                     Reference module (proposed)
-  transform/                       Reference module (proposed)
 internal/adapter/outbound/
   postgres/                        Persistence ports (PR04)
   kafka/                           Publisher port (PR05)
