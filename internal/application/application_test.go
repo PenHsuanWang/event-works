@@ -56,11 +56,14 @@ func TestValidateJSONObject(t *testing.T) {
 		`{}`,
 		`{"entity_id":"demo-01","value":92.5}`,
 		`{"big":9007199254740993,"exp":1.23e-4,"nested":{"arr":[1,{"k":"v"}]}}`,
-		`  { "a" : 1 }  `,
+		" \t\r\n { \"a\" : 1 } \r\n\t ",
 	}
 	for _, raw := range valid {
 		if err := application.ValidateJSONObject(context.Background(), []byte(raw)); err != nil {
-			t.Fatalf("ValidateJSONObject(%s) unexpected error: %v", raw, err)
+			t.Fatalf("ValidateJSONObject(%q) unexpected error: %v", raw, err)
+		}
+		if !json.Valid([]byte(raw)) {
+			t.Fatalf("valid test fixture %q rejected by stdlib json.Valid", raw)
 		}
 	}
 
@@ -69,7 +72,14 @@ func TestValidateJSONObject(t *testing.T) {
 		raw  []byte
 	}{
 		{"empty", nil},
-		{"whitespace", []byte("   \t\n  ")},
+		{"whitespace", []byte("   \t\r\n  ")},
+		{"leading_vertical_tab", []byte("\v{}")},
+		{"trailing_vertical_tab", []byte("{}\v")},
+		{"leading_form_feed", []byte("\f{}")},
+		{"trailing_form_feed", []byte("{}\f")},
+		{"leading_nbsp", []byte("\u00a0{}")},
+		{"trailing_nbsp", []byte("{}\u00a0")},
+		{"leading_utf8_bom", []byte("\ufeff{}")},
 		{"invalid_utf8", []byte("{\"a\":\"\xff\"}")},
 		{"root_null", []byte("null")},
 		{"root_number", []byte("123")},
@@ -99,6 +109,43 @@ func TestValidateJSONObject(t *testing.T) {
 	cancel()
 	if err := application.ValidateJSONObject(ctx, []byte(`{"a":1}`)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled context err = %v, want context.Canceled", err)
+	}
+
+	// Ensure ProcessResult also rejects illegal non-JSON whitespace.
+	for _, raw := range [][]byte{[]byte("\v{}"), []byte("{}\f"), []byte("\u00a0{}"), []byte("{}\u00a0")} {
+		if _, err := application.NewProcessResult(raw, nil); !errors.Is(err, application.ErrInvalidInput) {
+			t.Fatalf("NewProcessResult(%q) err = %v, want ErrInvalidInput", raw, err)
+		}
+	}
+}
+
+// cancelAfterPollsContext deterministically flips to context.Canceled on the N-th Err() call
+// without timing-dependent sleeps, proving mid-operation cooperative cancellation propagation.
+type cancelAfterPollsContext struct {
+	context.Context
+	limit int
+	polls int
+}
+
+func (c *cancelAfterPollsContext) Err() error {
+	c.polls++
+	if c.polls >= c.limit {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestContextCancellationPropagationInValidationAndResult(t *testing.T) {
+	// Trigger cancellation during final check of ValidateJSONObject (poll #1 passes, poll #2 cancels).
+	ctx := &cancelAfterPollsContext{Context: context.Background(), limit: 2}
+	if err := application.ValidateJSONObject(ctx, []byte(`{"a":1}`)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-validation cancel err = %v, want context.Canceled (polls=%d)", err, ctx.polls)
+	}
+
+	// Trigger cancellation inside NewProcessResultContext after entry check.
+	ctxRes := &cancelAfterPollsContext{Context: context.Background(), limit: 2}
+	if _, err := application.NewProcessResultContext(ctxRes, json.RawMessage(`{"a":1}`), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("NewProcessResultContext mid-cancel err = %v, want context.Canceled (polls=%d)", err, ctxRes.polls)
 	}
 }
 

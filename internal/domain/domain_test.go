@@ -160,7 +160,6 @@ func TestJobStatesAndProcessedMilestone(t *testing.T) {
 	if len(states) != 8 {
 		t.Fatalf("AllJobStates() len = %d, want 8", len(states))
 	}
-	// Mutating returned slice must not mutate package state.
 	states[0] = "MUTATED"
 	if domain.AllJobStates()[0] != domain.JobStateAccepted {
 		t.Fatal("AllJobStates returned aliased slice")
@@ -192,6 +191,7 @@ func TestJobStatesAndProcessedMilestone(t *testing.T) {
 
 func TestJobTransitionMatrix(t *testing.T) {
 	type transitionCase struct {
+		name   string
 		from   domain.JobState
 		to     domain.JobState
 		reason domain.JobTransitionReason
@@ -200,91 +200,145 @@ func TestJobTransitionMatrix(t *testing.T) {
 
 	allowed := []transitionCase{
 		{
+			name: "accepted_claim",
 			from: domain.JobStateAccepted, to: domain.JobStateProcessing,
 			reason: domain.JobTransitionClaim,
 			guard:  domain.JobTransitionGuard{HasValidClaim: true, HasRemainingBudget: true},
 		},
 		{
+			name: "accepted_deadline_exhausted",
 			from: domain.JobStateAccepted, to: domain.JobStateProcessingFailed,
 			reason: domain.JobTransitionProcessingDeadlineExhausted,
 			guard:  domain.JobTransitionGuard{DeadlineExhausted: true},
 		},
 		{
+			name: "accepted_budget_exhausted",
+			from: domain.JobStateAccepted, to: domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingBudgetExhausted,
+			guard:  domain.JobTransitionGuard{BudgetExhausted: true},
+		},
+		{
+			name: "processing_recover_expired_claim",
 			from: domain.JobStateProcessing, to: domain.JobStateProcessing,
 			reason: domain.JobTransitionRecoverExpiredClaim,
 			guard:  domain.JobTransitionGuard{ClaimExpired: true, HasValidClaim: true, HasRemainingBudget: true},
 		},
 		{
+			name: "processing_transient_failure",
 			from: domain.JobStateProcessing, to: domain.JobStateProcessRetrying,
 			reason: domain.JobTransitionProcessingTransientFailure,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true, HasRemainingBudget: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, HasRemainingBudget: true},
 		},
 		{
+			name: "processing_active_owner_permanent_failure",
 			from: domain.JobStateProcessing, to: domain.JobStateProcessingFailed,
 			reason: domain.JobTransitionProcessingPermanentOrExhausted,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, PermanentFailure: true},
 		},
 		{
+			name: "processing_active_owner_budget_exhausted",
 			from: domain.JobStateProcessing, to: domain.JobStateProcessingFailed,
 			reason: domain.JobTransitionProcessingPermanentOrExhausted,
-			guard:  domain.JobTransitionGuard{ClaimExpired: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, BudgetExhausted: true},
 		},
 		{
+			name: "processing_expired_claim_budget_exhausted",
+			from: domain.JobStateProcessing, to: domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{ClaimExpired: true, BudgetExhausted: true},
+		},
+		{
+			name: "processing_expired_claim_deadline_exhausted",
+			from: domain.JobStateProcessing, to: domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{ClaimExpired: true, DeadlineExhausted: true},
+		},
+		{
+			name: "processing_result_and_outbox_committed",
 			from: domain.JobStateProcessing, to: domain.JobStatePublishPending,
 			reason: domain.JobTransitionResultAndOutboxCommitted,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true, ResultAndOutboxCommitted: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, ResultAndOutboxCommitted: true},
 		},
 		{
+			name: "process_retrying_claim",
 			from: domain.JobStateProcessRetrying, to: domain.JobStateProcessing,
 			reason: domain.JobTransitionClaim,
 			guard:  domain.JobTransitionGuard{HasValidClaim: true, HasRemainingBudget: true},
 		},
 		{
+			name: "process_retrying_deadline_exhausted",
 			from: domain.JobStateProcessRetrying, to: domain.JobStateProcessingFailed,
 			reason: domain.JobTransitionProcessingDeadlineExhausted,
 			guard:  domain.JobTransitionGuard{DeadlineExhausted: true},
 		},
 		{
+			name: "process_retrying_budget_exhausted",
+			from: domain.JobStateProcessRetrying, to: domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingBudgetExhausted,
+			guard:  domain.JobTransitionGuard{BudgetExhausted: true},
+		},
+		{
+			name: "processing_failed_authorized_requeue",
 			from: domain.JobStateProcessingFailed, to: domain.JobStateProcessRetrying,
 			reason: domain.JobTransitionAuthorizedProcessingRequeue,
 			guard:  domain.JobTransitionGuard{AuthorizedRequeue: true, HasNoResultOrOutbox: true},
 		},
 		{
+			name: "publish_pending_transient",
 			from: domain.JobStatePublishPending, to: domain.JobStatePublishRetrying,
 			reason: domain.JobTransitionPublishTransientOrAmbiguous,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true, HasRemainingBudget: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, HasRemainingBudget: true},
 		},
 		{
+			name: "publish_pending_active_permanent",
 			from: domain.JobStatePublishPending, to: domain.JobStatePublishFailed,
 			reason: domain.JobTransitionPublishPermanentOrExhausted,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, PermanentFailure: true},
 		},
 		{
+			name: "publish_pending_preclaim_deadline_exhausted",
+			from: domain.JobStatePublishPending, to: domain.JobStatePublishFailed,
+			reason: domain.JobTransitionPublishPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{DeadlineExhausted: true},
+		},
+		{
+			name: "publish_pending_preclaim_budget_exhausted",
+			from: domain.JobStatePublishPending, to: domain.JobStatePublishFailed,
+			reason: domain.JobTransitionPublishPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{BudgetExhausted: true},
+		},
+		{
+			name: "publish_pending_completed",
 			from: domain.JobStatePublishPending, to: domain.JobStateCompleted,
 			reason: domain.JobTransitionPublishReceiptCommitted,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true, ReceiptCommitted: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, ReceiptCommitted: true},
 		},
 		{
+			name: "publish_retrying_transient",
 			from: domain.JobStatePublishRetrying, to: domain.JobStatePublishRetrying,
 			reason: domain.JobTransitionPublishTransientOrAmbiguous,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true, HasRemainingBudget: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, HasRemainingBudget: true},
 		},
 		{
+			name: "publish_retrying_recover_expired_claim",
 			from: domain.JobStatePublishRetrying, to: domain.JobStatePublishRetrying,
 			reason: domain.JobTransitionPublishRecoverExpiredClaim,
 			guard:  domain.JobTransitionGuard{ClaimExpired: true, HasValidClaim: true, HasRemainingBudget: true},
 		},
 		{
+			name: "publish_retrying_expired_budget_exhausted",
 			from: domain.JobStatePublishRetrying, to: domain.JobStatePublishFailed,
 			reason: domain.JobTransitionPublishPermanentOrExhausted,
-			guard:  domain.JobTransitionGuard{DeadlineExhausted: true},
+			guard:  domain.JobTransitionGuard{ClaimExpired: true, BudgetExhausted: true},
 		},
 		{
+			name: "publish_retrying_completed",
 			from: domain.JobStatePublishRetrying, to: domain.JobStateCompleted,
 			reason: domain.JobTransitionPublishReceiptCommitted,
-			guard:  domain.JobTransitionGuard{HasCurrentFence: true, ReceiptCommitted: true},
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, ReceiptCommitted: true},
 		},
 		{
+			name: "publish_failed_authorized_requeue",
 			from: domain.JobStatePublishFailed, to: domain.JobStatePublishRetrying,
 			reason: domain.JobTransitionAuthorizedPublishRequeue,
 			guard:  domain.JobTransitionGuard{AuthorizedRequeue: true, HasImmutableOutbox: true},
@@ -295,11 +349,10 @@ func TestJobTransitionMatrix(t *testing.T) {
 	for _, tc := range allowed {
 		allowedPairs[[2]domain.JobState{tc.from, tc.to}] = true
 		if err := domain.ValidateJobTransition(tc.from, tc.to, tc.reason, tc.guard); err != nil {
-			t.Fatalf("allowed transition %s -> %s (%s) failed: %v", tc.from, tc.to, tc.reason, err)
+			t.Fatalf("allowed transition %s (%s -> %s) failed: %v", tc.name, tc.from, tc.to, err)
 		}
-		// Empty guard must fail with ErrInvalidGuard.
 		if err := domain.ValidateJobTransition(tc.from, tc.to, tc.reason, domain.JobTransitionGuard{}); !errors.Is(err, domain.ErrInvalidGuard) {
-			t.Fatalf("empty guard for %s -> %s (%s) err = %v, want ErrInvalidGuard", tc.from, tc.to, tc.reason, err)
+			t.Fatalf("empty guard for %s (%s -> %s) err = %v, want ErrInvalidGuard", tc.name, tc.from, tc.to, err)
 		}
 	}
 
@@ -309,6 +362,7 @@ func TestJobTransitionMatrix(t *testing.T) {
 		domain.JobTransitionProcessingTransientFailure,
 		domain.JobTransitionProcessingPermanentOrExhausted,
 		domain.JobTransitionProcessingDeadlineExhausted,
+		domain.JobTransitionProcessingBudgetExhausted,
 		domain.JobTransitionAuthorizedProcessingRequeue,
 		domain.JobTransitionResultAndOutboxCommitted,
 		domain.JobTransitionPublishTransientOrAmbiguous,
@@ -318,27 +372,24 @@ func TestJobTransitionMatrix(t *testing.T) {
 		domain.JobTransitionPublishReceiptCommitted,
 		domain.JobTransitionReason("unknown_reason"),
 	}
-	fullGuard := domain.JobTransitionGuard{
+	consistentFullGuard := domain.JobTransitionGuard{
 		HasValidClaim:            true,
 		HasCurrentFence:          true,
+		LeaseActive:              true,
 		HasRemainingBudget:       true,
-		DeadlineExhausted:        false,
-		ClaimExpired:             true,
 		ResultAndOutboxCommitted: true,
 		ReceiptCommitted:         true,
 		AuthorizedRequeue:        true,
-		HasNoResultOrOutbox:      true,
 		HasImmutableOutbox:       true,
 	}
 
-	// Verify every forbidden (from, to) pair in the 8x8 matrix is rejected for every reason.
 	for _, from := range domain.AllJobStates() {
 		for _, to := range domain.AllJobStates() {
 			if allowedPairs[[2]domain.JobState{from, to}] {
 				continue
 			}
 			for _, reason := range allReasons {
-				err := domain.ValidateJobTransition(from, to, reason, fullGuard)
+				err := domain.ValidateJobTransition(from, to, reason, consistentFullGuard)
 				if err == nil {
 					t.Fatalf("forbidden transition %s -> %s (%s) unexpectedly succeeded", from, to, reason)
 				}
@@ -352,12 +403,156 @@ func TestJobTransitionMatrix(t *testing.T) {
 		}
 	}
 
-	// Verify unknown source/target states fail with ErrInvalidState.
-	if err := domain.ValidateJobTransition(domain.JobState("UNKNOWN"), domain.JobStateProcessing, domain.JobTransitionClaim, fullGuard); !errors.Is(err, domain.ErrInvalidState) {
+	if err := domain.ValidateJobTransition(domain.JobState("UNKNOWN"), domain.JobStateProcessing, domain.JobTransitionClaim, consistentFullGuard); !errors.Is(err, domain.ErrInvalidState) {
 		t.Fatalf("unknown source state err = %v, want ErrInvalidState", err)
 	}
-	if err := domain.ValidateJobTransition(domain.JobStateAccepted, domain.JobState("PROCESSED"), domain.JobTransitionClaim, fullGuard); !errors.Is(err, domain.ErrInvalidState) {
+	if err := domain.ValidateJobTransition(domain.JobStateAccepted, domain.JobState("PROCESSED"), domain.JobTransitionClaim, consistentFullGuard); !errors.Is(err, domain.ErrInvalidState) {
 		t.Fatalf("PROCESSED target state err = %v, want ErrInvalidState", err)
+	}
+}
+
+func TestJobGuardHardeningRegressionCases(t *testing.T) {
+	rejected := []struct {
+		name   string
+		from   domain.JobState
+		to     domain.JobState
+		reason domain.JobTransitionReason
+		guard  domain.JobTransitionGuard
+	}{
+		{
+			name:   "expired_owner_matching_fence_result_commit",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStatePublishPending,
+			reason: domain.JobTransitionResultAndOutboxCommitted,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: false, ClaimExpired: true, ResultAndOutboxCommitted: true},
+		},
+		{
+			name:   "matching_fence_without_active_lease_result_commit",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStatePublishPending,
+			reason: domain.JobTransitionResultAndOutboxCommitted,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: false, ResultAndOutboxCommitted: true},
+		},
+		{
+			name:   "expired_owner_matching_fence_ack_completion",
+			from:   domain.JobStatePublishPending,
+			to:     domain.JobStateCompleted,
+			reason: domain.JobTransitionPublishReceiptCommitted,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: false, ClaimExpired: true, ReceiptCommitted: true},
+		},
+		{
+			name:   "matching_fence_without_active_lease_ack_completion",
+			from:   domain.JobStatePublishRetrying,
+			to:     domain.JobStateCompleted,
+			reason: domain.JobTransitionPublishReceiptCommitted,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: false, ReceiptCommitted: true},
+		},
+		{
+			name:   "expired_owner_transient_processing_failure",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStateProcessRetrying,
+			reason: domain.JobTransitionProcessingTransientFailure,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, ClaimExpired: true, HasRemainingBudget: true},
+		},
+		{
+			name:   "expired_claim_with_remaining_budget_must_not_terminalize_processing",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{ClaimExpired: true, HasRemainingBudget: true},
+		},
+		{
+			name:   "expired_claim_alone_must_not_terminalize_processing",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{ClaimExpired: true},
+		},
+		{
+			name:   "expired_claim_with_remaining_budget_must_not_terminalize_publish",
+			from:   domain.JobStatePublishRetrying,
+			to:     domain.JobStatePublishFailed,
+			reason: domain.JobTransitionPublishPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{ClaimExpired: true, HasRemainingBudget: true},
+		},
+		{
+			name:   "expired_claim_exhausted_budget_must_not_recover_processing",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStateProcessing,
+			reason: domain.JobTransitionRecoverExpiredClaim,
+			guard:  domain.JobTransitionGuard{ClaimExpired: true, HasValidClaim: true, BudgetExhausted: true},
+		},
+		{
+			name:   "expired_claim_exhausted_deadline_must_not_recover_processing",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStateProcessing,
+			reason: domain.JobTransitionRecoverExpiredClaim,
+			guard:  domain.JobTransitionGuard{ClaimExpired: true, HasValidClaim: true, HasRemainingBudget: true, DeadlineExhausted: true},
+		},
+		{
+			name:   "contradictory_lease_active_and_claim_expired",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStatePublishPending,
+			reason: domain.JobTransitionResultAndOutboxCommitted,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, ClaimExpired: true, ResultAndOutboxCommitted: true},
+		},
+		{
+			name:   "contradictory_remaining_and_exhausted_budget",
+			from:   domain.JobStateAccepted,
+			to:     domain.JobStateProcessing,
+			reason: domain.JobTransitionClaim,
+			guard:  domain.JobTransitionGuard{HasValidClaim: true, HasRemainingBudget: true, BudgetExhausted: true},
+		},
+		{
+			name:   "contradictory_no_outbox_and_immutable_outbox",
+			from:   domain.JobStateProcessingFailed,
+			to:     domain.JobStateProcessRetrying,
+			reason: domain.JobTransitionAuthorizedProcessingRequeue,
+			guard:  domain.JobTransitionGuard{AuthorizedRequeue: true, HasNoResultOrOutbox: true, HasImmutableOutbox: true},
+		},
+		{
+			name:   "contradictory_result_committed_and_no_result",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStatePublishPending,
+			reason: domain.JobTransitionResultAndOutboxCommitted,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, ResultAndOutboxCommitted: true, HasNoResultOrOutbox: true},
+		},
+		{
+			name:   "active_owner_processing_failure_without_permanent_or_exhausted_cause",
+			from:   domain.JobStateProcessing,
+			to:     domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingPermanentOrExhausted,
+			guard:  domain.JobTransitionGuard{HasCurrentFence: true, LeaseActive: true, HasRemainingBudget: true},
+		},
+		{
+			name:   "preclaim_budget_exhaustion_with_active_lease_rejected",
+			from:   domain.JobStateProcessRetrying,
+			to:     domain.JobStateProcessingFailed,
+			reason: domain.JobTransitionProcessingBudgetExhausted,
+			guard:  domain.JobTransitionGuard{BudgetExhausted: true, LeaseActive: true},
+		},
+		{
+			name:   "processing_requeue_missing_no_result_guard",
+			from:   domain.JobStateProcessingFailed,
+			to:     domain.JobStateProcessRetrying,
+			reason: domain.JobTransitionAuthorizedProcessingRequeue,
+			guard:  domain.JobTransitionGuard{AuthorizedRequeue: true},
+		},
+		{
+			name:   "publish_requeue_missing_immutable_outbox_guard",
+			from:   domain.JobStatePublishFailed,
+			to:     domain.JobStatePublishRetrying,
+			reason: domain.JobTransitionAuthorizedPublishRequeue,
+			guard:  domain.JobTransitionGuard{AuthorizedRequeue: true},
+		},
+	}
+
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := domain.ValidateJobTransition(tc.from, tc.to, tc.reason, tc.guard); !errors.Is(err, domain.ErrInvalidGuard) {
+				t.Fatalf("%s: err = %v, want ErrInvalidGuard", tc.name, err)
+			}
+		})
 	}
 }
 
@@ -381,6 +576,7 @@ func TestJobLifecycleNonMutationAndMilestones(t *testing.T) {
 	// Direct completion from ACCEPTED must fail and not mutate state.
 	err = job.Transition(domain.JobStateCompleted, domain.JobTransitionPublishReceiptCommitted, domain.JobTransitionGuard{
 		HasCurrentFence:  true,
+		LeaseActive:      true,
 		ReceiptCommitted: true,
 	})
 	if !errors.Is(err, domain.ErrInvalidTransition) {
@@ -394,7 +590,7 @@ func TestJobLifecycleNonMutationAndMilestones(t *testing.T) {
 		t.Fatalf("failed transition mutated state to %s", job.State())
 	}
 
-	// Happy path: ACCEPTED -> PROCESSING -> PUBLISH_PENDING (records PROCESSED milestone) -> COMPLETED.
+	// Claim and attempt result commit with expired lease -> must fail and not mutate state or milestones.
 	if err := job.Transition(domain.JobStateProcessing, domain.JobTransitionClaim, domain.JobTransitionGuard{
 		HasValidClaim:      true,
 		HasRemainingBudget: true,
@@ -403,6 +599,19 @@ func TestJobLifecycleNonMutationAndMilestones(t *testing.T) {
 	}
 	if err := job.Transition(domain.JobStatePublishPending, domain.JobTransitionResultAndOutboxCommitted, domain.JobTransitionGuard{
 		HasCurrentFence:          true,
+		ClaimExpired:             true,
+		ResultAndOutboxCommitted: true,
+	}); !errors.Is(err, domain.ErrInvalidGuard) {
+		t.Fatalf("expired owner result commit err = %v, want ErrInvalidGuard", err)
+	}
+	if job.State() != domain.JobStateProcessing || len(job.Milestones()) != 0 {
+		t.Fatalf("rejected commit mutated job: state=%s milestones=%v", job.State(), job.Milestones())
+	}
+
+	// Valid active owner commits result+outbox -> PUBLISH_PENDING + PROCESSED milestone.
+	if err := job.Transition(domain.JobStatePublishPending, domain.JobTransitionResultAndOutboxCommitted, domain.JobTransitionGuard{
+		HasCurrentFence:          true,
+		LeaseActive:              true,
 		ResultAndOutboxCommitted: true,
 	}); err != nil {
 		t.Fatalf("commit result/outbox failed: %v", err)
@@ -412,7 +621,6 @@ func TestJobLifecycleNonMutationAndMilestones(t *testing.T) {
 	if len(milestones) != 1 || milestones[0] != domain.MilestoneProcessed {
 		t.Fatalf("milestones = %v, want [PROCESSED]", milestones)
 	}
-	// Mutating returned slice must not mutate aggregate.
 	milestones[0] = "TAMPERED"
 	if job.Milestones()[0] != domain.MilestoneProcessed {
 		t.Fatal("Milestones returned aliased slice")
@@ -429,8 +637,10 @@ func TestJobLifecycleNonMutationAndMilestones(t *testing.T) {
 		t.Fatalf("state mutated after invalid publish->processing: %s", job.State())
 	}
 
+	// Valid active owner commits ACK receipt -> COMPLETED.
 	if err := job.Transition(domain.JobStateCompleted, domain.JobTransitionPublishReceiptCommitted, domain.JobTransitionGuard{
 		HasCurrentFence:  true,
+		LeaseActive:      true,
 		ReceiptCommitted: true,
 	}); err != nil {
 		t.Fatalf("completion failed: %v", err)
@@ -448,7 +658,7 @@ func TestJobLifecycleNonMutationAndMilestones(t *testing.T) {
 	}
 }
 
-func TestPublicationLifecycleAndMatrix(t *testing.T) {
+func TestPublicationTransitionMatrixAndGuardHardening(t *testing.T) {
 	if len(domain.AllPublicationStates()) != 5 {
 		t.Fatalf("AllPublicationStates len = %d, want 5", len(domain.AllPublicationStates()))
 	}
@@ -456,28 +666,213 @@ func TestPublicationLifecycleAndMatrix(t *testing.T) {
 		t.Fatalf("job state COMPLETED must not parse as PublicationState, got %v", err)
 	}
 
+	type pubCase struct {
+		name   string
+		from   domain.PublicationState
+		to     domain.PublicationState
+		reason domain.PublicationTransitionReason
+		guard  domain.PublicationTransitionGuard
+	}
+
+	allowed := []pubCase{
+		{
+			name: "pending_claim",
+			from: domain.PublicationStatePending, to: domain.PublicationStateSending,
+			reason: domain.PubTransitionClaim,
+			guard:  domain.PublicationTransitionGuard{HasValidClaim: true, HasRemainingBudget: true},
+		},
+		{
+			name: "pending_deadline_exhausted",
+			from: domain.PublicationStatePending, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{DeadlineExhausted: true},
+		},
+		{
+			name: "pending_budget_exhausted",
+			from: domain.PublicationStatePending, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{BudgetExhausted: true},
+		},
+		{
+			name: "sending_recover_expired_claim",
+			from: domain.PublicationStateSending, to: domain.PublicationStateSending,
+			reason: domain.PubTransitionRecoverExpiredClaim,
+			guard:  domain.PublicationTransitionGuard{ClaimExpired: true, HasValidClaim: true, HasRemainingBudget: true},
+		},
+		{
+			name: "sending_transient_or_ambiguous",
+			from: domain.PublicationStateSending, to: domain.PublicationStateRetrying,
+			reason: domain.PubTransitionTransientOrAmbiguous,
+			guard:  domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: true, HasRemainingBudget: true},
+		},
+		{
+			name: "sending_active_permanent",
+			from: domain.PublicationStateSending, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: true, PermanentFailure: true},
+		},
+		{
+			name: "sending_expired_budget_exhausted",
+			from: domain.PublicationStateSending, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{ClaimExpired: true, BudgetExhausted: true},
+		},
+		{
+			name: "sending_expired_deadline_exhausted",
+			from: domain.PublicationStateSending, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{ClaimExpired: true, DeadlineExhausted: true},
+		},
+		{
+			name: "sending_acked",
+			from: domain.PublicationStateSending, to: domain.PublicationStateAcked,
+			reason: domain.PubTransitionAckedWithReceipt,
+			guard:  domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: true, ReceiptCommitted: true},
+		},
+		{
+			name: "retrying_claim",
+			from: domain.PublicationStateRetrying, to: domain.PublicationStateSending,
+			reason: domain.PubTransitionClaim,
+			guard:  domain.PublicationTransitionGuard{HasValidClaim: true, HasRemainingBudget: true},
+		},
+		{
+			name: "retrying_deadline_exhausted",
+			from: domain.PublicationStateRetrying, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{DeadlineExhausted: true},
+		},
+		{
+			name: "retrying_budget_exhausted",
+			from: domain.PublicationStateRetrying, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{BudgetExhausted: true},
+		},
+		{
+			name: "failed_authorized_requeue",
+			from: domain.PublicationStateFailed, to: domain.PublicationStateRetrying,
+			reason: domain.PubTransitionAuthorizedRequeue,
+			guard:  domain.PublicationTransitionGuard{AuthorizedRequeue: true},
+		},
+	}
+
+	allowedPairs := make(map[[2]domain.PublicationState]bool)
+	for _, tc := range allowed {
+		allowedPairs[[2]domain.PublicationState{tc.from, tc.to}] = true
+		if err := domain.ValidatePublicationTransition(tc.from, tc.to, tc.reason, tc.guard); err != nil {
+			t.Fatalf("allowed pub transition %s (%s -> %s) failed: %v", tc.name, tc.from, tc.to, err)
+		}
+		if err := domain.ValidatePublicationTransition(tc.from, tc.to, tc.reason, domain.PublicationTransitionGuard{}); !errors.Is(err, domain.ErrInvalidGuard) {
+			t.Fatalf("empty guard for %s (%s -> %s) err = %v, want ErrInvalidGuard", tc.name, tc.from, tc.to, err)
+		}
+	}
+
+	allReasons := []domain.PublicationTransitionReason{
+		domain.PubTransitionClaim,
+		domain.PubTransitionRecoverExpiredClaim,
+		domain.PubTransitionTransientOrAmbiguous,
+		domain.PubTransitionPermanentOrExhausted,
+		domain.PubTransitionAuthorizedRequeue,
+		domain.PubTransitionAckedWithReceipt,
+		domain.PublicationTransitionReason("unknown_reason"),
+	}
+	consistentFullGuard := domain.PublicationTransitionGuard{
+		HasValidClaim:      true,
+		HasCurrentFence:    true,
+		LeaseActive:        true,
+		HasRemainingBudget: true,
+		ReceiptCommitted:   true,
+		AuthorizedRequeue:  true,
+	}
+
+	// Exhaustive 5x5 publication state matrix check for all forbidden pairs across all reasons.
+	for _, from := range domain.AllPublicationStates() {
+		for _, to := range domain.AllPublicationStates() {
+			if allowedPairs[[2]domain.PublicationState{from, to}] {
+				continue
+			}
+			for _, reason := range allReasons {
+				err := domain.ValidatePublicationTransition(from, to, reason, consistentFullGuard)
+				if err == nil {
+					t.Fatalf("forbidden pub transition %s -> %s (%s) unexpectedly succeeded", from, to, reason)
+				}
+				if from == domain.PublicationStateAcked && !errors.Is(err, domain.ErrTerminalState) {
+					t.Fatalf("transition from ACKED (%s -> %s) err = %v, want ErrTerminalState", from, to, err)
+				}
+				if from != domain.PublicationStateAcked && !errors.Is(err, domain.ErrInvalidTransition) {
+					t.Fatalf("forbidden pub transition %s -> %s (%s) err = %v, want ErrInvalidTransition", from, to, reason, err)
+				}
+			}
+		}
+	}
+
+	// Publication guard hardening negative cases (F02-A, F02-B, F02-C).
+	rejectedGuards := []pubCase{
+		{
+			name: "expired_owner_matching_fence_ack",
+			from: domain.PublicationStateSending, to: domain.PublicationStateAcked,
+			reason: domain.PubTransitionAckedWithReceipt,
+			guard:  domain.PublicationTransitionGuard{HasCurrentFence: true, ClaimExpired: true, ReceiptCommitted: true},
+		},
+		{
+			name: "matching_fence_without_active_lease_ack",
+			from: domain.PublicationStateSending, to: domain.PublicationStateAcked,
+			reason: domain.PubTransitionAckedWithReceipt,
+			guard:  domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: false, ReceiptCommitted: true},
+		},
+		{
+			name: "expired_claim_with_remaining_budget_must_not_fail_sending",
+			from: domain.PublicationStateSending, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{ClaimExpired: true, HasRemainingBudget: true},
+		},
+		{
+			name: "expired_claim_alone_must_not_fail_sending",
+			from: domain.PublicationStateSending, to: domain.PublicationStateFailed,
+			reason: domain.PubTransitionPermanentOrExhausted,
+			guard:  domain.PublicationTransitionGuard{ClaimExpired: true},
+		},
+		{
+			name: "expired_claim_exhausted_budget_must_not_recover_sending",
+			from: domain.PublicationStateSending, to: domain.PublicationStateSending,
+			reason: domain.PubTransitionRecoverExpiredClaim,
+			guard:  domain.PublicationTransitionGuard{ClaimExpired: true, HasValidClaim: true, BudgetExhausted: true},
+		},
+		{
+			name: "contradictory_lease_active_and_claim_expired",
+			from: domain.PublicationStateSending, to: domain.PublicationStateAcked,
+			reason: domain.PubTransitionAckedWithReceipt,
+			guard:  domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: true, ClaimExpired: true, ReceiptCommitted: true},
+		},
+		{
+			name: "contradictory_remaining_and_exhausted_budget",
+			from: domain.PublicationStatePending, to: domain.PublicationStateSending,
+			reason: domain.PubTransitionClaim,
+			guard:  domain.PublicationTransitionGuard{HasValidClaim: true, HasRemainingBudget: true, BudgetExhausted: true},
+		},
+	}
+	for _, tc := range rejectedGuards {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := domain.ValidatePublicationTransition(tc.from, tc.to, tc.reason, tc.guard); !errors.Is(err, domain.ErrInvalidGuard) {
+				t.Fatalf("%s: err = %v, want ErrInvalidGuard", tc.name, err)
+			}
+		})
+	}
+
+	// End-to-end PublicationLifecycle non-mutation and ACKED terminal behavior.
 	eventID, _ := domain.ParseEventID("demo-event-01")
 	jobID, _ := domain.ParseJobID("demo-job-01")
 	pub, err := domain.NewPublicationLifecycle(eventID, jobID)
 	if err != nil {
 		t.Fatalf("NewPublicationLifecycle unexpected error: %v", err)
 	}
-	if pub.State() != domain.PublicationStatePending {
-		t.Fatalf("initial pub state = %s, want PENDING", pub.State())
-	}
-
-	// Direct ACK from PENDING forbidden.
 	if err := pub.Transition(domain.PublicationStateAcked, domain.PubTransitionAckedWithReceipt, domain.PublicationTransitionGuard{
 		HasCurrentFence:  true,
+		LeaseActive:      true,
 		ReceiptCommitted: true,
-	}); !errors.Is(err, domain.ErrInvalidTransition) {
-		t.Fatalf("PENDING->ACKED err = %v, want ErrInvalidTransition", err)
-	}
-	if pub.State() != domain.PublicationStatePending {
-		t.Fatalf("pub state mutated on error: %s", pub.State())
+	}); !errors.Is(err, domain.ErrInvalidTransition) || pub.State() != domain.PublicationStatePending {
+		t.Fatalf("PENDING->ACKED err=%v state=%s", err, pub.State())
 	}
 
-	// PENDING -> SENDING -> SENDING (recover) -> RETRYING -> SENDING -> FAILED -> RETRYING -> SENDING -> ACKED.
 	steps := []struct {
 		to     domain.PublicationState
 		reason domain.PublicationTransitionReason
@@ -485,26 +880,24 @@ func TestPublicationLifecycleAndMatrix(t *testing.T) {
 	}{
 		{domain.PublicationStateSending, domain.PubTransitionClaim, domain.PublicationTransitionGuard{HasValidClaim: true, HasRemainingBudget: true}},
 		{domain.PublicationStateSending, domain.PubTransitionRecoverExpiredClaim, domain.PublicationTransitionGuard{ClaimExpired: true, HasValidClaim: true, HasRemainingBudget: true}},
-		{domain.PublicationStateRetrying, domain.PubTransitionTransientOrAmbiguous, domain.PublicationTransitionGuard{HasCurrentFence: true, HasRemainingBudget: true}},
+		{domain.PublicationStateRetrying, domain.PubTransitionTransientOrAmbiguous, domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: true, HasRemainingBudget: true}},
 		{domain.PublicationStateSending, domain.PubTransitionClaim, domain.PublicationTransitionGuard{HasValidClaim: true, HasRemainingBudget: true}},
-		{domain.PublicationStateFailed, domain.PubTransitionPermanentOrExhausted, domain.PublicationTransitionGuard{HasCurrentFence: true}},
+		{domain.PublicationStateFailed, domain.PubTransitionPermanentOrExhausted, domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: true, PermanentFailure: true}},
 		{domain.PublicationStateRetrying, domain.PubTransitionAuthorizedRequeue, domain.PublicationTransitionGuard{AuthorizedRequeue: true}},
 		{domain.PublicationStateSending, domain.PubTransitionClaim, domain.PublicationTransitionGuard{HasValidClaim: true, HasRemainingBudget: true}},
-		{domain.PublicationStateAcked, domain.PubTransitionAckedWithReceipt, domain.PublicationTransitionGuard{HasCurrentFence: true, ReceiptCommitted: true}},
+		{domain.PublicationStateAcked, domain.PubTransitionAckedWithReceipt, domain.PublicationTransitionGuard{HasCurrentFence: true, LeaseActive: true, ReceiptCommitted: true}},
 	}
 	for _, step := range steps {
 		if err := pub.Transition(step.to, step.reason, step.guard); err != nil {
 			t.Fatalf("pub transition to %s (%s) failed: %v", step.to, step.reason, err)
 		}
 	}
-
-	// ACKED is terminal.
 	if !pub.State().IsTerminal() {
 		t.Fatal("ACKED must be terminal")
 	}
 	if err := pub.Transition(domain.PublicationStateRetrying, domain.PubTransitionAuthorizedRequeue, domain.PublicationTransitionGuard{
 		AuthorizedRequeue: true,
-	}); !errors.Is(err, domain.ErrTerminalState) {
-		t.Fatalf("transition out of ACKED err = %v, want ErrTerminalState", err)
+	}); !errors.Is(err, domain.ErrTerminalState) || pub.State() != domain.PublicationStateAcked {
+		t.Fatalf("transition out of ACKED err=%v state=%s", err, pub.State())
 	}
 }

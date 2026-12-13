@@ -74,17 +74,34 @@ func (p *Processor) Process(ctx context.Context, input application.ProcessInput)
 	}
 
 	delete(fields, sourceField)
-	fields[targetField] = json.RawMessage(bytes.Clone(bytes.TrimSpace(rawVal)))
+	fields[targetField] = json.RawMessage(bytes.Clone(trimJSONSpace(rawVal)))
 
 	out, err := marshalDeterministicObject(ctx, fields)
 	if err != nil {
 		return application.ProcessResult{}, err
 	}
-	return application.NewProcessResult(out, nil)
+	return application.NewProcessResultContext(ctx, out, nil)
+}
+
+// trimJSONSpace trims only the four RFC 8259 JSON whitespace bytes (SP, HTAB, LF, CR).
+func trimJSONSpace(raw []byte) []byte {
+	start := 0
+	for start < len(raw) && isJSONSpace(raw[start]) {
+		start++
+	}
+	end := len(raw)
+	for end > start && isJSONSpace(raw[end-1]) {
+		end--
+	}
+	return raw[start:end]
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 func isJSONNumber(raw json.RawMessage) bool {
-	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
+	dec := json.NewDecoder(bytes.NewReader(trimJSONSpace(raw)))
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
@@ -118,8 +135,11 @@ func marshalDeterministicObject(ctx context.Context, fields map[string]json.RawM
 		}
 		buf.Write(encodedKey)
 		buf.WriteByte(':')
-		buf.Write(bytes.TrimSpace(fields[k]))
+		buf.Write(trimJSONSpace(fields[k]))
 	}
 	buf.WriteByte('}')
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return json.RawMessage(buf.Bytes()), nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/PenHsuanWang/event-works/internal/application"
 	"github.com/PenHsuanWang/event-works/internal/domain"
@@ -37,6 +38,7 @@ func TestPassThroughValidPayloadsAndNumericFidelity(t *testing.T) {
 		raw  string
 	}{
 		{"empty_object", `{}`},
+		{"rfc8259_whitespace", " \t\r\n{\"entity_id\":\"demo-01\",\"value\":92.5}\r\n\t "},
 		{"simple_object", `{"entity_id":"demo-01","value":92.5}`},
 		{"large_integer_precision", `{"value":9007199254740993}`},
 		{"decimals_and_exponents", `{"dec":0.12345678901234567890,"exp":1.5e-12,"neg":-9007199254740995}`},
@@ -71,6 +73,12 @@ func TestPassThroughInvalidInputs(t *testing.T) {
 		raw  []byte
 	}{
 		{"empty", nil},
+		{"leading_vertical_tab", []byte("\v{}")},
+		{"trailing_vertical_tab", []byte("{}\v")},
+		{"leading_form_feed", []byte("\f{}")},
+		{"trailing_form_feed", []byte("{}\f")},
+		{"leading_nbsp", []byte("\u00a0{}")},
+		{"trailing_nbsp", []byte("{}\u00a0")},
 		{"invalid_json", []byte(`{"a":`)},
 		{"invalid_utf8", []byte("{\"a\":\"\xff\"}")},
 		{"root_null", []byte(`null`)},
@@ -125,6 +133,26 @@ func TestPassThroughMutableOwnershipAndCancellation(t *testing.T) {
 	if _, err := proc.Process(ctx, in); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled Process err = %v, want context.Canceled", err)
 	}
+
+	// Mid-processing cooperative cancellation propagates through NewProcessResultContext.
+	midCtx := &cancelAfterPollsCtx{Context: context.Background(), limit: 5}
+	if _, err := proc.Process(midCtx, in); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-processing cancel err = %v, want context.Canceled (polls=%d)", err, midCtx.polls)
+	}
+}
+
+type cancelAfterPollsCtx struct {
+	context.Context
+	limit int
+	polls int
+}
+
+func (c *cancelAfterPollsCtx) Err() error {
+	c.polls++
+	if c.polls >= c.limit {
+		return context.Canceled
+	}
+	return nil
 }
 
 func TestPassThroughConcurrency(t *testing.T) {
@@ -154,6 +182,9 @@ func TestPassThroughConcurrency(t *testing.T) {
 
 func FuzzPassThroughValidation(f *testing.F) {
 	f.Add([]byte(`{}`))
+	f.Add([]byte("\v{}"))
+	f.Add([]byte("{}\f"))
+	f.Add([]byte("\u00a0{}"))
 	f.Add([]byte(`{"entity_id":"demo-01","value":9007199254740993}`))
 	f.Add([]byte(`{"a":1,"\u0061":2}`))
 	f.Add([]byte(`[]`))
@@ -170,9 +201,19 @@ func FuzzPassThroughValidation(f *testing.F) {
 		if err != nil {
 			return
 		}
+		// Independent stdlib JSON syntax and UTF-8 oracle.
+		if !json.Valid(raw) {
+			t.Fatalf("validator accepted raw bytes rejected by stdlib json.Valid: %q", raw)
+		}
+		if !utf8.Valid(raw) {
+			t.Fatalf("validator accepted non-UTF-8 raw bytes: %q", raw)
+		}
 		res, err := proc.Process(context.Background(), in)
 		if err != nil {
 			t.Fatalf("Process failed on validated input: %v", err)
+		}
+		if !json.Valid(res.Data()) || !utf8.Valid(res.Data()) {
+			t.Fatalf("passthrough output failed independent json.Valid/utf8.Valid oracle: %q", res.Data())
 		}
 		if !bytes.Equal(res.Data(), raw) {
 			t.Fatalf("passthrough altered payload")

@@ -46,5 +46,5 @@ func (p *Processor) Process(ctx context.Context, input application.ProcessInput)
 	if err := ctx.Err(); err != nil {
 		return application.ProcessResult{}, err
 	}
-	return application.NewProcessResult(payload, nil)
+	return application.NewProcessResultContext(ctx, payload, nil)
 }

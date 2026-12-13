@@ -34,14 +34,36 @@ func NewProcessInput(
 	payload json.RawMessage,
 	metadata map[string]string,
 ) (ProcessInput, error) {
+	return NewProcessInputContext(context.Background(), jobID, pipeline, payload, metadata)
+}
+
+// NewProcessInputContext validates and constructs an immutable ProcessInput while
+// honoring cooperative context cancellation during payload validation.
+func NewProcessInputContext(
+	ctx context.Context,
+	jobID domain.JobID,
+	pipeline domain.PipelineRef,
+	payload json.RawMessage,
+	metadata map[string]string,
+) (ProcessInput, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ProcessInput{}, err
+		}
+	}
 	if err := jobID.Validate(); err != nil {
 		return ProcessInput{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	if err := pipeline.Validate(); err != nil {
 		return ProcessInput{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	if err := ValidateJSONObject(context.Background(), payload); err != nil {
+	if err := ValidateJSONObject(ctx, payload); err != nil {
 		return ProcessInput{}, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ProcessInput{}, err
+		}
 	}
 	return ProcessInput{
 		jobID:    jobID,
@@ -78,8 +100,24 @@ type ProcessResult struct {
 // NewProcessResult validates and constructs an immutable ProcessResult, copying mutable
 // byte slices and metadata maps to guarantee independent ownership.
 func NewProcessResult(data json.RawMessage, metadata map[string]string) (ProcessResult, error) {
-	if err := ValidateJSONObject(context.Background(), data); err != nil {
+	return NewProcessResultContext(context.Background(), data, metadata)
+}
+
+// NewProcessResultContext validates and constructs an immutable ProcessResult while
+// propagating the caller's context into final JSON validation and cancellation checks.
+func NewProcessResultContext(ctx context.Context, data json.RawMessage, metadata map[string]string) (ProcessResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ProcessResult{}, err
+		}
+	}
+	if err := ValidateJSONObject(ctx, data); err != nil {
 		return ProcessResult{}, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ProcessResult{}, err
+		}
 	}
 	return ProcessResult{
 		data:     json.RawMessage(bytes.Clone(data)),

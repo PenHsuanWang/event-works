@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/PenHsuanWang/event-works/internal/application"
 	"github.com/PenHsuanWang/event-works/internal/domain"
@@ -40,6 +41,11 @@ func TestTransformReferenceAndNumericFidelity(t *testing.T) {
 		{
 			name: "reference_example",
 			in:   `{"entity_id":"demo-01","value":92.5}`,
+			want: `{"entity_id":"demo-01","processed_value":92.5}`,
+		},
+		{
+			name: "rfc8259_whitespace",
+			in:   " \t\r\n{\"entity_id\":\"demo-01\",\"value\":92.5}\r\n\t ",
 			want: `{"entity_id":"demo-01","processed_value":92.5}`,
 		},
 		{
@@ -108,6 +114,24 @@ func TestTransformRejectsInvalidFieldSemantics(t *testing.T) {
 	if _, err := proc.Process(context.Background(), application.ProcessInput{}); !errors.Is(err, application.ErrInvalidInput) {
 		t.Fatalf("zero ProcessInput err = %v, want ErrInvalidInput", err)
 	}
+
+	// Identical strict whitespace rejection at transform input boundary.
+	jobID, _ := domain.ParseJobID("demo-job-01")
+	pipeID, _ := domain.ParsePipelineID("default-transform")
+	rev, _ := domain.ParsePipelineRevision("1")
+	ref, _ := domain.NewPipelineRef(pipeID, rev, transform.Key())
+	for _, raw := range [][]byte{
+		[]byte("\v{\"value\":1}"),
+		[]byte("{\"value\":1}\v"),
+		[]byte("\f{\"value\":1}"),
+		[]byte("{\"value\":1}\f"),
+		[]byte("\u00a0{\"value\":1}"),
+		[]byte("{\"value\":1}\u00a0"),
+	} {
+		if _, err := application.NewProcessInput(jobID, ref, raw, nil); !errors.Is(err, application.ErrInvalidInput) {
+			t.Fatalf("NewProcessInput(%q) err = %v, want ErrInvalidInput", raw, err)
+		}
+	}
 }
 
 func TestTransformMutableOwnershipCancellationAndConcurrency(t *testing.T) {
@@ -129,6 +153,12 @@ func TestTransformMutableOwnershipCancellationAndConcurrency(t *testing.T) {
 	cancel()
 	if _, err := proc.Process(ctx, in); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled Process err = %v, want context.Canceled", err)
+	}
+
+	// Mid-processing cooperative cancellation propagates into marshal/result construction.
+	midCtx := &cancelAfterPollsCtx{Context: context.Background(), limit: 6}
+	if _, err := proc.Process(midCtx, in); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-processing cancel err = %v, want context.Canceled (polls=%d)", err, midCtx.polls)
 	}
 
 	// Concurrent deterministic execution.
@@ -154,8 +184,25 @@ func TestTransformMutableOwnershipCancellationAndConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+type cancelAfterPollsCtx struct {
+	context.Context
+	limit int
+	polls int
+}
+
+func (c *cancelAfterPollsCtx) Err() error {
+	c.polls++
+	if c.polls >= c.limit {
+		return context.Canceled
+	}
+	return nil
+}
+
 func FuzzTransformProcess(f *testing.F) {
 	f.Add([]byte(`{"entity_id":"demo-01","value":92.5}`))
+	f.Add([]byte("\v{\"value\":1}"))
+	f.Add([]byte("{\"value\":1}\f"))
+	f.Add([]byte("\u00a0{\"value\":1}"))
 	f.Add([]byte(`{"value":9007199254740993}`))
 	f.Add([]byte(`{"value":"not-a-number"}`))
 	f.Add([]byte(`{"value":1,"processed_value":2}`))
@@ -172,9 +219,20 @@ func FuzzTransformProcess(f *testing.F) {
 		if err != nil {
 			return
 		}
+		// Independent stdlib JSON syntax and UTF-8 oracle on accepted input.
+		if !json.Valid(raw) {
+			t.Fatalf("validator accepted raw bytes rejected by stdlib json.Valid: %q", raw)
+		}
+		if !utf8.Valid(raw) {
+			t.Fatalf("validator accepted non-UTF-8 raw bytes: %q", raw)
+		}
 		res, err := proc.Process(context.Background(), in)
 		if err != nil {
 			return
+		}
+		// Independent stdlib JSON syntax oracle on output in addition to domain validator.
+		if !json.Valid(res.Data()) || !utf8.Valid(res.Data()) {
+			t.Fatalf("transform output failed independent json.Valid/utf8.Valid oracle: %q", res.Data())
 		}
 		if err := application.ValidateJSONObject(context.Background(), res.Data()); err != nil {
 			t.Fatalf("transform produced invalid JSON object: %v", err)

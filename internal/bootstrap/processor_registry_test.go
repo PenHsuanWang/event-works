@@ -24,13 +24,14 @@ func (c *customTestProcessor) Process(ctx context.Context, input application.Pro
 		return application.ProcessResult{}, err
 	}
 	out, err := json.Marshal(map[string]string{
-		"job_id": input.JobID().String(),
-		"marker": c.marker,
+		"job_id":    input.JobID().String(),
+		"processor": input.Pipeline().Processor().String(),
+		"marker":    c.marker,
 	})
 	if err != nil {
 		return application.ProcessResult{}, err
 	}
-	return application.NewProcessResult(out, nil)
+	return application.NewProcessResultContext(ctx, out, nil)
 }
 
 func TestBootstrapProcessorCompositionAndExtension(t *testing.T) {
@@ -58,15 +59,16 @@ func TestBootstrapProcessorCompositionAndExtension(t *testing.T) {
 
 	jobID, _ := domain.ParseJobID("demo-job-01")
 	pipeID, _ := domain.ParsePipelineID("demo-pipeline")
-	pipeRev, _ := domain.ParsePipelineRevision("1")
+	pipeRevV1, _ := domain.ParsePipelineRevision("1")
+	pipeRevV2, _ := domain.ParsePipelineRevision("2")
 
-	// Resolve and execute passthrough@1.0.0.
-	ptRef, _ := domain.NewPipelineRef(pipeID, pipeRev, passthrough.Key())
+	// Resolve and execute passthrough@1.0.0 with its matching pinned PipelineRef.
+	ptRef, _ := domain.NewPipelineRef(pipeID, pipeRevV1, passthrough.Key())
 	ptIn, err := application.NewProcessInput(jobID, ptRef, json.RawMessage(`{"entity_id":"demo-01","value":9007199254740993}`), nil)
 	if err != nil {
 		t.Fatalf("NewProcessInput(passthrough): %v", err)
 	}
-	ptProc, err := reg.Resolve(passthrough.Key())
+	ptProc, err := reg.Resolve(ptRef.Processor())
 	if err != nil {
 		t.Fatalf("Resolve(passthrough): %v", err)
 	}
@@ -78,13 +80,13 @@ func TestBootstrapProcessorCompositionAndExtension(t *testing.T) {
 		t.Fatalf("passthrough output = %s", string(ptRes.Data()))
 	}
 
-	// Resolve and execute transform@1.0.0.
-	trRef, _ := domain.NewPipelineRef(pipeID, pipeRev, transform.Key())
+	// Resolve and execute transform@1.0.0 with its matching pinned PipelineRef.
+	trRef, _ := domain.NewPipelineRef(pipeID, pipeRevV1, transform.Key())
 	trIn, err := application.NewProcessInput(jobID, trRef, json.RawMessage(`{"entity_id":"demo-01","value":92.5}`), nil)
 	if err != nil {
 		t.Fatalf("NewProcessInput(transform): %v", err)
 	}
-	trProc, err := reg.Resolve(transform.Key())
+	trProc, err := reg.Resolve(trRef.Processor())
 	if err != nil {
 		t.Fatalf("Resolve(transform): %v", err)
 	}
@@ -96,17 +98,47 @@ func TestBootstrapProcessorCompositionAndExtension(t *testing.T) {
 		t.Fatalf("transform output = %s", string(trRes.Data()))
 	}
 
-	// Resolve and execute transform@2.0.0 and custom-echo@1.0.0 without touching v1 processors.
-	v2Proc, err := reg.Resolve(transformV2Key)
+	// Resolve and execute transform@2.0.0 with its matching pinned PipelineRef (v2).
+	trV2Ref, err := domain.NewPipelineRef(pipeID, pipeRevV2, transformV2Key)
+	if err != nil {
+		t.Fatalf("NewPipelineRef(transform@2.0.0): %v", err)
+	}
+	trV2In, err := application.NewProcessInput(jobID, trV2Ref, json.RawMessage(`{"entity_id":"demo-01","value":92.5}`), nil)
+	if err != nil {
+		t.Fatalf("NewProcessInput(transform@2.0.0): %v", err)
+	}
+	v2Proc, err := reg.Resolve(trV2Ref.Processor())
 	if err != nil {
 		t.Fatalf("Resolve(transform@2.0.0): %v", err)
 	}
-	v2Res, err := v2Proc.Process(context.Background(), trIn)
+	v2Res, err := v2Proc.Process(context.Background(), trV2In)
 	if err != nil {
 		t.Fatalf("transform@2.0.0 Process: %v", err)
 	}
-	if string(v2Res.Data()) != `{"job_id":"demo-job-01","marker":"transform-v2"}` {
+	if string(v2Res.Data()) != `{"job_id":"demo-job-01","marker":"transform-v2","processor":"transform@2.0.0"}` {
 		t.Fatalf("transform@2.0.0 output = %s", string(v2Res.Data()))
+	}
+
+	// Resolve and execute custom-echo@1.0.0 with its matching pinned PipelineRef.
+	customPipeID, _ := domain.ParsePipelineID("custom-echo-pipeline")
+	customRef, err := domain.NewPipelineRef(customPipeID, pipeRevV1, customKey)
+	if err != nil {
+		t.Fatalf("NewPipelineRef(custom-echo@1.0.0): %v", err)
+	}
+	customIn, err := application.NewProcessInput(jobID, customRef, json.RawMessage(`{"entity_id":"demo-01"}`), nil)
+	if err != nil {
+		t.Fatalf("NewProcessInput(custom-echo): %v", err)
+	}
+	customProc, err := reg.Resolve(customRef.Processor())
+	if err != nil {
+		t.Fatalf("Resolve(custom-echo): %v", err)
+	}
+	customRes, err := customProc.Process(context.Background(), customIn)
+	if err != nil {
+		t.Fatalf("custom-echo Process: %v", err)
+	}
+	if string(customRes.Data()) != `{"job_id":"demo-job-01","marker":"custom-v1","processor":"custom-echo@1.0.0"}` {
+		t.Fatalf("custom-echo output = %s", string(customRes.Data()))
 	}
 
 	// Duplicate registration rejected at composition boundary.
@@ -149,7 +181,7 @@ func TestBootstrapProcessorPortSubstitution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Process: %v", err)
 	}
-	if string(res.Data()) != `{"job_id":"demo-job-02","marker":"substituted"}` {
+	if string(res.Data()) != `{"job_id":"demo-job-02","marker":"substituted","processor":"transform@1.0.0"}` {
 		t.Fatalf("substituted output = %s", string(res.Data()))
 	}
 }

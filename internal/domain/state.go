@@ -76,6 +76,7 @@ const (
 	JobTransitionProcessingTransientFailure     JobTransitionReason = "processing_transient_failure"
 	JobTransitionProcessingPermanentOrExhausted JobTransitionReason = "processing_permanent_or_exhausted"
 	JobTransitionProcessingDeadlineExhausted    JobTransitionReason = "processing_deadline_exhausted"
+	JobTransitionProcessingBudgetExhausted      JobTransitionReason = "processing_budget_exhausted"
 	JobTransitionAuthorizedProcessingRequeue    JobTransitionReason = "authorized_processing_requeue"
 	JobTransitionResultAndOutboxCommitted       JobTransitionReason = "result_and_outbox_committed"
 	JobTransitionPublishTransientOrAmbiguous    JobTransitionReason = "publish_transient_or_ambiguous"
@@ -86,19 +87,56 @@ const (
 )
 
 // JobTransitionGuard carries pure semantic preconditions for a job transition.
-// Infrastructure enforcement (SQL leases, fences, clocks, broker ACKs) is
+//
+// Semantic interpretation:
+//   - HasValidClaim: a fresh claim has been acquired (for Claim and RecoverExpiredClaim).
+//   - HasCurrentFence + LeaseActive: the caller holds BOTH the current fence AND an
+//     unexpired active lease; matching fence alone is insufficient for active-owner writes.
+//   - ClaimExpired: the existing claim's lease has expired (mutually exclusive with LeaseActive);
+//     used only for recovery reclaim or recovery-driven terminalization upon budget/deadline exhaustion.
+//   - HasRemainingBudget / BudgetExhausted: mutually exclusive retry-budget facts.
+//   - DeadlineExhausted: overall deadline has expired.
+//   - PermanentFailure: failure cause is non-retryable (for active-owner terminal failure).
+//
+// Infrastructure enforcement (SQL leases, DB-time clocks, fences, broker ACKs) is
 // implemented by outbound adapters in later work packages.
 type JobTransitionGuard struct {
 	HasValidClaim            bool
 	HasCurrentFence          bool
-	HasRemainingBudget       bool
-	DeadlineExhausted        bool
+	LeaseActive              bool
 	ClaimExpired             bool
+	HasRemainingBudget       bool
+	BudgetExhausted          bool
+	DeadlineExhausted        bool
+	PermanentFailure         bool
 	ResultAndOutboxCommitted bool
 	ReceiptCommitted         bool
 	AuthorizedRequeue        bool
 	HasNoResultOrOutbox      bool
 	HasImmutableOutbox       bool
+}
+
+func (g JobTransitionGuard) validActiveOwner() bool {
+	return g.HasCurrentFence && g.LeaseActive && !g.ClaimExpired
+}
+
+func validateJobGuardConsistency(from, to JobState, reason JobTransitionReason, guard JobTransitionGuard) error {
+	if guard.LeaseActive && guard.ClaimExpired {
+		return invalidJobGuard(from, to, reason, "contradictory guard: LeaseActive and ClaimExpired cannot both be true")
+	}
+	if guard.HasRemainingBudget && guard.BudgetExhausted {
+		return invalidJobGuard(from, to, reason, "contradictory guard: HasRemainingBudget and BudgetExhausted cannot both be true")
+	}
+	if guard.HasNoResultOrOutbox && guard.HasImmutableOutbox {
+		return invalidJobGuard(from, to, reason, "contradictory guard: HasNoResultOrOutbox and HasImmutableOutbox cannot both be true")
+	}
+	if guard.ResultAndOutboxCommitted && guard.HasNoResultOrOutbox {
+		return invalidJobGuard(from, to, reason, "contradictory guard: ResultAndOutboxCommitted and HasNoResultOrOutbox cannot both be true")
+	}
+	if guard.ReceiptCommitted && guard.HasNoResultOrOutbox {
+		return invalidJobGuard(from, to, reason, "contradictory guard: ReceiptCommitted and HasNoResultOrOutbox cannot both be true")
+	}
+	return nil
 }
 
 // ValidateJobTransition checks whether transitioning a job from `from` to `to`
@@ -140,8 +178,11 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if (from != JobStateAccepted && from != JobStateProcessRetrying) || to != JobStateProcessing {
 			return invalidJobTransition(from, to, reason, "claim requires ACCEPTED or PROCESS_RETRYING -> PROCESSING")
 		}
-		if !guard.HasValidClaim || !guard.HasRemainingBudget || guard.DeadlineExhausted {
-			return invalidJobGuard(from, to, reason, "claim requires valid claim, remaining budget, and unexpired deadline")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.HasValidClaim || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted || guard.ClaimExpired {
+			return invalidJobGuard(from, to, reason, "claim requires valid claim, remaining budget, unexpired deadline, and non-expired claim state")
 		}
 		return nil
 
@@ -149,7 +190,10 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if from != JobStateProcessing || to != JobStateProcessing {
 			return invalidJobTransition(from, to, reason, "expired processing claim recovery requires PROCESSING -> PROCESSING")
 		}
-		if !guard.ClaimExpired || !guard.HasValidClaim || !guard.HasRemainingBudget || guard.DeadlineExhausted {
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.ClaimExpired || guard.LeaseActive || !guard.HasValidClaim || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted {
 			return invalidJobGuard(from, to, reason, "recovery requires expired claim, valid new claim, remaining budget, and unexpired deadline")
 		}
 		return nil
@@ -158,8 +202,11 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if from != JobStateProcessing || to != JobStateProcessRetrying {
 			return invalidJobTransition(from, to, reason, "transient processing failure requires PROCESSING -> PROCESS_RETRYING")
 		}
-		if !guard.HasCurrentFence || !guard.HasRemainingBudget || guard.DeadlineExhausted {
-			return invalidJobGuard(from, to, reason, "transient processing failure requires current fence, remaining budget, and unexpired deadline")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.validActiveOwner() || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted || guard.PermanentFailure {
+			return invalidJobGuard(from, to, reason, "transient processing failure requires active valid owner (current fence + unexpired lease), remaining budget, unexpired deadline, and non-permanent cause")
 		}
 		return nil
 
@@ -167,8 +214,13 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if from != JobStateProcessing || to != JobStateProcessingFailed {
 			return invalidJobTransition(from, to, reason, "permanent/exhausted processing failure requires PROCESSING -> PROCESSING_FAILED")
 		}
-		if !guard.HasCurrentFence && !guard.ClaimExpired {
-			return invalidJobGuard(from, to, reason, "permanent/exhausted processing failure requires current fence or expired claim recovery")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		activeTerminal := guard.validActiveOwner() && (guard.PermanentFailure || guard.BudgetExhausted || guard.DeadlineExhausted)
+		recoveryTerminal := guard.ClaimExpired && !guard.LeaseActive && (guard.BudgetExhausted || guard.DeadlineExhausted)
+		if !activeTerminal && !recoveryTerminal {
+			return invalidJobGuard(from, to, reason, "processing failure requires active valid owner with permanent/exhausted cause, or expired claim recovery with exhausted budget or deadline")
 		}
 		return nil
 
@@ -176,8 +228,23 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if (from != JobStateAccepted && from != JobStateProcessRetrying) || to != JobStateProcessingFailed {
 			return invalidJobTransition(from, to, reason, "pre-claim deadline exhaustion requires ACCEPTED or PROCESS_RETRYING -> PROCESSING_FAILED")
 		}
-		if !guard.DeadlineExhausted {
-			return invalidJobGuard(from, to, reason, "pre-claim deadline exhaustion requires DeadlineExhausted")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.DeadlineExhausted || guard.LeaseActive || guard.ClaimExpired {
+			return invalidJobGuard(from, to, reason, "pre-claim deadline exhaustion requires DeadlineExhausted with no active or expired claim")
+		}
+		return nil
+
+	case JobTransitionProcessingBudgetExhausted:
+		if (from != JobStateAccepted && from != JobStateProcessRetrying) || to != JobStateProcessingFailed {
+			return invalidJobTransition(from, to, reason, "pre-claim budget exhaustion requires ACCEPTED or PROCESS_RETRYING -> PROCESSING_FAILED")
+		}
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.BudgetExhausted || guard.LeaseActive || guard.ClaimExpired {
+			return invalidJobGuard(from, to, reason, "pre-claim budget exhaustion requires BudgetExhausted with no active or expired claim")
 		}
 		return nil
 
@@ -185,8 +252,11 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if from != JobStateProcessingFailed || to != JobStateProcessRetrying {
 			return invalidJobTransition(from, to, reason, "processing requeue requires PROCESSING_FAILED -> PROCESS_RETRYING")
 		}
-		if !guard.AuthorizedRequeue || !guard.HasNoResultOrOutbox {
-			return invalidJobGuard(from, to, reason, "processing requeue requires authorization and absence of committed result/outbox")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.AuthorizedRequeue || !guard.HasNoResultOrOutbox || guard.LeaseActive || guard.ClaimExpired {
+			return invalidJobGuard(from, to, reason, "processing requeue requires authorization, absence of committed result/outbox, and no active or expired claim")
 		}
 		return nil
 
@@ -194,8 +264,11 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if from != JobStateProcessing || to != JobStatePublishPending {
 			return invalidJobTransition(from, to, reason, "result/outbox commit requires PROCESSING -> PUBLISH_PENDING")
 		}
-		if !guard.HasCurrentFence || !guard.ResultAndOutboxCommitted {
-			return invalidJobGuard(from, to, reason, "result/outbox commit requires current fence and atomic result+outbox commit")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.validActiveOwner() || !guard.ResultAndOutboxCommitted {
+			return invalidJobGuard(from, to, reason, "result/outbox commit requires active valid owner (current fence + unexpired lease) and atomic result+outbox commit")
 		}
 		return nil
 
@@ -203,8 +276,11 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if (from != JobStatePublishPending && from != JobStatePublishRetrying) || to != JobStatePublishRetrying {
 			return invalidJobTransition(from, to, reason, "transient/ambiguous publish failure requires PUBLISH_PENDING or PUBLISH_RETRYING -> PUBLISH_RETRYING")
 		}
-		if !guard.HasCurrentFence || !guard.HasRemainingBudget || guard.DeadlineExhausted {
-			return invalidJobGuard(from, to, reason, "transient/ambiguous publish failure requires current fence, remaining budget, and unexpired deadline")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.validActiveOwner() || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted || guard.PermanentFailure {
+			return invalidJobGuard(from, to, reason, "transient/ambiguous publish failure requires active valid owner (current fence + unexpired lease), remaining budget, unexpired deadline, and non-permanent cause")
 		}
 		return nil
 
@@ -212,7 +288,10 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if from != JobStatePublishRetrying || to != JobStatePublishRetrying {
 			return invalidJobTransition(from, to, reason, "expired publish claim recovery requires PUBLISH_RETRYING -> PUBLISH_RETRYING")
 		}
-		if !guard.ClaimExpired || !guard.HasValidClaim || !guard.HasRemainingBudget || guard.DeadlineExhausted {
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.ClaimExpired || guard.LeaseActive || !guard.HasValidClaim || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted {
 			return invalidJobGuard(from, to, reason, "publish claim recovery requires expired claim, valid new claim, remaining budget, and unexpired deadline")
 		}
 		return nil
@@ -221,8 +300,14 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if (from != JobStatePublishPending && from != JobStatePublishRetrying) || to != JobStatePublishFailed {
 			return invalidJobTransition(from, to, reason, "permanent/exhausted publish failure requires PUBLISH_PENDING or PUBLISH_RETRYING -> PUBLISH_FAILED")
 		}
-		if !guard.HasCurrentFence && !guard.DeadlineExhausted && !guard.ClaimExpired {
-			return invalidJobGuard(from, to, reason, "permanent/exhausted publish failure requires current fence, expired claim, or deadline exhaustion")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		activeTerminal := guard.validActiveOwner() && (guard.PermanentFailure || guard.BudgetExhausted || guard.DeadlineExhausted)
+		recoveryTerminal := guard.ClaimExpired && !guard.LeaseActive && (guard.BudgetExhausted || guard.DeadlineExhausted)
+		preClaimExhausted := !guard.LeaseActive && !guard.ClaimExpired && (guard.BudgetExhausted || guard.DeadlineExhausted)
+		if !activeTerminal && !recoveryTerminal && !preClaimExhausted {
+			return invalidJobGuard(from, to, reason, "publish failure requires active valid owner with permanent/exhausted cause, expired claim with exhausted budget/deadline, or pre-claim budget/deadline exhaustion")
 		}
 		return nil
 
@@ -230,8 +315,11 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if from != JobStatePublishFailed || to != JobStatePublishRetrying {
 			return invalidJobTransition(from, to, reason, "publish requeue requires PUBLISH_FAILED -> PUBLISH_RETRYING")
 		}
-		if !guard.AuthorizedRequeue || !guard.HasImmutableOutbox {
-			return invalidJobGuard(from, to, reason, "publish requeue requires authorization and existing immutable outbox event")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.AuthorizedRequeue || !guard.HasImmutableOutbox || guard.LeaseActive || guard.ClaimExpired {
+			return invalidJobGuard(from, to, reason, "publish requeue requires authorization, existing immutable outbox event, and no active or expired claim")
 		}
 		return nil
 
@@ -239,8 +327,11 @@ func ValidateJobTransition(from, to JobState, reason JobTransitionReason, guard 
 		if (from != JobStatePublishPending && from != JobStatePublishRetrying) || to != JobStateCompleted {
 			return invalidJobTransition(from, to, reason, "completion requires PUBLISH_PENDING or PUBLISH_RETRYING -> COMPLETED")
 		}
-		if !guard.HasCurrentFence || !guard.ReceiptCommitted {
-			return invalidJobGuard(from, to, reason, "completion requires current fence and stored broker ACK receipt")
+		if err := validateJobGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.validActiveOwner() || !guard.ReceiptCommitted {
+			return invalidJobGuard(from, to, reason, "completion requires active valid owner (current fence + unexpired lease) and stored broker ACK receipt")
 		}
 		return nil
 
@@ -384,14 +475,33 @@ const (
 )
 
 // PublicationTransitionGuard carries pure semantic preconditions for a publication transition.
+// HasCurrentFence and LeaseActive are both required for ordinary active-owner writes;
+// ClaimExpired is mutually exclusive with LeaseActive and applies only to recovery paths.
 type PublicationTransitionGuard struct {
 	HasValidClaim      bool
 	HasCurrentFence    bool
-	HasRemainingBudget bool
-	DeadlineExhausted  bool
+	LeaseActive        bool
 	ClaimExpired       bool
+	HasRemainingBudget bool
+	BudgetExhausted    bool
+	DeadlineExhausted  bool
+	PermanentFailure   bool
 	ReceiptCommitted   bool
 	AuthorizedRequeue  bool
+}
+
+func (g PublicationTransitionGuard) validActiveOwner() bool {
+	return g.HasCurrentFence && g.LeaseActive && !g.ClaimExpired
+}
+
+func validatePubGuardConsistency(from, to PublicationState, reason PublicationTransitionReason, guard PublicationTransitionGuard) error {
+	if guard.LeaseActive && guard.ClaimExpired {
+		return invalidPubGuard(from, to, reason, "contradictory guard: LeaseActive and ClaimExpired cannot both be true")
+	}
+	if guard.HasRemainingBudget && guard.BudgetExhausted {
+		return invalidPubGuard(from, to, reason, "contradictory guard: HasRemainingBudget and BudgetExhausted cannot both be true")
+	}
+	return nil
 }
 
 // ValidatePublicationTransition checks whether transitioning a publication record
@@ -433,8 +543,11 @@ func ValidatePublicationTransition(from, to PublicationState, reason Publication
 		if (from != PublicationStatePending && from != PublicationStateRetrying) || to != PublicationStateSending {
 			return invalidPubTransition(from, to, reason, "claim requires PENDING or RETRYING -> SENDING")
 		}
-		if !guard.HasValidClaim || !guard.HasRemainingBudget || guard.DeadlineExhausted {
-			return invalidPubGuard(from, to, reason, "claim requires valid claim, remaining budget, and unexpired deadline")
+		if err := validatePubGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.HasValidClaim || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted || guard.ClaimExpired {
+			return invalidPubGuard(from, to, reason, "claim requires valid claim, remaining budget, unexpired deadline, and non-expired claim state")
 		}
 		return nil
 
@@ -442,7 +555,10 @@ func ValidatePublicationTransition(from, to PublicationState, reason Publication
 		if from != PublicationStateSending || to != PublicationStateSending {
 			return invalidPubTransition(from, to, reason, "expired claim recovery requires SENDING -> SENDING")
 		}
-		if !guard.ClaimExpired || !guard.HasValidClaim || !guard.HasRemainingBudget || guard.DeadlineExhausted {
+		if err := validatePubGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.ClaimExpired || guard.LeaseActive || !guard.HasValidClaim || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted {
 			return invalidPubGuard(from, to, reason, "recovery requires expired claim, valid new claim, remaining budget, and unexpired deadline")
 		}
 		return nil
@@ -451,8 +567,11 @@ func ValidatePublicationTransition(from, to PublicationState, reason Publication
 		if from != PublicationStateSending || to != PublicationStateRetrying {
 			return invalidPubTransition(from, to, reason, "transient/ambiguous failure requires SENDING -> RETRYING")
 		}
-		if !guard.HasCurrentFence || !guard.HasRemainingBudget || guard.DeadlineExhausted {
-			return invalidPubGuard(from, to, reason, "transient/ambiguous failure requires current fence, remaining budget, and unexpired deadline")
+		if err := validatePubGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.validActiveOwner() || !guard.HasRemainingBudget || guard.BudgetExhausted || guard.DeadlineExhausted || guard.PermanentFailure {
+			return invalidPubGuard(from, to, reason, "transient/ambiguous failure requires active valid owner (current fence + unexpired lease), remaining budget, unexpired deadline, and non-permanent cause")
 		}
 		return nil
 
@@ -460,12 +579,19 @@ func ValidatePublicationTransition(from, to PublicationState, reason Publication
 		if (from != PublicationStatePending && from != PublicationStateSending && from != PublicationStateRetrying) || to != PublicationStateFailed {
 			return invalidPubTransition(from, to, reason, "permanent/exhausted failure requires PENDING, SENDING, or RETRYING -> FAILED")
 		}
+		if err := validatePubGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
 		if from == PublicationStateSending {
-			if !guard.HasCurrentFence && !guard.ClaimExpired && !guard.DeadlineExhausted {
-				return invalidPubGuard(from, to, reason, "SENDING -> FAILED requires current fence, expired claim, or deadline exhaustion")
+			activeTerminal := guard.validActiveOwner() && (guard.PermanentFailure || guard.BudgetExhausted || guard.DeadlineExhausted)
+			recoveryTerminal := guard.ClaimExpired && !guard.LeaseActive && (guard.BudgetExhausted || guard.DeadlineExhausted)
+			if !activeTerminal && !recoveryTerminal {
+				return invalidPubGuard(from, to, reason, "SENDING -> FAILED requires active valid owner with permanent/exhausted cause, or expired claim with exhausted budget or deadline")
 			}
-		} else if !guard.DeadlineExhausted {
-			return invalidPubGuard(from, to, reason, "pre-claim publication failure requires DeadlineExhausted")
+			return nil
+		}
+		if guard.LeaseActive || guard.ClaimExpired || (!guard.DeadlineExhausted && !guard.BudgetExhausted) {
+			return invalidPubGuard(from, to, reason, "pre-claim publication failure requires DeadlineExhausted or BudgetExhausted with no active or expired claim")
 		}
 		return nil
 
@@ -473,8 +599,11 @@ func ValidatePublicationTransition(from, to PublicationState, reason Publication
 		if from != PublicationStateFailed || to != PublicationStateRetrying {
 			return invalidPubTransition(from, to, reason, "requeue requires FAILED -> RETRYING")
 		}
-		if !guard.AuthorizedRequeue {
-			return invalidPubGuard(from, to, reason, "requeue requires AuthorizedRequeue")
+		if err := validatePubGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.AuthorizedRequeue || guard.LeaseActive || guard.ClaimExpired {
+			return invalidPubGuard(from, to, reason, "requeue requires AuthorizedRequeue with no active or expired claim")
 		}
 		return nil
 
@@ -482,8 +611,11 @@ func ValidatePublicationTransition(from, to PublicationState, reason Publication
 		if from != PublicationStateSending || to != PublicationStateAcked {
 			return invalidPubTransition(from, to, reason, "ACK requires SENDING -> ACKED")
 		}
-		if !guard.HasCurrentFence || !guard.ReceiptCommitted {
-			return invalidPubGuard(from, to, reason, "ACK requires current fence and stored broker receipt")
+		if err := validatePubGuardConsistency(from, to, reason, guard); err != nil {
+			return err
+		}
+		if !guard.validActiveOwner() || !guard.ReceiptCommitted {
+			return invalidPubGuard(from, to, reason, "ACK requires active valid owner (current fence + unexpired lease) and stored broker receipt")
 		}
 		return nil
 

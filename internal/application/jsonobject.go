@@ -12,25 +12,25 @@ import (
 
 const cancelCheckInterval = 64
 
-// ValidateJSONObject verifies that raw is a single, valid UTF-8 JSON object
-// with no trailing tokens and no duplicate object keys at any nesting level
-// (including JSON-escaped equivalent keys). Numeric tokens are validated via
-// json.Decoder.UseNumber without float64 conversion.
+// ValidateJSONObject verifies that raw is a single, valid UTF-8 RFC 8259 JSON
+// object with no trailing tokens and no duplicate object keys at any nesting
+// level (including JSON-escaped equivalent keys). Original raw bytes are
+// validated directly without stripping non-JSON Unicode whitespace, and numeric
+// tokens are decoded via json.Decoder.UseNumber without float64 conversion.
 func ValidateJSONObject(ctx context.Context, raw []byte) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(raw) == 0 {
 		return fmt.Errorf("empty JSON payload: %w", ErrInvalidInput)
 	}
 	if !utf8.Valid(raw) {
 		return fmt.Errorf("invalid UTF-8 in JSON payload: %w", ErrInvalidInput)
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
 	tok, err := dec.Token()
@@ -47,9 +47,15 @@ func ValidateJSONObject(ctx context.Context, raw []byte) error {
 		return err
 	}
 
-	// Reject trailing tokens after the root object.
+	// Reject trailing tokens or non-JSON trailing whitespace after the root object.
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return fmt.Errorf("trailing data after JSON object: %w", ErrInvalidInput)
+	}
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

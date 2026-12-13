@@ -1,5 +1,16 @@
 // Package archtest verifies ADR-009 modular hexagonal dependency constraints
-// against direct production imports reported by the Go toolchain.
+// against direct production imports reported by the Go toolchain (`go list -json`).
+//
+// Limits of import-based enforcement:
+//   - Checks direct production Imports (respecting Go build constraints) and
+//     intentionally excludes transitive Deps and TestImports/XTestImports.
+//   - Prevents prohibited package dependencies (e.g. domain -> net/http,
+//     database/sql, os, log/slog; application/processor -> external SDKs;
+//     processor -> sibling processor), but cannot inspect individual call sites
+//     within an allowed package (such as time.Now() vs explicit time.Time values)
+//     or qualify runtime integration behavior.
+//   - Q-ARCH-03 and future PostgreSQL/Kafka adapter wiring remain deferred until
+//     those adapters are implemented in PR03-PR05.
 package archtest_test
 
 import (
@@ -82,8 +93,41 @@ func isStdlib(importPath string) bool {
 	return !strings.Contains(first, ".")
 }
 
+// isForbiddenInfraStdlib reports whether a Go standard-library package represents
+// infrastructure, external I/O, environment, telemetry, or dynamic-plugin access
+// forbidden in pure domain, application core, or side-effect-free processors.
+func isForbiddenInfraStdlib(importPath string) bool {
+	forbiddenExactOrPrefix := []string{
+		"database",
+		"net",
+		"os",
+		"io/fs",
+		"path/filepath",
+		"syscall",
+		"plugin",
+		"log",
+		"flag",
+		"expvar",
+		"runtime/pprof",
+		"runtime/trace",
+		"embed",
+	}
+	for _, prefix := range forbiddenExactOrPrefix {
+		if hasPrefixOrEqual(importPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasPrefixOrEqual(path, prefix string) bool {
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+func isApplicationBase(path string) bool {
+	return hasPrefixOrEqual(path, "internal/application") &&
+		!hasPrefixOrEqual(path, "internal/application/execution") &&
+		!hasPrefixOrEqual(path, "internal/application/publication")
 }
 
 func familyChild(path, root string) (string, bool) {
@@ -120,13 +164,19 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 
 			switch {
 			case hasPrefixOrEqual(importer, "internal/domain"):
-				// Q-ARCH-01: Domain imports only stdlib and internal/domain descendants.
+				// Q-ARCH-01: Domain imports only pure stdlib and internal/domain descendants.
 				if !impInternal {
 					if !isStdlib(imp) {
 						violations = append(violations, violation{
 							Importer: importer,
 							Imported: imp,
 							Rule:     "Q-ARCH-01: domain must not import third-party packages",
+						})
+					} else if isForbiddenInfraStdlib(imp) {
+						violations = append(violations, violation{
+							Importer: importer,
+							Imported: imp,
+							Rule:     "Q-ARCH-01: domain must not import infrastructure, I/O, or telemetry stdlib packages",
 						})
 					}
 					continue
@@ -140,22 +190,35 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 				}
 
 			case hasPrefixOrEqual(importer, "internal/application"):
-				// Q-ARCH-02: Application imports domain and own allowed subpackages only.
+				// Q-ARCH-02: Application imports pure stdlib, domain, and own allowed subpackages only.
 				if !impInternal {
+					if !isStdlib(imp) {
+						violations = append(violations, violation{
+							Importer: importer,
+							Imported: imp,
+							Rule:     "Q-ARCH-02: application must not import external infrastructure SDKs",
+						})
+					} else if isForbiddenInfraStdlib(imp) {
+						violations = append(violations, violation{
+							Importer: importer,
+							Imported: imp,
+							Rule:     "Q-ARCH-02: application must not import infrastructure, I/O, or concrete telemetry stdlib packages",
+						})
+					}
 					continue
 				}
 				if hasPrefixOrEqual(imported, "internal/domain") {
 					continue
 				}
 				if hasPrefixOrEqual(imported, "internal/application") {
-					// Base application must not import execution or publication.
-					if importer == "internal/application" &&
+					// Application base and its non-execution/publication descendants must not import execution or publication.
+					if isApplicationBase(importer) &&
 						(hasPrefixOrEqual(imported, "internal/application/execution") ||
 							hasPrefixOrEqual(imported, "internal/application/publication")) {
 						violations = append(violations, violation{
 							Importer: importer,
 							Imported: imported,
-							Rule:     "Q-ARCH-02: application base must not import execution or publication",
+							Rule:     "Q-ARCH-02: application base packages must not import execution or publication",
 						})
 					}
 					// Execution and publication must not import each other.
@@ -184,14 +247,27 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 				})
 
 			case hasPrefixOrEqual(importer, "internal/processor"):
-				// Q-ARCH-04: Independent processors import domain, base application port, and own private subpackages only.
+				// Q-ARCH-04: Independent processors import pure stdlib, domain, application base ports, and own private subpackages only.
 				if !impInternal {
+					if !isStdlib(imp) {
+						violations = append(violations, violation{
+							Importer: importer,
+							Imported: imp,
+							Rule:     "Q-ARCH-04: processor must not import external infrastructure SDKs",
+						})
+					} else if isForbiddenInfraStdlib(imp) {
+						violations = append(violations, violation{
+							Importer: importer,
+							Imported: imp,
+							Rule:     "Q-ARCH-04: processor must not import infrastructure, I/O, or telemetry stdlib packages",
+						})
+					}
 					continue
 				}
 				if hasPrefixOrEqual(imported, "internal/domain") {
 					continue
 				}
-				if imported == "internal/application" {
+				if isApplicationBase(imported) {
 					continue
 				}
 				if hasPrefixOrEqual(imported, "internal/processor") {
@@ -243,7 +319,7 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 				if !impInternal {
 					continue
 				}
-				if hasPrefixOrEqual(imported, "internal/domain") || imported == "internal/application" {
+				if hasPrefixOrEqual(imported, "internal/domain") || isApplicationBase(imported) {
 					continue
 				}
 				if hasPrefixOrEqual(imported, "internal/adapter/outbound") {
@@ -334,15 +410,20 @@ func TestRepositoryArchitectureConformance(t *testing.T) {
 }
 
 func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
-	// Positive fixture: all legal edges + test imports ignored + transitive imports not misclassified.
+	// Positive fixture: all legal edges + pure stdlib + private subpackages + test imports ignored.
 	positive := []pkgInfo{
 		{
 			ImportPath:   modulePath + "/internal/domain",
-			Imports:      []string{"errors", "fmt"},
-			XTestImports: []string{modulePath + "/internal/bootstrap"}, // test imports must not trigger production policy
+			Imports:      []string{"errors", "fmt", "slices", "unicode/utf8"},
+			TestImports:  []string{"testing"},
+			XTestImports: []string{modulePath + "/internal/bootstrap", "net/http"},
 		},
 		{
 			ImportPath: modulePath + "/internal/application",
+			Imports:    []string{"bytes", "cmp", "context", "encoding/json", "errors", "fmt", "io", "maps", "reflect", "slices", "unicode/utf8", modulePath + "/internal/domain"},
+		},
+		{
+			ImportPath: modulePath + "/internal/application/ports",
 			Imports:    []string{"context", modulePath + "/internal/domain"},
 		},
 		{
@@ -351,15 +432,21 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		},
 		{
 			ImportPath: modulePath + "/internal/processor/transform",
-			Imports:    []string{"context", modulePath + "/internal/domain", modulePath + "/internal/application"},
+			Imports:    []string{"bytes", "context", "encoding/json", "fmt", "slices", modulePath + "/internal/domain", modulePath + "/internal/application"},
 		},
 		{
 			ImportPath: modulePath + "/internal/adapter/inbound/httpapi",
 			Imports:    []string{"net/http", modulePath + "/internal/domain", modulePath + "/internal/application"},
 		},
 		{
+			ImportPath: modulePath + "/internal/adapter/outbound/postgres",
+			Imports:    []string{"database/sql", "github.com/jackc/pgx/v5", modulePath + "/internal/domain", modulePath + "/internal/application"},
+		},
+		{
 			ImportPath: modulePath + "/internal/bootstrap",
 			Imports: []string{
+				"log/slog",
+				"net/http",
 				modulePath + "/internal/config",
 				modulePath + "/internal/application",
 				modulePath + "/internal/processor/passthrough",
@@ -369,7 +456,7 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		},
 		{
 			ImportPath: modulePath + "/cmd/eventworks",
-			Imports:    []string{modulePath + "/internal/bootstrap", modulePath + "/internal/config"},
+			Imports:    []string{"os", "log/slog", modulePath + "/internal/bootstrap", modulePath + "/internal/config"},
 		},
 	}
 	if got := checkDependencyPolicy(positive); len(got) != 0 {
@@ -381,6 +468,35 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		name string
 		pkg  pkgInfo
 	}{
+		// F03 Domain infrastructure/IO/telemetry stdlib & internal/third-party restrictions (Q-ARCH-01).
+		{
+			name: "domain_imports_net_http",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"net/http"}},
+		},
+		{
+			name: "domain_imports_database_sql",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"database/sql"}},
+		},
+		{
+			name: "domain_imports_os",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"os"}},
+		},
+		{
+			name: "domain_imports_os_exec",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"os/exec"}},
+		},
+		{
+			name: "domain_imports_log_slog",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"log/slog"}},
+		},
+		{
+			name: "domain_imports_runtime_trace",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"runtime/trace"}},
+		},
+		{
+			name: "domain_imports_plugin",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"plugin"}},
+		},
 		{
 			name: "domain_imports_application",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{modulePath + "/internal/application"}},
@@ -405,6 +521,8 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 			name: "domain_imports_third_party",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"github.com/example/sdk"}},
 		},
+
+		// F03 Application isolation, base descendants, and SDK ownership (Q-ARCH-02).
 		{
 			name: "application_imports_processor",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{modulePath + "/internal/processor/passthrough"}},
@@ -422,9 +540,35 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{modulePath + "/internal/application/execution"}},
 		},
 		{
+			name: "application_base_descendant_imports_execution",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/ports", Imports: []string{modulePath + "/internal/application/execution"}},
+		},
+		{
+			name: "application_base_descendant_imports_publication",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/contracts", Imports: []string{modulePath + "/internal/application/publication"}},
+		},
+		{
 			name: "execution_imports_publication",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/execution", Imports: []string{modulePath + "/internal/application/publication"}},
 		},
+		{
+			name: "application_imports_external_pgx_sdk",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"github.com/jackc/pgx/v5"}},
+		},
+		{
+			name: "application_imports_external_kafka_sdk",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"github.com/twmb/franz-go/pkg/kgo"}},
+		},
+		{
+			name: "application_imports_database_sql",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"database/sql"}},
+		},
+		{
+			name: "application_imports_net_http",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"net/http"}},
+		},
+
+		// F03 Processor isolation and SDK/IO restrictions (Q-ARCH-04).
 		{
 			name: "processor_imports_sibling_processor",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/transform", Imports: []string{modulePath + "/internal/processor/passthrough"}},
@@ -437,6 +581,28 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 			name: "processor_imports_bootstrap",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/passthrough", Imports: []string{modulePath + "/internal/bootstrap"}},
 		},
+		{
+			name: "processor_imports_external_kafka_sdk",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/transform", Imports: []string{"github.com/twmb/franz-go/pkg/kgo"}},
+		},
+		{
+			name: "processor_imports_net_http",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/transform", Imports: []string{"net/http"}},
+		},
+		{
+			name: "processor_imports_database_sql",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/passthrough", Imports: []string{"database/sql"}},
+		},
+		{
+			name: "processor_imports_os",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/passthrough", Imports: []string{"os"}},
+		},
+		{
+			name: "processor_imports_execution_subpackage",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/transform", Imports: []string{modulePath + "/internal/application/execution"}},
+		},
+
+		// Adapter, config, and entry restrictions.
 		{
 			name: "inbound_imports_processor",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{modulePath + "/internal/processor/transform"}},
