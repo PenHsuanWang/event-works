@@ -1,6 +1,6 @@
 # EventWorks documentation index
 
-Baseline EW-DOC01 and EW-DESIGN01 merged; EW-DOC02 architecture alignment under review, 2026-12-14. English is the canonical engineering language to avoid maintaining duplicated translations. Start at [AGENTS.md](../AGENTS.md) and [task router](agent/task-router.md) for coding; read this catalog for navigation only.
+EW-DOC01, EW-DESIGN01 and EW-DOC02 merged; EW-DOC03 human developer onboarding candidate, 2026-12-14. English is the canonical engineering language to avoid maintaining duplicated translations. Human developers start at [README](../README.md) and [CONTRIBUTING](../CONTRIBUTING.md); coding agents start at [AGENTS.md](../AGENTS.md) and [task router](agent/task-router.md). This catalog is navigation only.
 
 | Knowledge | Canonical document | Status/role |
 |---|---|---|
@@ -43,4 +43,7 @@ Authority: constitution/accepted ADR for intent; active contracts and current so
 Review work package: [EW-DESIGN01](engineering/work-packages/ew-design01.md).
 
 ## Architecture alignment (EW-DOC02)
-[ADR-009](adr/0009-modular-hexagonal-architecture.md) records the owner-selected architecture; [dependency policy](architecture/component-design.md), [extension rules](design/modules.md) and [qualification](design/qualification.md) define planned conformance. [EW-DOC02 work package](engineering/work-packages/ew-doc02.md) is under review. No source capability changes.
+[ADR-009](adr/0009-modular-hexagonal-architecture.md) records the owner-selected architecture; [dependency policy](architecture/component-design.md), [extension rules](design/modules.md) and [qualification](design/qualification.md) define planned conformance. [EW-DOC02 work package](engineering/work-packages/ew-doc02.md) merged as PR #4; basic CI passed. No source capability changes.
+
+## Human developer onboarding (EW-DOC03)
+[EW-DOC03](engineering/work-packages/ew-doc03.md) consolidates human-facing product overview, architecture, quick start, feature status and collaboration guidance in the root README and CONTRIBUTING. Design/contract authority remains here; source capability is unchanged.

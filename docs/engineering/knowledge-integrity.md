@@ -9,6 +9,7 @@ One canonical home per fact. Product requirements R-xx live in vision, US/UC in 
 | Product scope/requirement | vision/story/use case, roadmap and accepted ADR if boundary changes |
 | Tooling/agent workflow | AGENTS or task router/skills, compatibility and doccheck, not duplicated wrappers |
 | Qualification run | verification with exact commit/run, limitations; status only when justified |
+| Human onboarding summary affected by product/architecture/API/config/status or governance change | Root README and CONTRIBUTING as appropriate; keep summaries aligned with canonical documents, distinguish target/current and avoid duplicate specifications |
 
 Use status labels IMPLEMENTED/CONFIGURED/PLANNED/DEFERRED/BLOCKED for capability, and PASS/FAIL/NOT RUN/NOT VERIFIED for evidence. Do not conflate code existence with production qualification. Historical records immutable except corrections labeled; no auto-import of history. For proposals, explicitly state status; don't claim future endpoints in active OpenAPI.
 

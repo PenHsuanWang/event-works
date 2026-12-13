@@ -1,6 +1,6 @@
 # EW-DOC02 — Modular Hexagonal Architecture Alignment & SDD Conformance
 
-Status: review candidate. Base `944385a5ea4f0beda807ce66741bcc6f3a17367f`; branch `feature/ew-doc02-architecture-alignment`. Owner authorized documentation implementation, branch and PR, not merge or tag. ADR-009 records the selected architecture; other decisions remain gated.
+Status: merged PR #4 at 366446d; basic PR/master CI passed. Planned architecture tests and remaining design/qualification gates are not promoted. Base `944385a5ea4f0beda807ce66741bcc6f3a17367f`; branch `feature/ew-doc02-architecture-alignment`. Owner authorized documentation implementation, branch and PR, not merge or tag. ADR-009 records the selected architecture; other decisions remain gated.
 
 Objective: independently developed/tested ingress, processors and egress within one modular monolith with hexagonal boundaries. Preserve one Go module, shared executable/release, REST ingress, external Kafka, PostgreSQL durability, atomic outbox and activation gates.
 
