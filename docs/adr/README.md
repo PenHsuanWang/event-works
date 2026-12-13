@@ -1,0 +1,13 @@
+# Architecture decision register
+
+Decisions record rationale and consequences. Accepted scope is distinct from proposed implementation details; no document silently promotes a proposal. Add new ADRs instead of rewriting historical decisions; mark superseded IDs with replacement.
+
+| ADR | Status | Decision |
+|---|---|---|
+| [0001](0001-foundation.md) | existing; Go/general boundary selected, foundation design proposed at kickoff | single module, stdlib, explicit bootstrap |
+| [0002](0002-generic-boundary.md) | selected by owner; consolidation | REST ingress, processing, external Kafka egress; no specific enterprise dependencies |
+| [0003](0003-durable-delivery.md) | proposed | PostgreSQL jobs, outbox, at-least-once, fenced claims |
+| [0004](0004-processor-extension.md) | proposed | compiled processors and pinned pipeline revision, no workflow engine |
+| [0005](0005-agent-knowledge.md) | proposed EW-DOC01 | canonical docs, thin agent entry files, indexed progressive disclosure |
+
+Template: title, date, status (proposed/accepted/rejected/superseded), context, options, decision, consequences, affected contract/requirement IDs, evidence and unresolved questions. Acceptance must be recorded by owner/review, not inferred from generation.

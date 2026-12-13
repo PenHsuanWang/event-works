@@ -1,0 +1,17 @@
+# Requirement-to-verification map
+
+Commands below are current only when explicitly marked available. Planned tests are acceptance requirements, not existing suites. Evidence lives in [verification](../verification.md).
+
+| Requirements / stories | Current or target test | Status |
+|---|---|---|
+| Foundation / US-F01 | `make check`, `make race`, TestRoutes/TestLoad/TestBindConflict/TestShutdown; curl health/ready; manual Qualification | available; live shutdown/Docker pending |
+| R-02 / US-03 | domain transition, registry duplicate/unknown, transform/cancel/immutability, race | planned PR02 |
+| R-01/11 / US-01/08 | malformed JSON, body cap, schema, authz, no caller topic, no route before durable admission | planned PR03/04 |
+| R-03/04 / US-02/05 | real PG concurrent idempotency, conflict, rollback, claim/fence, crash/restart, capacity | planned PR04 |
+| R-05/06 / US-06/07 | real test Kafka ACK/partition/offset, outage, ACL deny, ACK/SQL crash injection, stable bytes/id, publish retry without processor | planned PR05 |
+| R-07/08 / US-04/09 | authorized query, redaction, bounded labels, trace propagation, health policy | planned PR06 |
+| R-09/11 / US-10 | non-root/TLS/secret/network, live drain, restart/replicas, load/soak, external service fault tests | planned PR07 |
+| R-10 / US-11 | UI states, permissions, real contract and reconnect | deferred PR08 |
+| R-12 / US-12 | `go run ./tools/doccheck`, `go test ./tools/doccheck`, agent route/usage study | EW-DOC01 tool proposed; actual agent runs pending |
+
+Do not fabricate exact future test names. Add tests with actual file names and links when implemented. For local fast feedback use targeted `go test` in actual package; `make check` includes format, vet, unit and binary build; `make race` separate. CI `go-check` runs pinned version and tidy. Extended qualification manual race/container; no real services in foundation. Fault tests need isolated test data/infra, no company production systems. Record toolchain, commit, commands, status, output summary, skips, artifact path/URL. Scope runtime performance metrics to reproducible workload.
