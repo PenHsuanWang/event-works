@@ -1,0 +1,2 @@
+# Contributing
+Use a fresh branch from master; one work package per PR. Use `feature/ew-pr02-domain` / `fix/...` / `docs/...`; do not merge without review or a recorded owner exception. Run `make check`, add tests near code, and update docs. Do not change repository visibility or add company credentials. Use Conventional Commit-style messages (feat, fix, test, docs, chore). Squash merge and delete merged branches. Never delete ignored files or use `git clean -fdx` as routine cleanup. Do not claim live Kafka/DB validation from mocks. See AGENTS.md.

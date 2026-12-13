@@ -1,0 +1,34 @@
+name: CI
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    name: go-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .go-version
+          cache: false # No dependencies/go.sum at foundation stage.
+      - name: Check toolchain and module hygiene
+        run: |
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+          test -z "$(git ls-files --others --exclude-standard -- go.sum)"
+      - run: make check

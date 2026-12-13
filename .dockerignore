@@ -1,0 +1,12 @@
+.git
+.github
+bin
+dist
+coverage.out
+coverage.html
+.env
+.env.*
+configs/local
+**/*.key
+**/*.p12
+**/*.pfx

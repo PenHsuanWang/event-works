@@ -1,0 +1,19 @@
+# Generated build/test artifacts (root-scoped)
+/bin/
+/dist/
+/coverage.out
+/coverage.html
+*.test
+*.prof
+# Local config and secrets; keep committed examples
+.env
+.env.*
+!.env.example
+/configs/local/
+*.key
+*.p12
+*.pfx
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

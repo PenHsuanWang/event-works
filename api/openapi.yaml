@@ -1,0 +1,52 @@
+openapi: 3.1.0
+info:
+  title: EventWorks — Foundation
+  version: 0.1.0
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      responses:
+        '200':
+          description: Process HTTP endpoint is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {const: ok}
+    head:
+      operationId: headHealth
+      responses:
+        '200':
+          description: Process HTTP endpoint is alive (no body)
+  /readyz:
+    get:
+      operationId: getReadiness
+      responses:
+        '200':
+          description: Foundation HTTP runtime is ready (not business readiness)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {const: ready}
+        '503':
+          description: Runtime is stopping or not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {const: not_ready}
+    head:
+      operationId: headReadiness
+      responses:
+        '200':
+          description: Foundation runtime is ready (no body)
+        '503':
+          description: Runtime is not ready (no body)
