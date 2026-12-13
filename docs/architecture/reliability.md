@@ -44,3 +44,5 @@ sequenceDiagram
 | Shutdown with active work | recoverable state; bounded exit | live signal/active request |
 
 Open decisions: exact lease duration, concurrency, backlog limits, retry budget and ordering policy. Establish SLOs after real workload data; synthetic initial settings are not production sizing.
+
+EW-DESIGN01 candidate detail: [execution](../design/execution.md), [persistence](../design/persistence.md), [configuration](../design/configuration.md). Those documents specify recommended bounds and atomic protocols; not measured SLO or accepted implementation. PR04/05 split is proposed in ADR-006.

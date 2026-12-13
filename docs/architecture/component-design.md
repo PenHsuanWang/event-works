@@ -37,3 +37,5 @@ flowchart TD
 ```
 
 Interface sketch (not actual API): `Processor.Process(context.Context, ProcessInput) (ProcessResult, error)` and `Publisher.Publish(context.Context, Event) (Receipt,error)`. Registry keyed by trusted processor ID/version, not an arbitrary code loader. Persistence ports must express atomic use-case operations (admit with idempotency, commit fenced result/outbox, mark fenced receipt), not generic CRUD that leaks transaction semantics. Use domain value types and explicit errors; transport maps them to HTTP. Avoid broad repository interfaces. No background goroutine from a handler with request-scoped context for durable execution.
+
+Detailed per-module inputs/outputs, interface sketches, lifecycle and coding conventions: [module implementation specification](../design/modules.md). Do not mistake illustrative symbols or target paths for existing packages.

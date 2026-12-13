@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Synthetic transform input v1",
+  "type": "object",
+  "required": [
+    "entity_id",
+    "value"
+  ],
+  "properties": {
+    "entity_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "value": {
+      "type": "number"
+    }
+  },
+  "additionalProperties": true,
+  "not": {
+    "required": [
+      "processed_value"
+    ]
+  }
+}

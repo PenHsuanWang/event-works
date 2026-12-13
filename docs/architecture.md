@@ -31,3 +31,6 @@ Kafka and PostgreSQL can be company-provided, but DB schema/credentials are appl
 
 ## Active baseline
 Only `cmd/eventworks`, `internal/bootstrap`, `internal/config`, `internal/adapter/inbound/httpapi` exist; OpenAPI advertises health endpoints only. No job submission, processors, DB, Kafka or UI. Do not add empty target packages. See [ADR index](adr/README.md), [constitution](constitution.md), [roadmap](roadmap.md).
+
+## Detailed design extension (EW-DESIGN01 candidate)
+Read [design index](design/README.md) by task. Proposed ADR-006 moves minimum atomic outbox storage into PR04 with default business activation off; PR05 integrates actual Kafka relay before live business admission. Detailed [decision register](design/decisions.md) lists environment gates and unaccepted defaults. Actual health-only OpenAPI and source remain unchanged.

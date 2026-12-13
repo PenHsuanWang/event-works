@@ -11,3 +11,10 @@ Decisions record rationale and consequences. Accepted scope is distinct from pro
 | [0005](0005-agent-knowledge.md) | proposed EW-DOC01 | canonical docs, thin agent entry files, indexed progressive disclosure |
 
 Template: title, date, status (proposed/accepted/rejected/superseded), context, options, decision, consequences, affected contract/requirement IDs, evidence and unresolved questions. Acceptance must be recorded by owner/review, not inferred from generation.
+
+## EW-DESIGN01 proposed decisions
+| ADR | Status | Decision |
+|---|---|---|
+| [0006](0006-implementation-sequencing.md) | proposed | safe incremental activation, minimal outbox PR04 |
+| [0007](0007-contract-profile.md) | proposed | strict JSON, exact-body fingerprint |
+| [0008](0008-runtime-persistence.md) | proposed | DB polling/fencing, immutable publication |

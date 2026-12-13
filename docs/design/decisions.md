@@ -1,0 +1,23 @@
+# Design decision and environment register
+
+Status: proposed EW-DESIGN01. Selected: Go, one module, domain-agnostic REST ingress, Kafka egress (existing external broker), no ML or enterprise-specific integration. Other detailed choices are candidates until owner accepts them. ADRs record decisions, not implementation evidence. Do not claim these are corporate requirements.
+
+| ID | Recommended decision / fallback | Owner gate / PR |
+|---|---|---|
+| D-01 | Move minimal outbox storage and atomic result/outbox commit to PR04; publication relay and activation in PR05. Keep public business routes off until safe. | ADR-006, approve before PR04 |
+| D-02 | JSON object payload, strict envelope, reject duplicate keys at all levels, schema Draft 2020-12 local refs only. | ADR-007, PR03 |
+| D-03 | Fingerprint SHA-256 exact request body bytes after bounded read, excluding headers; principal/pipeline scope. Identical bytes only; no semantic canonicalization. Duplicate returns 200 current state + Location. | ADR-007, PR03/04 |
+| D-04 | OIDC/JWT bearer verification with issuer, audience, alg allowlist and trusted JWKS; dev explicit static token adapter only if needed, loopback, never default bypass. | PR03; actual issuer/claims/roles and credential policy needed |
+| D-05 | PostgreSQL 16+ candidate compatibility baseline, actual supported DB version from provider; pgx + reviewed migrations; sqlc/Goose only if benefit demonstrated. | PR04 |
+| D-06 | Fenced DB-time claims, one result and outbox per job; retry budgets by phase; no cancellation in MVP. | ADR-008, PR02/04 |
+| D-07 | franz-go, all ISR acks and idempotent producer; no Kafka transactions needed for SQL outbox; one approved destination and string key per pipeline. | PR05; auth, ACL, topic/key, max record and supported versions from broker owner |
+| D-08 | No strict per-key ordering, no exactly-once, no DLQ topic management. Terminal failure visible in app DB. | PR05/consumer agreement |
+| D-09 | Static immutable pipeline revisions and digest; fail startup if active config invalid; pending jobs with missing old processor visibly fail processing, never reinterpret. Retain old revisions in rollout. | PR02/04/07 |
+| D-10 | Separate payload/read/retry capabilities; principal ownership default, explicitly granted operator cross-resource access, no public diagnostics. | PR03/06 |
+| D-11 | Dev profile values in [configuration](configuration.md), not production limits. Establish workload, latency and recovery objectives before release. | PR04–07 |
+| D-12 | Retention, legal data class, encryption, backup/restore, idempotency replay window must be approved; no silent deletion or reuse while active. | PR04/07 |
+| D-13 | One process initially; 1 replica until concurrent lease/capacity tests and deployment review. K8s service/ingress only app. | PR07 |
+| D-14 | React/TS/Vite, polling first, no SSE until need; embed or separate hosting decision deferred. | PR08 approval |
+| D-15 | Public source license/IP policy, branch rules and release authorization remain owner decisions. | owner |
+
+For unavailable inputs: develop against synthetic contract fixtures and isolated test infra; record blocked real qualification. Never assume a broker, token issuer, DB password, TLS exception, service address, topic or quota. Do not replace a failed integration with a mock and report a real PASS.
