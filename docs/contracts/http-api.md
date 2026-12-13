@@ -1,6 +1,6 @@
 # HTTP API semantic contract
 
-Status: proposed target, except health endpoints in [active OpenAPI](../../api/openapi.yaml). Do not add proposed routes to active OpenAPI until implementation and tests match. OpenAPI 3.1 is the transport source for implemented routes.
+Status: health endpoints active in [active OpenAPI](../../api/openapi.yaml); PR03 admission envelope, error mapping, exact-body fingerprint, and isolated `POST /api/v1/jobs` handler contract accepted and implemented on `feature/ew-pr03-rest-api` (not mounted on live Foundation router). Live business route activation remains gated until PR05 durable execution and Kafka publication. OpenAPI 3.1 is the transport source for implemented routes.
 
 ## Admission
 `POST /api/v1/jobs`, JSON, authenticated principal, `Idempotency-Key` required for durable MVP submissions (proposed). Caller selects a permitted pipeline identifier, never arbitrary Kafka topic, executable processor name, URL or version override. Server derives principal/source identity; caller-supplied metadata is untrusted. Example:

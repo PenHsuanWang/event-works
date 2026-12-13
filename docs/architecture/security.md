@@ -1,6 +1,6 @@
 # Security and data handling
 
-Status: target controls; foundation binds loopback by default and has no business authentication. Do not expose it as a production endpoint.
+Status: PR03 isolated authentication (`internal/adapter/inbound/authjwt`), deny-by-default authorization (`internal/application/authz.go`), bounded strict JSON envelope (`internal/adapter/inbound/httpapi`), and local-only JSON Schema (`internal/adapter/outbound/schema`) implemented on `feature/ew-pr03-rest-api` under Decisions D–G. Live Foundation HTTP runtime remains loopback health-only without active business routes; do not expose it as a production endpoint. Actual identity provider, TLS/CA deployment, and retention policies remain environment decisions.
 
 | Threat | Target control | Package |
 |---|---|---|

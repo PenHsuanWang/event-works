@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Synthetic transform output v1",
+  "type": "object",
+  "required": [
+    "entity_id",
+    "processed_value"
+  ],
+  "properties": {
+    "entity_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "processed_value": {
+      "type": "number"
+    }
+  },
+  "additionalProperties": true,
+  "not": {
+    "required": [
+      "value"
+    ]
+  }
+}

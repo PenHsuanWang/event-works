@@ -389,6 +389,8 @@ func TestRepositoryArchitectureConformance(t *testing.T) {
 		modulePath + "/internal/processor/passthrough",
 		modulePath + "/internal/processor/transform",
 		modulePath + "/internal/adapter/inbound/httpapi",
+		modulePath + "/internal/adapter/inbound/authjwt",
+		modulePath + "/internal/adapter/outbound/schema",
 		modulePath + "/internal/bootstrap",
 		modulePath + "/internal/config",
 		modulePath + "/cmd/eventworks",
@@ -602,7 +604,31 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/transform", Imports: []string{modulePath + "/internal/application/execution"}},
 		},
 
-		// Adapter, config, and entry restrictions.
+		// Adapter, config, and entry restrictions (Q-ARCH-03).
+		{
+			name: "inbound_httpapi_imports_sibling_authjwt",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{modulePath + "/internal/adapter/inbound/authjwt"}},
+		},
+		{
+			name: "inbound_authjwt_imports_sibling_httpapi",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/authjwt", Imports: []string{modulePath + "/internal/adapter/inbound/httpapi"}},
+		},
+		{
+			name: "inbound_httpapi_imports_outbound_schema",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{modulePath + "/internal/adapter/outbound/schema"}},
+		},
+		{
+			name: "outbound_schema_imports_inbound_httpapi",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/schema", Imports: []string{modulePath + "/internal/adapter/inbound/httpapi"}},
+		},
+		{
+			name: "application_imports_jwt_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"github.com/golang-jwt/jwt/v5"}},
+		},
+		{
+			name: "application_imports_jsonschema_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"github.com/santhosh-tekuri/jsonschema/v6"}},
+		},
 		{
 			name: "inbound_imports_processor",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{modulePath + "/internal/processor/transform"}},
