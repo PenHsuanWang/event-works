@@ -149,6 +149,73 @@ func TestContextCancellationPropagationInValidationAndResult(t *testing.T) {
 	}
 }
 
+func makeNestedObjects(depth int) []byte {
+	var buf bytes.Buffer
+	for i := 0; i < depth; i++ {
+		buf.WriteString(`{"a":`)
+	}
+	buf.WriteString(`1`)
+	for i := 0; i < depth; i++ {
+		buf.WriteByte('}')
+	}
+	return buf.Bytes()
+}
+
+func makeNestedEmptyObjects(depth int) []byte {
+	var buf bytes.Buffer
+	for i := 0; i < depth-1; i++ {
+		buf.WriteString(`{"a":`)
+	}
+	buf.WriteString(`{}`)
+	for i := 0; i < depth-1; i++ {
+		buf.WriteByte('}')
+	}
+	return buf.Bytes()
+}
+
+func makeNestedArraysInObject(depth int) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(`{"a":`)
+	for i := 0; i < depth-1; i++ {
+		buf.WriteByte('[')
+	}
+	buf.WriteString(`1`)
+	for i := 0; i < depth-1; i++ {
+		buf.WriteByte(']')
+	}
+	buf.WriteByte('}')
+	return buf.Bytes()
+}
+
+func TestValidateJSONObjectDeepNestingConsistency(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"objects_depth_9999", makeNestedObjects(9999)},
+		{"objects_depth_10000", makeNestedObjects(10000)},
+		{"objects_depth_10001", makeNestedObjects(10001)},
+		{"objects_depth_10005", makeNestedObjects(10005)},
+		{"empty_objects_depth_10000", makeNestedEmptyObjects(10000)},
+		{"empty_objects_depth_10001", makeNestedEmptyObjects(10001)},
+		{"arrays_depth_10000", makeNestedArraysInObject(10000)},
+		{"arrays_depth_10001", makeNestedArraysInObject(10001)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdlibValid := json.Valid(tc.raw)
+			err := application.ValidateJSONObject(context.Background(), tc.raw)
+			if stdlibValid && err != nil {
+				t.Fatalf("%s: json.Valid=true but ValidateJSONObject returned %v", tc.name, err)
+			}
+			if !stdlibValid && !errors.Is(err, application.ErrInvalidInput) {
+				t.Fatalf("%s: json.Valid=false but ValidateJSONObject returned %v (want ErrInvalidInput)", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestProcessInputAndResultImmutableOwnership(t *testing.T) {
 	key := mustKey(t, "stub", "1.0.0")
 	ref := mustPipelineRef(t, key)

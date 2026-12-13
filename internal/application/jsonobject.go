@@ -29,6 +29,9 @@ func ValidateJSONObject(ctx context.Context, raw []byte) error {
 	if !utf8.Valid(raw) {
 		return fmt.Errorf("invalid UTF-8 in JSON payload: %w", ErrInvalidInput)
 	}
+	if !json.Valid(raw) {
+		return fmt.Errorf("invalid JSON syntax: %w", ErrInvalidInput)
+	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
