@@ -1,6 +1,6 @@
 # EventWorks high-level architecture (HLD)
 
-Status: selected generic scope; detailed target design proposed. For current code see [implementation status](implementation-status.md); component responsibilities and dependencies live in [component design](architecture/component-design.md).
+Status: owner-selected generic scope and modular monolith with hexagonal architecture ([ADR-009](adr/0009-modular-hexagonal-architecture.md)); detailed target design proposed. For current code see [implementation status](implementation-status.md); component responsibilities and dependencies live in [component design](architecture/component-design.md).
 
 ## System context and target container view
 ```mermaid
@@ -10,7 +10,10 @@ flowchart LR
   subgraph EW[EventWorks modular monolith]
     H --> A[Application use cases]
     A --> W[Bounded execution worker]
-    W --> P[Registered processor]
+    W --> P[Processor port / immutable registry]
+    P --> PA[Compiled processor A]
+    P --> PB[Compiled processor B]
+    P --> PC[Future compiled processor]
     W --> O[Result and outbox transaction]
     O --> R[Outbox relay]
   end
@@ -26,7 +29,7 @@ Kafka and PostgreSQL can be company-provided, but DB schema/credentials are appl
 ## Design decisions
 - API-first, one registered processor per named pipeline, configuration-driven routing; no arbitrary DAG or scripts. Go stdlib HTTP, franz-go and pgx/sqlc/Goose candidates introduced in dedicated work packages; no third-party packages in foundation.
 - Durable asynchronous path is target: auth/schema/admission → worker → processing → atomic result/outbox → relay → ACK receipt. See [job contract](contracts/job-persistence.md) and [reliability](architecture/reliability.md).
-- Single process and one replica first. Split API/worker/relay or embed/separate UI only when measured load or deployment policy warrants. Multi-replica requires claim/fence and shutdown evidence. No cluster provisioning in app manifests.
+- Single executable, process and one replica first. Independently develop/test inbound adapters, each compiled processor, persistence and publication adapters against explicit ports; compile and deploy together. Split API/worker/relay only after a separate reviewed ADR justified by measured load, isolation or deployment policy; UI hosting remains deferred. Multi-replica requires claim/fence and shutdown evidence. No cluster provisioning in app manifests.
 - Application/domain import direction distinct from runtime arrows. No adapter code in core. Configuration parsed at startup and passed as typed values. Interfaces near consumer; dependencies wired in bootstrap.
 
 ## Active baseline

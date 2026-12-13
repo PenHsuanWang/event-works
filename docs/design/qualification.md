@@ -32,3 +32,18 @@ Use reproducible load generator (k6 or Go tool), fixed seed synthetic input, fix
 
 ## Release gates
 M0 Foundation requires Q-F01, doc/CI evidence, owner governance. M1 pure core + admission runtime requires Q-02/03/04; no external business traffic yet. M2 requires Q-05 including real broker and end-to-end, default-disabled deployment, explicit activation permission. M3 requires Q-06/07, actual intended environment security, approved retention/backup/restore and SLO. UI optional independent gate. Failed or skipped mandatory test blocks qualification except documented owner exception for non-production development; never label skipped test passed. No v1.0 until required live integrations and operational gates. Use [delivery report](../engineering/templates/delivery-report.md).
+
+## Architecture conformance (planned, ADR-009)
+These IDs extend Q-02A/B and later adapter gates; design requirements, not executed tests. Use the canonical [dependency policy](../architecture/component-design.md). PR02 introduces a deterministic standard-library check of direct internal production imports (e.g. go list or parser with build constraints considered); inspect descendants and internal helpers, test rejection of representative forbidden edges. Do not misclassify legitimate transitive imports. Extend rules as package families appear. Include check in existing go test ./... / make check; no new workflow/dependency. Unit/composition tests prove behavior; scoped diff review proves extension isolation.
+
+| ID | Requirement / gate | Assertion and evidence |
+|---|---|---|
+| Q-ARCH-01 | C-02 / PR02 | Domain has no application, adapter, concrete processor, config, bootstrap or telemetry/infra SDK imports; negative fixture. |
+| Q-ARCH-02 | C-02/03 / PR02 | Application base/ports do not import concrete processors, adapters or bootstrap; no execution/publication cross-imports when present. |
+| Q-ARCH-03 | C-02 / PR03–05 | Adapters do not import each other or sibling implementations; SDKs at owning boundaries; isolated contract tests. |
+| Q-ARCH-04 | R-02/C-03 / PR02 | Independent reference processors do not import each other or adapters; isolated unit tests. |
+| Q-ARCH-05 | R-02/US-03 / PR02 | Add/register second or test-only processor against unchanged core port/registry; diff/fixture proves no edits to existing processor or unrelated runtime logic. |
+| Q-ARCH-06 | C-02 / PR02, extend PR04–05 | Substitute processor via port; later substitute persistence/publisher with fakes without domain edits; real DB/Kafka qualification separate. |
+| Q-ARCH-07 | C-02/03 / PR02, extend PR03–05 | Composition fixture wires multiple trusted IDs/versions; duplicate/unknown config rejected; later verify actual adapter wiring and activation gates. |
+
+PR02 must execute Q-ARCH-01/02/04/05 and applicable processor portions of 06/07. Unimplemented adapter/runtime portions are out of scope, not PASS. Extend checks with actual packages and report test names, commands, commit and findings.

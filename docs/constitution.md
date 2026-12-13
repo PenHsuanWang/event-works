@@ -5,7 +5,7 @@ Status: proposed EW-DOC01 consolidation of owner-selected boundaries and establi
 | ID | Invariant |
 |---|---|
 | C-01 | Domain-agnostic Go service; REST JSON is the business ingress and Kafka is the business event egress. No mandatory ML/enterprise system, broker deployment/admin or Kafka consumer runtime. Ops query HTTP is a separate management surface. |
-| C-02 | One Go module and modular monolith first; explicit composition root; imports point inward. Domain independent of adapters, transport, telemetry and environment. Consumer owns narrow ports. |
+| C-02 | One Go module and modular monolith first (owner-selected architecture, ADR-009); explicit composition root; imports point inward. Domain independent of adapters, transport, telemetry and environment. Consumer owns narrow ports. Concrete processor modules and inbound/outbound adapters must remain independently testable and must not import sibling implementations. Initial release/deployment is shared; independent runtime extraction requires a new decision. See [dependency policy](architecture/component-design.md). |
 | C-03 | Business processors are compiled and registered by trusted code. Named, versioned pipeline config controls allowed destinations. No arbitrary topic/URL, script, dynamic loading or unapproved plugin framework. |
 | C-04 | A successful asynchronous admission means durable commit; no in-memory fallback that claims durability. Idempotency is scoped to authenticated principal/pipeline; same key with conflicting content rejected. |
 | C-05 | Result and outbox are atomic; stable event identity and immutable publication bytes; ACK before completion; duplicate delivery possible across SQL/Kafka crash window. Publish retry never invokes processor. |

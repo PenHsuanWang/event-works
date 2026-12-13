@@ -1,12 +1,13 @@
 # Engineering roadmap and release gates
 
-Status as of master `c010abb3d9ef1f345e1e1316e746d578abeefa4d`; EW-DESIGN01 sequencing below is a proposal requiring review. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
+Status as of master `944385a5ea4f0beda807ce66741bcc6f3a17367f`; EW-DESIGN01 documents merged, detailed sequencing still requires review. EW-DOC02 records owner-selected architecture and proposed conformance. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
 
 | Work package | Scope | Exit gate | State |
 |---|---|---|---|
 | EW-PR01 | Foundation, module, CI, docs, health, container | pinned Go/race, real container smoke, live shutdown, remote CI | basic CI/local PASS; qualification pending |
 | EW-DOC01 | Canonical product/design/agent knowledge | structural validation, no runtime edits; tool smoke/token study tracked | merged PR #2; basic CI PASS |
-| EW-DESIGN01 | Detailed contracts, LLD, draft fixtures, coding packets, QA | design review, doccheck, proposed decision gates | candidate, no runtime edits |
+| EW-DESIGN01 | Detailed contracts, LLD, draft fixtures, coding packets, QA | design review, doccheck, proposed decision gates | merged PR #3; basic master CI PASS; decisions pending |
+| [EW-DOC02](engineering/work-packages/ew-doc02.md) | Modular hexagonal architecture alignment | ADR-009, dependency policy, extension rules, Q-ARCH specs, doccheck | review candidate, no runtime edits |
 | [EW-PR02](engineering/work-packages/ew-pr02.md) | Domain, processor interface/registry and reference processors | pure Go invariant/registry/transform tests, dependency boundary | planned |
 | [EW-PR03](engineering/work-packages/ew-pr03.md) | REST semantic contract, validation, auth/authorization, idempotency contract | negative/security/contract tests; no public unfinished admission | planned |
 | [EW-PR04](engineering/work-packages/ew-pr04.md) | PostgreSQL migrations, durable admission, worker, leases/fencing, minimum atomic outbox storage (proposed ADR-006) | transaction rollback, restart, concurrent claims, atomic result/outbox; isolated admission semantics | planned |
@@ -19,4 +20,4 @@ M0 foundation (PR01, docs parallel); M1 core processing/admission (PR02–04); M
 
 Proposed defaults and owner gates are in [decision register](design/decisions.md). Open decisions and owner gates: authentication mechanism/principal scope (PR03), schema version/canonical fingerprint (PR03/04), retention/limits/lease (PR04), Kafka auth/topic/key and ordering/retry policy (PR05), ops authorization/SLO (PR06/07), UI hosting (PR08), license/IP and repository ruleset (owner). Do not resolve by inventing corporate settings.
 
-Next bounded implementation: [EW-PR02](engineering/work-packages/ew-pr02.md), after Foundation gates or explicit documented exception. Use [task packet](engineering/templates/task-packet.md) for new packages and [delivery report](engineering/templates/delivery-report.md) for evidence.
+Next bounded implementation: [EW-PR02](engineering/work-packages/ew-pr02.md), after architecture alignment review and Foundation gates or explicit documented exception, with applicable PR02 decisions reviewed. Use [task packet](engineering/templates/task-packet.md) for new packages and [delivery report](engineering/templates/delivery-report.md) for evidence.
