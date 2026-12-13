@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source_baseline": "9768873f12d538ebc92db9f4509efc121a4a0595",
-  "note": "Source baseline plus proposed EW-DOC01 overlay. Actual paths are present in resulting tree; planned paths are not existence assertions. HTTP status is health-only. CMP-DOCS is tooling, not runtime. Symbols are navigation hints, verify source.",
+  "note": "Source baseline remains Foundation; DOC01 tooling and DESIGN01/DOC02 documents do not change runtime. Actual paths present; planned paths not existence assertions. HTTP health only. Symbols are navigation hints, verify source.",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -153,7 +153,9 @@
       "test_paths": [],
       "symbols": [],
       "target_paths": [
-        "internal/processor"
+        "internal/processor",
+        "internal/processor/passthrough",
+        "internal/processor/transform"
       ],
       "contract": "docs/contracts/processor-pipeline.md",
       "requirements": [

@@ -39,3 +39,20 @@ flowchart TD
 Interface sketch (not actual API): `Processor.Process(context.Context, ProcessInput) (ProcessResult, error)` and `Publisher.Publish(context.Context, Event) (Receipt,error)`. Registry keyed by trusted processor ID/version, not an arbitrary code loader. Persistence ports must express atomic use-case operations (admit with idempotency, commit fenced result/outbox, mark fenced receipt), not generic CRUD that leaks transaction semantics. Use domain value types and explicit errors; transport maps them to HTTP. Avoid broad repository interfaces. No background goroutine from a handler with request-scoped context for durable execution.
 
 Detailed per-module inputs/outputs, interface sketches, lifecycle and coding conventions: [module implementation specification](../design/modules.md). Do not mistake illustrative symbols or target paths for existing packages.
+
+## Package dependency policy (ADR-009)
+Rows import columns; allowed is permission, not a requirement. The table governs direct internal production imports across module families, including descendants. Same-family imports are not unrestricted: domain remains acyclic, application base contracts never import execution/publication, execution and publication never import each other, and concrete processors or adapters never import sibling implementations. Runtime arrows are not import arrows.
+
+| Importer | Domain | Application | Processor | Inbound | Outbound | Bootstrap |
+|---|---|---|---|---|---|---|
+| Domain | own | no | no | no | no | no |
+| Application | yes | own | no | no | no | no |
+| Processor | yes | port only | own | no | no | no |
+| Inbound | yes | use case/port | no | own | no | no |
+| Outbound | yes | port only | no | no | own | no |
+| Bootstrap | yes | yes | yes | yes | yes | own |
+
+- `cmd/eventworks` imports bootstrap/config only among internal packages. Bootstrap is the composition root and only cross-implementation production wiring location.
+- Config parses typed immutable settings; must not import business/adapter/bootstrap code. Pass module-local values via constructors; no global config dependency in core. Observability may use narrow core contracts and wrap boundaries through bootstrap; domain remains telemetry-independent. Application receives instrumentation through narrow ports, not concrete observability or SDKs. Concrete SDK imports confined to owning adapter/instrumentation boundary.
+- Processors/adapters may use their own private subpackages and reviewed pure helpers, not sibling implementations. Avoid generic shared utility packages; new shared packages require explicit ownership and policy.
+- Go internal visibility and cycle checks alone do not enforce these rules. Implement deterministic import conformance tests in PR02; extend with new families as they appear. See [QA](../design/qualification.md). No empty scaffolds or runtime splitting.

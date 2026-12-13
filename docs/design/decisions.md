@@ -21,3 +21,6 @@ Status: proposed EW-DESIGN01. Selected: Go, one module, domain-agnostic REST ing
 | D-15 | Public source license/IP policy, branch rules and release authorization remain owner decisions. | owner |
 
 For unavailable inputs: develop against synthetic contract fixtures and isolated test infra; record blocked real qualification. Never assume a broker, token issuer, DB password, TLS exception, service address, topic or quota. Do not replace a failed integration with a mock and report a real PASS.
+
+## Architecture alignment (EW-DOC02)
+D-16: Owner selected modular monolith + hexagonal architecture ([ADR-009](../adr/0009-modular-hexagonal-architecture.md)); single initial executable/deployment, independent module development, no runtime split in MVP. D-13 topology is consistent; replica qualification and future split remain gated. No blanket approval of D-01–D-15, especially D-06/D-09. Record remaining decisions in their responsible work packages.

@@ -18,3 +18,10 @@ Template: title, date, status (proposed/accepted/rejected/superseded), context, 
 | [0006](0006-implementation-sequencing.md) | proposed | safe incremental activation, minimal outbox PR04 |
 | [0007](0007-contract-profile.md) | proposed | strict JSON, exact-body fingerprint |
 | [0008](0008-runtime-persistence.md) | proposed | DB polling/fencing, immutable publication |
+
+## Owner-selected architecture alignment
+| ADR | Status | Decision |
+|---|---|---|
+| [0009](0009-modular-hexagonal-architecture.md) | owner-selected direction; recording under review | modular monolith, hexagonal boundaries, independent module development, shared initial runtime |
+
+ADR-009 does not promote ADR-003/004/005/006/007/008 or their detailed parameters.

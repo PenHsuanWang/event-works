@@ -23,3 +23,6 @@ The documentation overlay and standard-library doccheck were tested against a co
 
 ## Merged EW-DOC01 evidence
 PR [#2](https://github.com/PenHsuanWang/event-works/pull/2) merged to `c010abb3d9ef1f345e1e1316e746d578abeefa4d`. PR [CI #3](https://github.com/PenHsuanWang/event-works/actions/runs/49139797631) SUCCESS and master [CI #4](https://github.com/PenHsuanWang/event-works/actions/runs/49139867413) SUCCESS (exact configured Go 1.27.5, go-check basic workflow). Same Git tree as feature commit. No manual qualification run found for initial or merged commit. Race/container exact-toolchain beyond owner local evidence, live agent benchmark and production integration remain unverified. EW-DESIGN01 introduces design artifacts only; [QA plan](design/qualification.md) is planned acceptance, not executed product tests.
+
+## Merged EW-DESIGN01 evidence
+PR [#3](https://github.com/PenHsuanWang/event-works/pull/3) merged to `944385a5ea4f0beda807ce66741bcc6f3a17367f`; master [CI run 49142989013](https://github.com/PenHsuanWang/event-works/actions/runs/49142989013) reported SUCCESS via GitHub Actions API. Basic CI only; design/ADR review, runtime integration and Foundation qualification remain distinct. EW-DOC02 introduces planned architecture conformance IDs, not executable tests or runtime evidence; candidate CI/review must be recorded when observed.
