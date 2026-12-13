@@ -1,20 +1,22 @@
-# EventWorks foundation verification — 2026-12-14
-Status: EW_PR01_QUALIFICATION_PENDING (not a production release).
+# Qualification evidence ledger
 
-The existing public remote `PenHsuanWang/event-works` was inspected: size 0, default branch master, no branches. No remote files, settings, or refs were changed.
+As of 2026-12-14, source `9768873f12d538ebc92db9f4509efc121a4a0595`. Evidence is scoped; no production release. Earlier compatibility tests are retained in [historical report](history/foundation-pre-push.md).
 
-Executed in an isolated copy with Go 1.23.2; only the copy's go.mod minimum was temporarily changed to 1.23.2. The deliverable retains Go 1.27.5. An exact toolchain download was attempted and failed due to DNS/network restrictions.
+| Evidence | Result | Source / limit |
+|---|---|---|
+| Exact Go 1.27.5 darwin/arm64; make check, make race | PASS | owner supplied terminal output; three test packages and CGO-disabled build; local checkout hash not independently captured |
+| Live GET /healthz and /readyz | PASS body | owner terminal curl; no status code or shutdown evidence from that run |
+| Remote CI #1 `go-check` | PASS | [run 49135842303](https://github.com/PenHsuanWang/event-works/actions/runs/49135842303), job 151149282399; checkout/setup/toolchain+tidy/make check succeeded |
+| Static code review | PASS for foundation scope | source inspected; no DB/Kafka code; not a security audit |
+| Live exact-toolchain SIGTERM/drain | NOT VERIFIED | unit shutdown test covers pre-cancelled context, compatibility copy had SIGTERM smoke |
+| Docker build/runtime | NOT VERIFIED | Docker config inspected; no manual workflow run found for baseline |
+| OpenAPI semantic validation | NOT VERIFIED | earlier YAML syntax only |
+| Branch protection | NOT CONFIGURED at inspection | master protected=false; governance outside docs patch |
+| Real PostgreSQL/Kafka, performance, UI | OUT OF SCOPE | not implemented |
+| Cross-agent actual auto-load and token usage | NOT MEASURED | file compatibility based on official docs; run smoke plan before claiming savings |
 
-| Check | Result |
-|---|---|
-| make check (gofmt, vet, unit tests, CGO-disabled build) | PASS on compatibility copy |
-| make race | PASS on compatibility copy |
-| go mod tidy (unchanged go.mod, no go.sum generated) | PASS on compatibility copy |
-| Live HTTP GET health/readiness, HEAD health, job POST 404, SIGTERM clean exit | PASS on compatibility copy |
-| YAML syntax parsing (8 files) | PASS; not semantic GitHub Actions/OpenAPI validation |
-| Go 1.27.5 exact toolchain | NOT RUN (download failed) |
-| Docker build and Compose smoke | NOT RUN (Docker unavailable) |
-| Remote GitHub Actions, ruleset, Projects board | NOT RUN / NOT CONFIGURED |
-| Real DB/Kafka tests | OUT OF SCOPE; components not implemented |
+Go patch version currently 1.27.5; use `.go-version`, `go.mod`, Dockerfile and CI consistently. Review immutable action/image pins before governed deployment. No license selected. Extend ledger with exact run link, commit, environment and measured results; never overwrite a failure with an unsupported PASS. For targeted commands see [verification map](agent/verification-map.md).
 
-Actions and Docker images use mutable version tags; pin reviewed immutable references before governed deployment. No license selected; confirm public release rights before pushing. See docs/ew-pr01.md for remaining gates.
+## EW-DOC01 candidate evidence (local compatibility copy)
+
+The documentation overlay and standard-library doccheck were tested against a copy of the foundation with Go 1.23.2 linux/amd64, temporarily lowering only the copy's go.mod version. `go run ./tools/doccheck`, `go test ./tools/doccheck`, `go vet ./...`, `go test -count=1 ./...`, application binary build, `make check`, `make race` and checker gofmt verification passed. This is not exact-toolchain qualification or remote CI for EW-DOC01. The delivered patch does not change go.mod, service code or workflows. Real CLI auto-load, token usage, semantic contract validation and Docker remain unverified.

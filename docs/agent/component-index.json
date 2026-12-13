@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "source_baseline": "9768873f12d538ebc92db9f4509efc121a4a0595",
+  "note": "Source baseline plus proposed EW-DOC01 overlay. Actual paths are present in resulting tree; planned paths are not existence assertions. HTTP status is health-only. CMP-DOCS is tooling, not runtime. Symbols are navigation hints, verify source.",
+  "components": [
+    {
+      "id": "CMP-ENTRY",
+      "status": "implemented",
+      "actual_paths": [
+        "cmd/eventworks/main.go"
+      ],
+      "test_paths": [],
+      "symbols": [
+        "main"
+      ],
+      "target_paths": [],
+      "contract": "docs/agent/code-navigation.md",
+      "requirements": [
+        "R-09"
+      ]
+    },
+    {
+      "id": "CMP-BOOT",
+      "status": "implemented",
+      "actual_paths": [
+        "internal/bootstrap/server.go"
+      ],
+      "test_paths": [
+        "internal/bootstrap/server_test.go"
+      ],
+      "symbols": [
+        "Run",
+        "TestBindConflict",
+        "TestShutdown"
+      ],
+      "target_paths": [],
+      "contract": "docs/agent/code-navigation.md",
+      "requirements": [
+        "R-09"
+      ]
+    },
+    {
+      "id": "CMP-CONFIG",
+      "status": "implemented",
+      "actual_paths": [
+        "internal/config/config.go"
+      ],
+      "test_paths": [
+        "internal/config/config_test.go"
+      ],
+      "symbols": [
+        "Config",
+        "Load",
+        "TestLoad"
+      ],
+      "target_paths": [],
+      "contract": "docs/agent/code-navigation.md",
+      "requirements": [
+        "R-09"
+      ]
+    },
+    {
+      "id": "CMP-HTTP",
+      "status": "implemented",
+      "actual_paths": [
+        "internal/adapter/inbound/httpapi/router.go",
+        "api/openapi.yaml"
+      ],
+      "test_paths": [
+        "internal/adapter/inbound/httpapi/router_test.go"
+      ],
+      "symbols": [
+        "New",
+        "write",
+        "TestRoutes"
+      ],
+      "target_paths": [],
+      "contract": "docs/contracts/http-api.md",
+      "requirements": [
+        "R-01",
+        "R-07"
+      ]
+    },
+    {
+      "id": "CMP-BUILD",
+      "status": "configured",
+      "actual_paths": [
+        "go.mod",
+        ".go-version",
+        "Makefile",
+        "Dockerfile",
+        "compose.yaml"
+      ],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [],
+      "contract": "docs/operations/runtime.md",
+      "requirements": [
+        "R-09"
+      ]
+    },
+    {
+      "id": "CMP-CI",
+      "status": "configured",
+      "actual_paths": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/qualification.yml"
+      ],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [],
+      "contract": "docs/verification.md",
+      "requirements": [
+        "R-09",
+        "R-12"
+      ]
+    },
+    {
+      "id": "CMP-DOMAIN",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/domain"
+      ],
+      "contract": "docs/contracts/job-persistence.md",
+      "requirements": [
+        "R-02",
+        "R-03"
+      ]
+    },
+    {
+      "id": "CMP-APP",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/application"
+      ],
+      "contract": "docs/architecture/component-design.md",
+      "requirements": [
+        "R-02",
+        "R-03",
+        "R-07"
+      ]
+    },
+    {
+      "id": "CMP-PROC",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/processor"
+      ],
+      "contract": "docs/contracts/processor-pipeline.md",
+      "requirements": [
+        "R-02"
+      ]
+    },
+    {
+      "id": "CMP-WORKER",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/application/execution"
+      ],
+      "contract": "docs/architecture/reliability.md",
+      "requirements": [
+        "R-04",
+        "R-06"
+      ]
+    },
+    {
+      "id": "CMP-PG",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/adapter/outbound/postgres"
+      ],
+      "contract": "docs/contracts/job-persistence.md",
+      "requirements": [
+        "R-03",
+        "R-04",
+        "R-05"
+      ]
+    },
+    {
+      "id": "CMP-KAFKA",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/adapter/outbound/kafka"
+      ],
+      "contract": "docs/contracts/event.md",
+      "requirements": [
+        "R-05",
+        "R-06"
+      ]
+    },
+    {
+      "id": "CMP-RELAY",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/application/publication"
+      ],
+      "contract": "docs/architecture/reliability.md",
+      "requirements": [
+        "R-05",
+        "R-06"
+      ]
+    },
+    {
+      "id": "CMP-OBS",
+      "status": "planned",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "internal/observability"
+      ],
+      "contract": "docs/operations/runtime.md",
+      "requirements": [
+        "R-08"
+      ]
+    },
+    {
+      "id": "CMP-DOCS",
+      "status": "configured",
+      "actual_paths": [
+        "AGENTS.md",
+        "docs/README.md",
+        "tools/doccheck/main.go"
+      ],
+      "test_paths": [
+        "tools/doccheck/main_test.go"
+      ],
+      "symbols": [],
+      "target_paths": [],
+      "contract": "docs/engineering/knowledge-integrity.md",
+      "requirements": [
+        "R-12"
+      ]
+    },
+    {
+      "id": "CMP-UI",
+      "status": "deferred",
+      "actual_paths": [],
+      "test_paths": [],
+      "symbols": [],
+      "target_paths": [
+        "web"
+      ],
+      "contract": "docs/product/operations-ui.md",
+      "requirements": [
+        "R-10"
+      ]
+    }
+  ]
+}

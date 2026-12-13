@@ -1,0 +1,21 @@
+# Implementation status — as-built snapshot
+
+Observed `master` at `9768873f12d538ebc92db9f4509efc121a4a0595`, 2026-12-14 (Taipei), initial 36-file commit. This is a source/evidence baseline, not a claim about later commits. EW-DOC01 itself adds documentation/tooling only. Verify actual checkout before modifying code.
+
+| Component | State | Evidence / limitation |
+|---|---|---|
+| Entry / config / bootstrap / HTTP adapter | IMPLEMENTED | Go stdlib, JSON logging, signal cancellation, bounded server timeouts, GET/HEAD health/ready |
+| OpenAPI | IMPLEMENTED (health only) | `api/openapi.yaml`; job POST 404 by design |
+| Go module / build / unit tests | IMPLEMENTED, basic PASS | local Go 1.27.5 darwin/arm64 and remote Linux CI #1 |
+| Dockerfile / Compose | CONFIGURED | static non-root/read-only/loopback review; execution not evidenced |
+| Domain, processor, registry | PLANNED | PR02; no paths yet |
+| Business REST, auth, schemas | PLANNED | PR03–04; not exposed |
+| PostgreSQL, job worker, lease | PLANNED | PR04 |
+| Kafka publisher, outbox | PLANNED | PR05 |
+| Operations APIs, metrics/traces | PLANNED | PR06; slog already present |
+| Kubernetes deployment | PLANNED | PR07 |
+| Web UI | DEFERRED | PR08 optional, separate design |
+
+Current exact routes: GET/HEAD `/healthz`, GET/HEAD `/readyz`; health always 200 while serving, ready returns 503 when its atomic flag is false. Readiness is HTTP runtime only. Config: only `EVENTWORKS_HTTP_ADDR`; local default `127.0.0.1:8080`, Docker sets `:8080`. No third-party Go dependencies or go.sum. CI `go-check` passed for source baseline; [evidence](verification.md). Extended qualification and branch protection pending at last inspection. No license selected. Public repository must use synthetic examples.
+
+Update this file in every PR changing behavior or evidence: include source revision or explicit candidate branch, changed path/contract IDs, status, test reference, and remaining limitations. Do not increment status because a design document exists. A documented source revision can remain older than a docs-only commit if code is unchanged and that distinction is explicit. For file-level navigation see [component index](agent/component-index.json).

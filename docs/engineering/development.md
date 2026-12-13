@@ -1,0 +1,12 @@
+# Engineering workflow and preflight
+
+Start at [AGENTS](../../AGENTS.md) and [task router](../agent/task-router.md). Read only task-relevant source/contracts. Use latest intended master unless task explicitly names another base; record base SHA. Inspect `git status --short --branch`, `git diff --stat`, `git rev-parse HEAD`, `go version`, and `go env GOVERSION` (avoid dumping full environment/secrets). Check Go version from `.go-version`; `GOTOOLCHAIN=local` can avoid unexpected network downloads. Verify `make`, C compiler for race, Docker availability only when needed. Do not install tools or change global config without permission.
+
+## Change loop
+1. Define scope, non-goals, expected requirements/contract IDs and affected packages. Find existing code/tests with component index and `rg` or Go tooling. Confirm paths/symbols; proposed paths do not exist yet.
+2. Plan small changes and acceptance checks. For cross-boundary changes identify failure, auth, idempotency, and observability implications. Escalate contradictions; no broad unrelated refactor.
+3. Use focused tests first (`go test ./internal/...` with target package or `-run`), then `make check` and relevant race/integration tests. Follow [verification map](../agent/verification-map.md); no fake fixtures for real dependency acceptance.
+4. Review `git diff --check`, `git diff --stat`, relevant changed code/tests and doc paths; `go run ./tools/doccheck` after docs change. Keep sensitive or generated local data untracked. Inspect staged diff before public push. No `git clean -fdx`, destructive reset, force push or deleting ignored files.
+5. Record [delivery report](templates/delivery-report.md) with base/head, evidence and residual risk. Open PR only when requested or explicitly in task; don't merge/tag without authorization. Do not silently bypass failing CI. A blocked workflow is not a pass.
+
+Branch examples `feature/ew-pr02-domain`, `docs/ew-doc01-agent-knowledge`, `fix/...`, `test/...`; short-lived branches, scoped commits and squash merge recommended. One owner for shared `go.mod`, OpenAPI, migrations, registry wiring and docs index when parallel agents collaborate. Use separate worktrees only when authorized; hand off immutable base/head, file ownership and test evidence, not transient full chat logs. Resolve conflicts explicitly; do not overwrite user changes. Keep tool-specific project settings limited to needed behavior, no broad permission grants or credential export.

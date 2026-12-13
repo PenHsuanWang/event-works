@@ -1,19 +1,9 @@
 # GitHub setup checklist
 
 ## Local and remote
-Repository `https://github.com/PenHsuanWang/event-works` exists, is public, has default branch master and no branches as checked on 2026-12-14. Do not recreate it or change visibility. From a clean local checkout of the empty remote, copy the scaffold contents (including dotfiles) into the checkout, without overwriting `.git` or user files. Then:
-```sh
-git status --short --branch
-git branch -M master
-make check
-make race
-git add --all
-git diff --cached --stat
-git diff --cached --check
-git commit -m "chore: initialize EventWorks backend foundation"
-git push -u origin master
-```
-Inspect staged contents for secrets and employer-owned IP before any public push. First commit bootstraps master; subsequent changes use PRs. No license selected; do not represent the project as open source until a license is chosen.
+Repository `https://github.com/PenHsuanWang/event-works` exists, is public, has default branch master and initial commit `9768873f12d538ebc92db9f4509efc121a4a0595`. Do not recreate it or change visibility. For new work use a clean feature branch and PR, not a new bootstrap commit. See [development workflow](engineering/development.md).
+
+Inspect staged contents for secrets and employer-owned IP before any public push. First commit already bootstrapped master; subsequent changes use PRs. Basic CI #1 passed; manual qualification and master protection were not evidenced at last inspection. No license selected; do not represent the project as open source until a license is chosen.
 
 ## Repository settings (not set by tracked files)
 - Description: Domain-agnostic Go event processing backend — REST in, Kafka out.
