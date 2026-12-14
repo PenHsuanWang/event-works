@@ -29,11 +29,21 @@ type Producer struct {
 	client                *kgo.Client
 	allowedTopics         map[string]struct{}
 	deliveryTimeout       time.Duration
+	requestTimeout        time.Duration
 	maxRecordValueBytes   int
 	maxKeyBytes           int
 	maxProducerBatchBytes int
 
 	closeOnce sync.Once
+}
+
+// EffectiveTimeouts returns the producer's effective (requestTimeout, deliveryTimeout)
+// for configuration mapping verification.
+func (p *Producer) EffectiveTimeouts() (requestTimeout, deliveryTimeout time.Duration) {
+	if p == nil {
+		return 0, 0
+	}
+	return p.requestTimeout, p.deliveryTimeout
 }
 
 var _ application.EventPublisher = (*Producer)(nil)
@@ -43,7 +53,14 @@ func NewProducer(cfg Config) (*Producer, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	reqTimeout := max(cfg.DeliveryTimeout, time.Second)
+	// Timing hierarchy (F07):
+	//   - RequestTimeout -> kgo.ProduceRequestTimeout (per-RPC broker Produce timeout)
+	//   - DeliveryTimeout -> kgo.RecordDeliveryTimeout (total producer deadline across client retries)
+	//   - RequestTimeoutOverhead -> bounded overhead for network framing & metadata RPCs
+	//   - Caller's ctx deadline -> relay attempt deadline (cooperative cancellation via AllowIdempotentProduceCancellation)
+	// Note: SDK timeouts are cooperative hints and do not constitute a hard preemptive OS kill bound.
+	reqTimeout := cfg.EffectiveRequestTimeout()
+	overhead := min(reqTimeout, 5*time.Second)
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ClientID(cfg.ClientID),
@@ -51,13 +68,13 @@ func NewProducer(cfg Config) (*Producer, error) {
 		kgo.ProducerBatchMaxBytes(int32(cfg.MaxProducerBatchBytes)),
 		kgo.MaxBufferedRecords(cfg.MaxBufferedRecords),
 		kgo.MaxBufferedBytes(cfg.MaxBufferedBytes),
-		kgo.RecordDeliveryTimeout(reqTimeout),
+		kgo.RecordDeliveryTimeout(cfg.DeliveryTimeout),
 		kgo.ProduceRequestTimeout(reqTimeout),
 		kgo.RecordRetries(cfg.RequestRetries),
 		// Decision N: Approved bounded cancellation while keeping idempotent producer enabled.
 		kgo.AllowIdempotentProduceCancellation(),
-		// Keep metadata requests bounded so broker outages fail promptly.
-		kgo.RequestTimeoutOverhead(reqTimeout),
+		// Keep metadata and request overhead bounded so broker outages fail promptly.
+		kgo.RequestTimeoutOverhead(overhead),
 		kgo.DialTimeout(min(reqTimeout, 5*time.Second)),
 	}
 	// Note: kgo.AllowAutoTopicCreation() is intentionally NEVER enabled (Decision M).
@@ -84,6 +101,7 @@ func NewProducer(cfg Config) (*Producer, error) {
 		client:                client,
 		allowedTopics:         cloneAllowedTopics(cfg.AllowedTopics),
 		deliveryTimeout:       cfg.DeliveryTimeout,
+		requestTimeout:        reqTimeout,
 		maxRecordValueBytes:   cfg.MaxRecordValueBytes,
 		maxKeyBytes:           cfg.MaxKeyBytes,
 		maxProducerBatchBytes: cfg.MaxProducerBatchBytes,

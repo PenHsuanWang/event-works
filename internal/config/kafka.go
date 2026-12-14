@@ -98,11 +98,11 @@ func (c KafkaConfig) Validate() error {
 			return err
 		}
 	}
-	if c.DeliveryTimeout < 100*time.Millisecond || c.DeliveryTimeout > 5*time.Minute {
-		return fmt.Errorf("KafkaConfig.DeliveryTimeout must be between 100ms and 5m")
+	if c.DeliveryTimeout < 1*time.Second || c.DeliveryTimeout > 5*time.Minute {
+		return fmt.Errorf("KafkaConfig.DeliveryTimeout must be between 1s and 5m")
 	}
-	if c.RequestTimeout < 100*time.Millisecond || c.RequestTimeout > c.DeliveryTimeout {
-		return fmt.Errorf("KafkaConfig.RequestTimeout must be between 100ms and DeliveryTimeout")
+	if c.RequestTimeout < 1*time.Second || c.RequestTimeout > c.DeliveryTimeout {
+		return fmt.Errorf("KafkaConfig.RequestTimeout must be between 1s and DeliveryTimeout")
 	}
 	if c.MaxBufferedRecords < 1 || c.MaxBufferedRecords > MaxAllowedKafkaBufferedRecords {
 		return fmt.Errorf("KafkaConfig.MaxBufferedRecords must be between 1 and %d", MaxAllowedKafkaBufferedRecords)

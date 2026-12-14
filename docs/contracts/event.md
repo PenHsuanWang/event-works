@@ -1,6 +1,6 @@
 # Event and publication semantic contract
 
-Status: proposed target. Producer-only integration with external Kafka. Do not claim schema registry or CloudEvents compliance unless explicitly adopted and tested.
+Status: PR05 producer-only Kafka publication contract accepted (Decisions M–O) and implemented in `internal/application/publication_ports.go`, `internal/application/publication/`, and `internal/adapter/outbound/kafka/` using `github.com/twmb/franz-go v1.22.4` (verified against isolated Apache Kafka 3.9.0 including ACL denial and subprocess `SIGKILL` recovery; governed external Kafka clusters and production consumer rollout remain environment decisions). Do not claim schema registry or CloudEvents compliance unless explicitly adopted and tested.
 
 Proposed envelope (synthetic):
 ```json
@@ -23,4 +23,4 @@ Publisher returns ACK receipt with topic, partition, offset and observed time. A
 
 At-least-once design: retry until configured budget; durable failure visible for operator recovery; duplicates possible (especially ACK/SQL crash window). Do not promise eventual success despite permanent failure. Requeue same event bytes/key/topic/id; processing retry is different. No event mutation to 'fix' a previously generated event; corrected business result requires a new explicitly linked job/event. Schema changes require compatibility review, versioning and consumer communication; define retention and payload authorization before rollout.
 
-EW-DESIGN01 candidate reference key: required nonempty UTF-8 output `entity_id` (256-byte cap), immutable topic/key/value/headers, one event per job. Delivery/adapter design, external integration checklist and failure classification: [Kafka integration](../design/kafka-integration.md). Draft event schema/fixture: [review-only fixtures](../design/draft/README.md). Validate exact bytes and receipt against actual test broker in PR05; no claims of strict ordering or exactly-once.
+EW-PR05 as-built contract: `PublicationRecord` validates strict RFC 8259 UTF-8 JSON envelope bytes and verifies exact `"event_id"` and `"job_id"` correspondence without reserializing immutable bytes; string headers are mapped deterministically in sorted-key order with bounded count and byte limits; one immutable event per successful job. Delivery/adapter design, external integration checklist and failure classification: [Kafka integration](../design/kafka-integration.md). Draft event schema/fixture: [review-only fixtures](../design/draft/README.md). Exact bytes, receipts, ACL denial, response stall, outage recovery and `SIGKILL` ACK-before-T7 recovery verified against isolated Apache Kafka 3.9.0; no claims of strict ordering or exactly-once.

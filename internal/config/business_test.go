@@ -199,4 +199,94 @@ func TestKafkaConfigValidation(t *testing.T) {
 	if err := bad.Validate(); err == nil {
 		t.Fatal("expected SASL PLAIN without TLS to fail")
 	}
+
+	// F07: RequestTimeout must be in [1s, DeliveryTimeout].
+	bad = k
+	bad.RequestTimeout = k.DeliveryTimeout + 1
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected RequestTimeout > DeliveryTimeout to fail")
+	}
+	bad = k
+	bad.RequestTimeout = 500_000_000 // 500ms < 1s
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected RequestTimeout < 1s to fail")
+	}
+}
+
+func TestF06StrictConfigNullTypesOverflowAndEnvOverrides(t *testing.T) {
+	base := validBusinessJSON()
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"null_pipeline_enabled", strings.Replace(base, `"enabled": true`, `"enabled": null`, 1)},
+		{"null_postgres_require_tls", strings.Replace(base, `"require_tls": true`, `"require_tls": null`, 1)},
+		{"null_kafka_require_tls", strings.Replace(base, `"require_tls": true,`, `"require_tls": null,`, 1)},
+		{"null_duration_field", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "delivery_timeout_seconds": null,`, 1)},
+		{"null_integer_field", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "max_buffered_records": null,`, 1)},
+		{"null_string_field", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": null,`, 1)},
+		{"null_string_slice_element", strings.Replace(base, `["RS256"]`, `["RS256", null]`, 1)},
+		{"null_pipelines_array", strings.Replace(base, `"pipelines": [`, `"pipelines": null, "ignored": [`, 1)},
+		{"duration_overflow_wrapping_seconds", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "delivery_timeout_seconds": 1844674408,`, 1)},
+		{"duration_huge_int64_overflow", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "delivery_timeout_seconds": 9223372036854775807,`, 1)},
+		{"duration_ms_overflow_wrapping", strings.Replace(base, `"pipelines": [`, `"runtime": {"poll_interval_ms": 9223372036854775}, "pipelines": [`, 1)},
+		{"int32_overflow_max_conns", strings.Replace(base, `"require_tls": true`, `"require_tls": true, "max_conns": 4294967308`, 1)},
+		{"negative_integer_field", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "max_client_retries": -1,`, 1)},
+		{"float_for_integer_field", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "max_client_retries": 2.5,`, 1)},
+		{"scientific_notation_for_integer", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "max_client_retries": 1e1,`, 1)},
+		{"f07_kafka_delivery_gt_runtime_publish_timeout", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "delivery_timeout_seconds": 20,`, 1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.ParseBusinessConfigJSON([]byte(tc.raw), "/tmp", nil); err == nil {
+				t.Fatalf("F06/F07 case %s: expected ParseBusinessConfigJSON to fail", tc.name)
+			}
+		})
+	}
+
+	// Invalid/empty env overrides rejected without leaking secrets.
+	envCases := []struct {
+		name string
+		key  string
+		val  string
+	}{
+		{"empty_dsn_override", "EVENTWORKS_DATABASE_DSN", "   "},
+		{"empty_brokers_override", "EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS", "kafka:9093, "},
+		{"empty_sasl_password_override", "EVENTWORKS_KAFKA_SASL_PASSWORD", ""},
+		{"empty_http_addr_override", "EVENTWORKS_HTTP_ADDR", " "},
+	}
+	for _, tc := range envCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.ParseBusinessConfigJSON([]byte(base), "/tmp", func(k string) (string, bool) {
+				if k == tc.key {
+					return tc.val, true
+				}
+				return "", false
+			})
+			if err == nil {
+				t.Fatalf("%s: expected empty override to fail", tc.name)
+			}
+			if strings.Contains(err.Error(), "top-secret") {
+				t.Fatalf("%s: error leaked secret: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDocumentedBusinessConfigExampleIsValid(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "docs", "design", "draft", "business-config.example.json")
+	cfg, err := config.LoadBusinessConfigFile(examplePath, nil)
+	if err != nil {
+		t.Fatalf("LoadBusinessConfigFile(%s) failed: %v", examplePath, err)
+	}
+	if len(cfg.Pipelines) != 1 {
+		t.Fatalf("pipelines = %d, want 1", len(cfg.Pipelines))
+	}
+	p := cfg.Pipelines[0]
+	for _, rel := range []string{p.InputSchemaFile, p.OutputSchemaFile} {
+		resolved := cfg.ResolvePath(rel)
+		if _, err := os.Stat(resolved); err != nil {
+			t.Fatalf("example schema file %s (resolved %s) missing: %v", rel, resolved, err)
+		}
+	}
 }

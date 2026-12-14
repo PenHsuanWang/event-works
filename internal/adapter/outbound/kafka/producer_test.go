@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/kafka"
 	"github.com/PenHsuanWang/event-works/internal/application"
@@ -115,7 +116,7 @@ func TestKafkaProducerRejectsUnauthorizedTopicAndOversizedValueBeforeDial(t *tes
 	jobID, _ := domain.ParseJobID("job-1")
 
 	// Unauthorized topic fails permanently BEFORE any broker I/O.
-	unauthRec, err := application.NewPublicationRecord(evID, jobID, "unauthorized.topic", []byte("k1"), []byte(`{"ok":true}`), nil)
+	unauthRec, err := application.NewPublicationRecord(evID, jobID, "unauthorized.topic", []byte("k1"), []byte(`{"event_id":"evt-1","job_id":"job-1","ok":true}`), nil)
 	if err != nil {
 		t.Fatalf("NewPublicationRecord: %v", err)
 	}
@@ -124,7 +125,7 @@ func TestKafkaProducerRejectsUnauthorizedTopicAndOversizedValueBeforeDial(t *tes
 	}
 
 	// Oversized event value fails permanently BEFORE any broker I/O.
-	bigVal := []byte(`{"x":"` + strings.Repeat("a", 2100) + `"}`)
+	bigVal := []byte(`{"event_id":"evt-1","job_id":"job-1","x":"` + strings.Repeat("a", 2100) + `"}`)
 	bigRec, err := application.NewPublicationRecord(evID, jobID, "eventworks.data.processed", []byte("k1"), bigVal, nil)
 	if err != nil {
 		t.Fatalf("NewPublicationRecord big: %v", err)
@@ -136,8 +137,53 @@ func TestKafkaProducerRejectsUnauthorizedTopicAndOversizedValueBeforeDial(t *tes
 	// Pre-canceled context classifies as ambiguous/transient without blocking.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	okRec, _ := application.NewPublicationRecord(evID, jobID, "eventworks.data.processed", []byte("k1"), []byte(`{"ok":true}`), map[string]string{"b": "2", "a": "1"})
+	okRec, _ := application.NewPublicationRecord(evID, jobID, "eventworks.data.processed", []byte("k1"), []byte(`{"event_id":"evt-1","job_id":"job-1","ok":true}`), map[string]string{"b": "2", "a": "1"})
 	if _, err := prod.Publish(canceledCtx, okRec); !errors.Is(err, application.ErrPublishTransient) {
 		t.Fatalf("canceled Publish err = %v, want ErrPublishTransient (ambiguous)", err)
+	}
+
+	// F05: PublicationRecord rejects malformed JSON or mismatched event_id/job_id envelope identity.
+	if _, err := application.NewPublicationRecord(evID, jobID, "eventworks.data.processed", []byte("k1"), []byte(`{"event_id":"wrong","job_id":"job-1"}`), nil); !errors.Is(err, application.ErrInvalidInput) {
+		t.Fatalf("mismatched event_id err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := application.NewPublicationRecord(evID, jobID, "eventworks.data.processed", []byte("k1"), []byte(`{"event_id":"evt-1","job_id":"wrong"}`), nil); !errors.Is(err, application.ErrInvalidInput) {
+		t.Fatalf("mismatched job_id err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := application.NewPublicationRecord(evID, jobID, "eventworks.data.processed", []byte("k1"), []byte(`not-json`), nil); !errors.Is(err, application.ErrInvalidInput) {
+		t.Fatalf("malformed json err = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestF07KafkaRequestTimeoutMapping(t *testing.T) {
+	cfg := validGovernedKafkaConfig()
+	cfg.RequireTLS = false
+	cfg.AllowInsecureTestMode = true
+	cfg.SASLMechanism = kafka.SASLNone
+	cfg.SASLUsername = ""
+	cfg.SASLPassword = ""
+	cfg.DeliveryTimeout = 8 * time.Second
+	cfg.RequestTimeout = 3 * time.Second
+
+	prod, err := kafka.NewProducer(cfg)
+	if err != nil {
+		t.Fatalf("NewProducer with explicit RequestTimeout: %v", err)
+	}
+	defer prod.Close()
+	reqTO, delTO := prod.EffectiveTimeouts()
+	if reqTO != 3*time.Second || delTO != 8*time.Second {
+		t.Fatalf("EffectiveTimeouts = (%s, %s), want (3s, 8s)", reqTO, delTO)
+	}
+
+	// RequestTimeout > DeliveryTimeout rejected.
+	bad := cfg
+	bad.RequestTimeout = 9 * time.Second
+	if _, err := kafka.NewProducer(bad); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("RequestTimeout > DeliveryTimeout err = %v, want ErrInvalidConfig", err)
+	}
+	// RequestTimeout < 1s rejected.
+	bad = cfg
+	bad.RequestTimeout = 500 * time.Millisecond
+	if _, err := kafka.NewProducer(bad); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("RequestTimeout < 1s err = %v, want ErrInvalidConfig", err)
 	}
 }

@@ -60,6 +60,9 @@ func NewPublicationRecord(
 	if len(valueBytes) < 2 || !utf8.Valid(valueBytes) {
 		return PublicationRecord{}, fmt.Errorf("event value bytes invalid: %w", ErrInvalidInput)
 	}
+	if err := validatePublicationEnvelopeBytes(valueBytes, eventID, jobID); err != nil {
+		return PublicationRecord{}, err
+	}
 	if err := ValidatePublicationHeaders(headers); err != nil {
 		return PublicationRecord{}, err
 	}
@@ -71,6 +74,37 @@ func NewPublicationRecord(
 		valueBytes:   json.RawMessage(bytes.Clone(valueBytes)),
 		headers:      maps.Clone(headers),
 	}, nil
+}
+
+// validatePublicationEnvelopeBytes verifies that persisted immutable event value
+// bytes form a strict RFC 8259 UTF-8 JSON object whose root "event_id" and
+// "job_id" string members correspond exactly to the record's immutable identities,
+// without reserializing or mutating the raw bytes (F05).
+func validatePublicationEnvelopeBytes(raw []byte, wantEventID domain.EventID, wantJobID domain.JobID) error {
+	if err := ValidateJSONObject(context.Background(), raw); err != nil {
+		return fmt.Errorf("event value bytes invalid json object: %w", ErrInvalidInput)
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return fmt.Errorf("decode event envelope: %w", ErrInvalidInput)
+	}
+	evRaw, hasEv := root["event_id"]
+	if !hasEv {
+		return fmt.Errorf("event envelope missing event_id: %w", ErrInvalidInput)
+	}
+	var gotEv string
+	if err := json.Unmarshal(evRaw, &gotEv); err != nil || gotEv != wantEventID.String() {
+		return fmt.Errorf("event envelope event_id mismatch: %w", ErrInvalidInput)
+	}
+	jobRaw, hasJob := root["job_id"]
+	if !hasJob {
+		return fmt.Errorf("event envelope missing job_id: %w", ErrInvalidInput)
+	}
+	var gotJob string
+	if err := json.Unmarshal(jobRaw, &gotJob); err != nil || gotJob != wantJobID.String() {
+		return fmt.Errorf("event envelope job_id mismatch: %w", ErrInvalidInput)
+	}
+	return nil
 }
 
 // ValidatePublicationHeaders enforces count, UTF-8 validity, total encoded byte

@@ -4,6 +4,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -24,11 +25,28 @@ func New(ready *atomic.Bool) http.Handler {
 // exposing /healthz, /readyz, POST /api/v1/jobs, and minimal GET /api/v1/jobs/{id}.
 // Operator, list, and payload routes remain intentionally unexposed in PR05.
 func NewWithBusiness(ready *atomic.Bool, admitHandler, queryHandler http.Handler) (http.Handler, error) {
-	if ready == nil || admitHandler == nil || queryHandler == nil {
-		return nil, fmt.Errorf("NewWithBusiness requires non-nil ready, admitHandler, and queryHandler: %w", application.ErrInvalidConfig)
+	if ready == nil {
+		return nil, fmt.Errorf("NewWithBusiness requires non-nil ready: %w", application.ErrInvalidConfig)
+	}
+	return NewWithBusinessReadiness(func(_ context.Context) bool { return ready.Load() }, admitHandler, queryHandler)
+}
+
+// NewWithBusinessReadiness constructs the explicitly activated business HTTP
+// router with a custom bounded admission readiness checker (F02).
+// /healthz remains independent of external dependency health.
+func NewWithBusinessReadiness(readyCheck func(context.Context) bool, admitHandler, queryHandler http.Handler) (http.Handler, error) {
+	if readyCheck == nil || admitHandler == nil || queryHandler == nil {
+		return nil, fmt.Errorf("NewWithBusinessReadiness requires non-nil readyCheck, admitHandler, and queryHandler: %w", application.ErrInvalidConfig)
 	}
 	mux := http.NewServeMux()
-	registerHealthRoutes(mux, ready)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { write(w, http.StatusOK, "ok") })
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !readyCheck(r.Context()) {
+			write(w, http.StatusServiceUnavailable, "not_ready")
+			return
+		}
+		write(w, http.StatusOK, "ready")
+	})
 	mux.Handle("POST /api/v1/jobs", admitHandler)
 	mux.Handle("GET /api/v1/jobs/{id}", queryHandler)
 	return mux, nil

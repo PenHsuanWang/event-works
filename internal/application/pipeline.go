@@ -82,6 +82,30 @@ type PipelineStore interface {
 	GetActivePipeline(ctx context.Context, pipeline domain.PipelineID) (PipelineRevisionSnapshot, bool, error)
 }
 
+// PipelineActivationEntry pairs an immutable pipeline revision snapshot with its
+// desired mutable activation enabled flag for atomic startup synchronization (F01).
+type PipelineActivationEntry struct {
+	Snapshot PipelineRevisionSnapshot
+	Enabled  bool
+}
+
+// PipelineActivationSyncRequest defines an atomic startup activation update (F01):
+//   - Registers all immutable snapshots (rejecting digest conflicts).
+//   - Refuses to silently revert an existing pipeline to an older revision
+//     (created before the currently active revision) unless AllowRevisionRollback is true.
+//   - Disables any previously active pipeline omitted from Entries while preserving
+//     its historical immutable revisions and accepted jobs for authorized replay.
+type PipelineActivationSyncRequest struct {
+	Entries               []PipelineActivationEntry
+	AllowRevisionRollback bool
+}
+
+// PipelineActivationSyncer is the consumer-owned persistence port for atomic
+// multi-pipeline revision registration and governed activation publication (F01).
+type PipelineActivationSyncer interface {
+	SyncPipelineActivations(ctx context.Context, req PipelineActivationSyncRequest) error
+}
+
 // Clone returns an independently owned copy of the snapshot with cloned byte slices and map.
 func (s PipelineRevisionSnapshot) Clone() PipelineRevisionSnapshot {
 	out := s

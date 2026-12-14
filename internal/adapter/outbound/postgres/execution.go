@@ -1226,11 +1226,13 @@ func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDrif
 					   )
 					   OR (j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING', 'PROCESSING_FAILED') AND (r.job_id IS NOT NULL OR p.job_id IS NOT NULL))
 					   OR (j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING', 'PUBLISH_FAILED', 'COMPLETED') AND (r.job_id IS NULL OR p.job_id IS NULL))
-					   OR (j.status = 'COMPLETED' AND (p.state IS DISTINCT FROM 'ACKED' OR p.ack_topic IS NULL OR p.ack_partition IS NULL OR p.ack_offset IS NULL OR p.ack_at IS NULL))
+					   OR (j.status = 'COMPLETED' AND (p.state IS DISTINCT FROM 'ACKED' OR p.ack_topic IS NULL OR p.ack_topic <> p.topic OR p.ack_partition IS NULL OR p.ack_partition < 0 OR p.ack_offset IS NULL OR p.ack_offset < 0 OR p.ack_at IS NULL))
 					   OR (p.state = 'ACKED' AND j.status <> 'COMPLETED')
+					   OR (p.state IS NOT NULL AND p.state <> 'ACKED' AND (p.ack_topic IS NOT NULL OR p.ack_partition IS NOT NULL OR p.ack_offset IS NOT NULL OR p.ack_at IS NOT NULL))
 					   OR (j.status = 'PUBLISH_FAILED' AND p.state IS DISTINCT FROM 'FAILED')
 					   OR (p.state = 'FAILED' AND j.status <> 'PUBLISH_FAILED')
-					   OR (j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING') AND p.state NOT IN ('PENDING', 'SENDING', 'RETRYING'))
+					   OR (j.status = 'PUBLISH_PENDING' AND p.state NOT IN ('PENDING', 'SENDING'))
+					   OR (j.status = 'PUBLISH_RETRYING' AND p.state NOT IN ('RETRYING', 'SENDING'))
 				),
 				clock_timestamp()
 			FROM eventworks.jobs j

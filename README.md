@@ -4,7 +4,7 @@
 
 EventWorks is a domain-agnostic Go backend designed to let external applications submit structured JSON, execute approved business logic and publish reliable business events to an externally managed Kafka cluster. The application is designed to own execution, persistence, retry policy and delivery evidence, so callers do not need Kafka credentials or knowledge of its transport details.
 
-**Current status: Foundation only.** The HTTP health/readiness server, local build/test tooling and container configuration exist. Business jobs, processors, PostgreSQL, Kafka delivery and operations APIs are not implemented. The architecture and examples marked *target* below describe the intended system, not a working end-to-end service. See [implementation status](docs/implementation-status.md) and [verification evidence](docs/verification.md). No production-readiness claim.
+**Current status: Foundation default ON; PR02–PR05 end-to-end durable business pipeline implemented behind explicit opt-in (`EVENTWORKS_BUSINESS_ENABLED=true`, default `false`).** Running the binary with default settings starts only the health/readiness HTTP server (`POST/GET /api/v1/jobs*` return `404`). Under explicit configuration (`EVENTWORKS_BUSINESS_ENABLED=true` + `EVENTWORKS_CONFIG_FILE`), authenticated REST admission, PostgreSQL durable execution/outbox, and Kafka publication relay are active. Operations/list APIs (PR06), production deployment/SLOs (PR07), and web UI (PR08) remain planned/deferred. See [implementation status](docs/implementation-status.md) and [verification evidence](docs/verification.md). No production-readiness claim.
 
 ## Contents
 
@@ -33,15 +33,14 @@ The table is a navigation summary, not release certification. Implemented means 
 | Go HTTP runtime, health/readiness, environment bind address, JSON logs, signal handling and HTTP shutdown | Implemented | PR01 |
 | Make build/test tooling, basic GitHub Actions CI, documentation checker | Available | PR01 / DOC01 |
 | Non-root Docker image definition and loopback-only Compose | Configured; runtime qualification pending | PR01 |
-| Domain invariants, versioned processor registry, reference pass-through and transform | Implemented (merged PR #6; pure Go, not wired to HTTP) | PR02 |
-| Architecture import/conformance tests | Implemented for core, processors, and PR03 adapters; extend for DB/Kafka in PR04–05 | PR02–05 |
-| Authenticated REST, authorization, strict JSON and schema validation | Implemented in isolation (PR03 candidate; live route OFF, `POST /api/v1/jobs` 404) | PR03–04 |
-| Durable job admission, scoped idempotency, PostgreSQL, worker leases/fencing and processing retries | Planned | PR04 |
-| Atomic result/outbox storage | Planned; proposed sequencing | PR04 |
-| Kafka producer, immutable event, ACK receipt, publication retry and recovery | Planned | PR05 |
-| Authorized job/result/publication queries, retry controls and audit | Planned | PR04–06 |
-| Metrics, traces, private diagnostics and dependency-aware readiness | Planned | PR06 |
-| Retention, capacity limits, redaction and access control | Planned | PR03–07 |
+| Domain invariants, versioned processor registry, reference pass-through and transform | Implemented (merged PR #6) | PR02 |
+| Architecture import/conformance tests (`Q-ARCH-01`–`07`) | Implemented across domain, application, processors, HTTP/auth/schema, PostgreSQL, and Kafka | PR02–05 |
+| Authenticated REST, authorization, strict JSON and Draft 2020-12 schema validation | Implemented (merged PR #7; gated activation in PR05, default OFF => `404`) | PR03–05 |
+| Durable job admission, scoped idempotency, PostgreSQL, worker leases/fencing and atomic result/outbox | Implemented (merged PR #8; real PG 16.13 verified) | PR04 |
+| Kafka producer (`franz-go`), immutable event, ACK receipt, publication retry/recovery and gated activation | Implemented (PR05 candidate; real PG 16.13 + Kafka 3.9.0 verified; default OFF; container rebuild pending) | PR05 |
+| Minimal authenticated `GET /api/v1/jobs/{id}` status query | Implemented (PR05 candidate; gated with business activation) | PR05 |
+| Richer operations APIs (lists, payloads, operator retry HTTP), metrics, traces and private diagnostics | Planned | PR06 |
+| Retention, capacity limits, redaction and access control | Core admission capacity/redaction/authz implemented (PR03–05); retention/prod sizing planned | PR03–07 |
 | VM/Kubernetes qualification, security, fault recovery and load tests | Planned | PR07 |
 | Browser operations UI | Deferred | PR08 |
 
@@ -141,15 +140,16 @@ See [job persistence](docs/contracts/job-persistence.md), [execution/recovery](d
 |---|---|
 | Runtime | Go, exact version in [.go-version](.go-version); stdlib HTTP and slog |
 | Build | GNU Make, Go toolchain, CGO-disabled application binary |
-| Interface | REST JSON; [active OpenAPI](api/openapi.yaml) 3.1, health only |
-| Persistence | PostgreSQL (target); pgx, sqlc and Goose are design candidates |
-| Publication | External Kafka (target); franz-go is a candidate |
-| Deployment | Docker/Compose definition exists; VM/Kubernetes app-only deployment planned |
-| Telemetry | JSON logs now; metrics/tracing and private diagnostics planned |
-| UI | Deferred, separate design approval |
+| Interface | REST JSON; [active OpenAPI](api/openapi.yaml) 3.1 (Foundation health default; gated `POST /api/v1/jobs` & minimal `GET /api/v1/jobs/{id}`) |
+| Auth & Schema | `golang-jwt/jwt/v5` (JWT/JWKS) and `santhosh-tekuri/jsonschema/v6` (local Draft 2020-12) |
+| Persistence | PostgreSQL 16+ with `jackc/pgx/v5` (`pgxpool`) and reviewed versioned SQL migrations (`migrations/0001–0003`) |
+| Publication | External Kafka (producer-only) with `twmb/franz-go` (`pkg/kgo`, `pkg/sasl/{plain,scram}`) |
+| Deployment | Docker/Compose definition exists; VM/Kubernetes app-only deployment planned (PR07) |
+| Telemetry | JSON logs (`slog`) and dependency-aware business `/readyz` now; metrics/tracing planned (PR06) |
+| UI | Deferred, separate design approval (PR08) |
 | Engineering | GitHub PRs, Actions, doccheck, specification-driven work packages |
 
-Foundation has no third-party Go dependencies. The current [go.mod](go.mod) and source are authoritative; candidate technologies are not installed dependencies. Do not introduce enterprise-specific SDKs or infrastructure provisioning.
+The current [go.mod](go.mod) and source are authoritative for installed dependencies. Do not introduce enterprise-specific SDKs or infrastructure provisioning.
 
 ## Quick start
 
@@ -216,6 +216,12 @@ Compose starts only EventWorks, not PostgreSQL or Kafka. The container is config
 | Implemented variable | Default (local) | Meaning |
 |---|---|---|
 | `EVENTWORKS_HTTP_ADDR` | `127.0.0.1:8080` | TCP listen address, host:port; port 1–65535. |
+| `EVENTWORKS_BUSINESS_ENABLED` | `false` | Must be explicitly `true` to enable business routes, workers, and Kafka relay. |
+| `EVENTWORKS_CONFIG_FILE` | *(required when business enabled)* | Path to strict UTF-8 JSON business config file (<= 1 MiB); see [business-config.example.json](docs/design/draft/business-config.example.json). |
+| `EVENTWORKS_DATABASE_DSN` | *(from config file)* | Optional explicit override for PostgreSQL DSN (secret; `sslmode=verify-full` required in governed profiles). |
+| `EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS` | *(from config file)* | Optional explicit comma-separated Kafka bootstrap broker override. |
+| `EVENTWORKS_KAFKA_CLIENT_ID` | *(from config file)* | Optional explicit Kafka client ID override. |
+| `EVENTWORKS_KAFKA_SASL_USERNAME` / `EVENTWORKS_KAFKA_SASL_PASSWORD` | *(from config file)* | Optional explicit Kafka SASL credential overrides (secrets). |
 
 ```bash
 EVENTWORKS_HTTP_ADDR=127.0.0.1:9090 make run
@@ -223,7 +229,7 @@ EVENTWORKS_HTTP_ADDR=127.0.0.1:9090 make run
 curl -fsS http://127.0.0.1:9090/healthz
 ```
 
-[.env.example](.env.example) is a reference only; the Go process reads exported environment variables and does not auto-load a dotenv file. Compose explicitly sets the container bind to `:8080` and publishes `127.0.0.1:8080:8080`; the local override above does not change that mapping. Invalid configuration or a bind error stops startup. Never commit credentials, real payloads or employer-owned data. Future DB/Kafka/auth/pipeline settings in [configuration design](docs/design/configuration.md) and [draft fixtures](docs/design/draft/README.md) are review-only, not runnable configuration.
+[.env.example](.env.example) is a reference only; the Go process reads exported environment variables and does not auto-load a dotenv file. Compose explicitly sets the container bind to `:8080` and publishes `127.0.0.1:8080:8080`; the local override above does not change that mapping. Invalid configuration or a bind error stops startup. Never commit credentials, real payloads or employer-owned data. See [configuration design](docs/design/configuration.md) and validated synthetic [business-config.example.json](docs/design/draft/business-config.example.json) (YAML [profile.example.yaml](docs/design/draft/profile.example.yaml) remains review-only draft).
 
 ## API reference
 
@@ -231,11 +237,12 @@ The current transport contract is [api/openapi.yaml](api/openapi.yaml).
 
 | Method | Route | Current behavior |
 |---|---|---|
-| GET | `/healthz` | 200, JSON status ok |
+| GET | `/healthz` | 200, JSON status ok (dependency-independent) |
 | HEAD | `/healthz` | 200, no response body |
-| GET | `/readyz` | 200 ready or 503 not_ready |
+| GET | `/readyz` | 200 ready or 503 not_ready (business mode reflects PostgreSQL & shared capacity gate) |
 | HEAD | `/readyz` | Same status as GET, no response body |
-| POST | `/api/v1/jobs` | 404 by design; not implemented |
+| POST | `/api/v1/jobs` | 404 in default Foundation mode; authenticated durable admission (202/200/409) when `EVENTWORKS_BUSINESS_ENABLED=true` |
+| GET | `/api/v1/jobs/{id}` | 404 in default Foundation mode; authenticated minimal job status when `EVENTWORKS_BUSINESS_ENABLED=true` |
 
 ### Future business submission (illustrative contract only)
 
@@ -256,39 +263,34 @@ Target response on a newly admitted job is 202 with job ID and status URL after 
 Current major paths (not an exhaustive tree):
 
 ```text
-cmd/eventworks/main.go             Process entry, signals, exit
-internal/bootstrap/                HTTP lifecycle / composition, registry & PR03 tests
-internal/config/                   Typed environment config & PR03 admission/JWT limits
-internal/adapter/inbound/httpapi/  Health/readiness router & isolated PR03 admission handler
-internal/adapter/inbound/authjwt/  JWT Bearer verifier & bounded HTTPS JWKS adapter
-internal/adapter/outbound/schema/  Local-only JSON Schema Draft 2020-12 adapter
-internal/domain/                   Pure identities, errors, job/publication state machine
-internal/application/              Processor/auth/authz/schema/admission ports & registry
-internal/processor/passthrough/    Reference pass-through processor and tests
-internal/processor/transform/      Reference transform processor and tests
-internal/archtest/                 Executable ADR-009 dependency conformance tests
-schemas/                           Approved synthetic reference JSON Schemas (Draft 2020-12)
-api/openapi.yaml                   Active HTTP contract (health only)
-tools/doccheck/                    Documentation checker/tests
-docs/                              Canonical engineering knowledge
-.github/workflows/                 Basic CI and manual qualification
-Makefile, Dockerfile, compose.yaml Build / runtime configuration
+cmd/eventworks/main.go               Process entry, signals, exit
+internal/bootstrap/                  Composition root, Foundation & gated business runtime, E2E/drain/isolation tests
+internal/config/                     Typed env/strict-JSON config & HTTP/JWT/PG/Kafka/runtime validation
+internal/adapter/inbound/httpapi/    Health/readiness router, admission & minimal job-query handlers
+internal/adapter/inbound/authjwt/    JWT Bearer verifier & bounded HTTPS JWKS adapter
+internal/adapter/outbound/schema/    Local-only JSON Schema Draft 2020-12 compiler & validator
+internal/adapter/outbound/postgres/  PostgreSQL 16+ persistence, migrations & T1–T9 store
+internal/adapter/outbound/kafka/     Producer-only franz-go Kafka outbound adapter
+internal/domain/                     Pure identities, errors, job/publication state machine
+internal/application/                Ports, strict JSON, immutable ProcessorRegistry, execution/ worker, publication/ relay
+internal/processor/passthrough/      Reference pass-through processor and tests
+internal/processor/transform/        Reference transform processor and tests
+internal/archtest/                   Executable ADR-009 dependency conformance tests
+migrations/                          Embedded versioned PostgreSQL SQL migrations (0001–0003)
+schemas/                             Approved synthetic reference JSON Schemas (Draft 2020-12)
+api/openapi.yaml                     Active HTTP contract (Foundation health + gated PR05 business routes)
+tools/doccheck/                      Documentation checker/tests
+docs/                                Canonical engineering knowledge
+.github/workflows/                   Basic CI and manual qualification
+Makefile, Dockerfile, compose.yaml   Build / runtime configuration
 ```
 
 Target additions (not present yet; create only when needed):
 
 ```text
-internal/application/
-  execution/                       Worker coordination (PR04)
-  publication/                     Relay coordination (PR05)
-internal/adapter/outbound/
-  postgres/                        Persistence ports (PR04)
-  kafka/                           Publisher port (PR05)
-internal/observability/            Boundary instrumentation
-schemas/, configs/, migrations/    Schemas, config examples, SQL
-tests/                             Integration/E2E/performance
-deploy/kubernetes/                 App-only deployment
-web/                               Deferred operations UI
+internal/observability/              Boundary instrumentation (PR06)
+deploy/kubernetes/                   App-only deployment (PR07)
+web/                                 Deferred operations UI (PR08)
 ```
 
 Go unit tests live beside their packages. Use the [component map and import policy](docs/architecture/component-design.md) for responsibilities, [code navigation](docs/agent/code-navigation.md) and [component index](docs/agent/component-index.json) for actual paths/symbols vs planned targets. Avoid empty scaffolding or speculative shared utilities.
@@ -391,7 +393,7 @@ If editing checker code, separately check its formatting with `gofmt -l tools/do
 | M3 Operations | PR06–07 | Observability, ops API, VM/K8s and production qualification |
 | Optional UI | PR08 | Deferred browser operations portal |
 
-Next implementation is [EW-PR02](docs/engineering/work-packages/ew-pr02.md) after applicable design decisions and Foundation qualification or documented owner exception. PR04 minimum outbox and PR05 activation sequencing remain proposed. No production release until actual integration and agreed security, recovery and performance gates; no invented capacity or SLO claims. The [roadmap](docs/roadmap.md) is authoritative for sequencing and [decision register](docs/design/decisions.md) for open decisions.
+Next implementation after EW-PR05 review/merge is [EW-PR06](docs/engineering/work-packages/ew-pr06.md) (observability and operations APIs). No production release until actual governed integration, container qualification, and agreed security, recovery and performance gates; no invented capacity or SLO claims. The [roadmap](docs/roadmap.md) is authoritative for sequencing and [decision register](docs/design/decisions.md) for open decisions.
 
 ## Documentation and governance
 

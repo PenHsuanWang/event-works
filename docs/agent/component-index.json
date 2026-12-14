@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source_baseline": "1987892eb2379bdb5bc178951dacb28183470bcf",
-  "note": "EW-PR05 candidate on feature/ew-pr05-kafka-outbox based on merged EW-PR04 master 1987892eb2379bdb5bc178951dacb28183470bcf. Adds producer-only franz-go v1.22.4 Kafka outbound adapter, PostgreSQL migration 0003 and T6-T9 publication lifecycle with column-scoped grants, bounded publication relay pool and authorized publication requeue service, strict JSON EVENTWORKS_CONFIG_FILE and default-off EVENTWORKS_BUSINESS_ENABLED activation, minimal GET /api/v1/jobs/{id}, updated api/openapi.yaml, and real PostgreSQL 16.13 + Apache Kafka 3.9.0 Q-05A-D and SIGKILL qualification tests. Default Foundation runtime remains health-only (POST/GET /api/v1/jobs* return 404).",
+  "note": "EW-PR05 + EW-PR05-FIX candidate on feature/ew-pr05-kafka-outbox based on merged EW-PR04 master 1987892eb2379bdb5bc178951dacb28183470bcf. Adds producer-only franz-go v1.22.4 Kafka outbound adapter (explicit RequestTimeout/DeliveryTimeout mapping), PostgreSQL migration 0003 and T6-T9 publication lifecycle with column-scoped grants and atomic SyncPipelineActivations, bounded publication relay pool and processing worker RunWithDrain stop-claim/drain lifecycle, strict stdlib-JSON EVENTWORKS_CONFIG_FILE (rejecting null/overflow) and default-off EVENTWORKS_BUSINESS_ENABLED activation, dependency-aware business /readyz, minimal GET /api/v1/jobs/{id}, updated api/openapi.yaml, validated synthetic business-config.example.json, hardened PG+Kafka test isolation guards, and real PostgreSQL 16.13 + Apache Kafka 3.9.0 (including ACL-enforced broker) Q-05A-D, SIGKILL, and F01-F08 qualification tests. Default Foundation runtime remains health-only (POST/GET /api/v1/jobs* return 404).",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -30,10 +30,13 @@
         "internal/bootstrap/server_test.go",
         "internal/bootstrap/processor_registry_test.go",
         "internal/bootstrap/admission_composition_test.go",
-        "internal/bootstrap/pr05_e2e_integration_test.go"
+        "internal/bootstrap/pr05_e2e_integration_test.go",
+        "internal/bootstrap/pr05_fix_integration_test.go",
+        "internal/bootstrap/pr05_test_isolation_test.go"
       ],
       "symbols": [
         "Run",
+        "RunBusinessWithOptions",
         "TestBindConflict",
         "TestShutdown",
         "TestBootstrapProcessorCompositionAndExtension",
@@ -41,7 +44,12 @@
         "TestBootstrapPR03CompositionReplayAndSchemaEvolution",
         "TestPR05RealKafkaQ05AAndQ05B",
         "TestPR05RealSubprocessKillACKBeforeT7",
-        "TestPR05FullEndToEndHTTPAndDefaultOffActivation"
+        "TestPR05FullEndToEndHTTPAndDefaultOffActivation",
+        "TestPR05F01StartupPipelineActivationConsistency",
+        "TestPR05F02BusinessAdmissionReadiness",
+        "TestPR05F03ActiveDrainStopClaimAndGraceExpiry",
+        "TestPR05F08KafkaResponseStallBufferPressureOutageAndACL",
+        "TestF04IntegrationTestIsolationGuards"
       ],
       "target_paths": [],
       "contract": "docs/agent/code-navigation.md",
@@ -115,6 +123,7 @@
       "symbols": [
         "New",
         "NewWithBusiness",
+        "NewWithBusinessReadiness",
         "NewAdmissionHandler",
         "NewJobQueryHandler",
         "ParseAdmissionEnvelope",
@@ -254,6 +263,7 @@
         "CanonicalJobStatusURL",
         "AdmissionPort",
         "JobQueryPort",
+        "PipelineActivationSyncer",
         "EventPublisher",
         "PublicationRecord",
         "PublishReceipt",
@@ -309,6 +319,7 @@
         "JobQueryService",
         "RequeueService",
         "WorkerPool",
+        "RunWithDrain",
         "ComputeBackoff",
         "ExtractPartitionKey",
         "BuildCanonicalEventEnvelope"
@@ -349,6 +360,7 @@
         "Migrate",
         "GrantRuntimeRoleSQL",
         "VerifySchemaVersion",
+        "SyncPipelineActivations",
         "CommitAdmission",
         "ClaimJobs",
         "RenewLease",
@@ -388,6 +400,7 @@
         "Config",
         "Producer",
         "NewProducer",
+        "EffectiveTimeouts",
         "Publish",
         "Close"
       ],
@@ -414,6 +427,7 @@
         "RelayPoolConfig",
         "RelayPool",
         "NewRelayPool",
+        "RunWithDrain",
         "RequeueService",
         "NewRequeueService"
       ],

@@ -112,8 +112,19 @@ func NewRelayPool(
 // until ctx is canceled, then stops claiming immediately and waits for all active
 // relay slots and their lease-renewal goroutines to finish cleanly.
 func (r *RelayPool) Run(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
+	return r.RunWithDrain(ctx, ctx)
+}
+
+// RunWithDrain separates the stop-claim barrier (claimCtx) from active-attempt
+// cancellation (workCtx) so graceful shutdown stops claiming new publications
+// immediately while allowing in-flight broker deliveries and T7 receipt commits
+// to complete within the grace budget before forced cancellation (F03).
+func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
+	if claimCtx == nil {
+		claimCtx = context.Background()
+	}
+	if workCtx == nil {
+		workCtx = context.Background()
 	}
 	var wg sync.WaitGroup
 
@@ -125,10 +136,10 @@ func (r *RelayPool) Run(ctx context.Context) error {
 			defer ticker.Stop()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-claimCtx.Done():
 					return
 				case <-ticker.C:
-					_, _ = r.store.ReapExpiredAndExhaustedPublications(ctx, r.cfg.ReapBatchSize)
+					_, _ = r.store.ReapExpiredAndExhaustedPublications(claimCtx, r.cfg.ReapBatchSize)
 				}
 			}
 		}()
@@ -138,7 +149,7 @@ func (r *RelayPool) Run(ctx context.Context) error {
 	defer pollTicker.Stop()
 
 	claimAndDispatch := func() {
-		if ctx.Err() != nil {
+		if claimCtx.Err() != nil {
 			return
 		}
 		free := cap(r.slots) - len(r.slots)
@@ -146,7 +157,7 @@ func (r *RelayPool) Run(ctx context.Context) error {
 			return
 		}
 		batch := min(free, r.cfg.ClaimBatchSize)
-		claims, err := r.store.ClaimPublications(ctx, r.cfg.RelayOwner, batch, r.cfg.LeaseDuration)
+		claims, err := r.store.ClaimPublications(claimCtx, r.cfg.RelayOwner, batch, r.cfg.LeaseDuration)
 		if err != nil || len(claims) == 0 {
 			return
 		}
@@ -159,7 +170,7 @@ func (r *RelayPool) Run(ctx context.Context) error {
 					<-r.slots
 					wg.Done()
 				}()
-				_ = r.ProcessClaim(ctx, c)
+				_ = r.ProcessClaim(workCtx, c)
 			}()
 		}
 	}
@@ -169,7 +180,7 @@ func (r *RelayPool) Run(ctx context.Context) error {
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-claimCtx.Done():
 			wg.Wait()
 			return nil
 		case <-pollTicker.C:

@@ -42,13 +42,15 @@ func (l AdmissionLimits) Validate() error {
 // replay, replay-only prohibition against creation, pinned revision validation,
 // and ambiguous-commit reconciliation.
 type AdmissionService struct {
-	authorizer  application.Authorizer
-	pipelines   application.PipelineStore
-	store       application.DurableAdmissionStore
-	schemas     application.SchemaCompiler
-	limits      AdmissionLimits
-	generateID  func() (domain.JobID, error)
-	reconcileTO time.Duration
+	authorizer    application.Authorizer
+	pipelines     application.PipelineStore
+	store         application.DurableAdmissionStore
+	schemas       application.SchemaCompiler
+	limits        AdmissionLimits
+	generateID    func() (domain.JobID, error)
+	reconcileTO   time.Duration
+	registry      *application.ProcessorRegistry
+	allowedTopics map[string]struct{}
 }
 
 var _ application.AdmissionPort = (*AdmissionService)(nil)
@@ -82,6 +84,24 @@ func NewAdmissionService(
 func (s *AdmissionService) WithIDGenerator(fn func() (domain.JobID, error)) *AdmissionService {
 	if fn != nil {
 		s.generateID = fn
+	}
+	return s
+}
+
+// WithRuntimeCompatibility binds this AdmissionService instance to its compiled
+// ProcessorRegistry and approved Kafka destination topic allowlist so an instance
+// never admits new work for a pipeline/destination incompatible with its runtime
+// configuration (F01 #10). Historical authorized replays remain unaffected.
+func (s *AdmissionService) WithRuntimeCompatibility(registry *application.ProcessorRegistry, allowedTopics []string) *AdmissionService {
+	s.registry = registry
+	if len(allowedTopics) > 0 {
+		m := make(map[string]struct{}, len(allowedTopics))
+		for _, t := range allowedTopics {
+			m[t] = struct{}{}
+		}
+		s.allowedTopics = m
+	} else {
+		s.allowedTopics = nil
 	}
 	return s
 }
@@ -134,6 +154,25 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 			return out, rErr
 		}
 		return application.AdmissionOutcome{}, application.ErrPipelineDisabled
+	}
+
+	// Step 4b (F01 #10): Refuse to accept new work for an active pipeline whose
+	// processor or destination topic is incompatible with this instance's approved runtime config.
+	if s.registry != nil {
+		if _, err := s.registry.Resolve(snap.Processor); err != nil {
+			if out, resolved, rErr := s.recheckConcurrentReplay(ctx, cmd); resolved {
+				return out, rErr
+			}
+			return application.AdmissionOutcome{}, s.wrapRetryAfter(application.ErrDependencyUnavailable)
+		}
+	}
+	if len(s.allowedTopics) > 0 {
+		if _, ok := s.allowedTopics[snap.Topic]; !ok {
+			if out, resolved, rErr := s.recheckConcurrentReplay(ctx, cmd); resolved {
+				return out, rErr
+			}
+			return application.AdmissionOutcome{}, s.wrapRetryAfter(application.ErrDependencyUnavailable)
+		}
 	}
 
 	// Step 5: Compile & validate payload against pinned current input schema OUTSIDE DB TX.

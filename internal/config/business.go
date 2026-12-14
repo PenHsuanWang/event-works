@@ -103,6 +103,10 @@ func (c BusinessConfig) Validate() error {
 	if err := c.Kafka.Validate(); err != nil {
 		return fmt.Errorf("kafka: %w", err)
 	}
+	if c.Kafka.DeliveryTimeout > c.Runtime.PublishDeliveryTimeout {
+		return fmt.Errorf("kafka.delivery_timeout (%s) must not exceed runtime.publish_delivery_timeout (%s)",
+			c.Kafka.DeliveryTimeout, c.Runtime.PublishDeliveryTimeout)
+	}
 	if len(c.Pipelines) == 0 || len(c.Pipelines) > MaxConfiguredPipelines {
 		return fmt.Errorf("pipelines must contain 1..%d entries", MaxConfiguredPipelines)
 	}
@@ -244,11 +248,18 @@ func ParseBusinessConfigJSON(raw []byte, baseDir string, lookup func(string) (st
 	}
 
 	// Explicit documented environment overrides (precedence: env > file > defaults).
+	// Reject empty/whitespace-only explicit overrides and never disclose secret values in errors.
 	if lookup != nil {
 		if v, ok := lookup("EVENTWORKS_HTTP_ADDR"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_HTTP_ADDR override must not be empty")
+			}
 			cfg.HTTPAddr = v
 		}
 		if v, ok := lookup("EVENTWORKS_DATABASE_DSN"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_DATABASE_DSN override must not be empty")
+			}
 			cfg.Runtime.Postgres.DSN = v
 		}
 		if v, ok := lookup("EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS"); ok {
@@ -256,19 +267,32 @@ func ParseBusinessConfigJSON(raw []byte, baseDir string, lookup func(string) (st
 			var brokers []string
 			for _, p := range parts {
 				t := strings.TrimSpace(p)
-				if t != "" {
-					brokers = append(brokers, t)
+				if t == "" {
+					return nil, fmt.Errorf("EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS contains empty broker entry")
 				}
+				brokers = append(brokers, t)
+			}
+			if len(brokers) == 0 {
+				return nil, fmt.Errorf("EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS override must not be empty")
 			}
 			cfg.Kafka.BootstrapBrokers = brokers
 		}
 		if v, ok := lookup("EVENTWORKS_KAFKA_CLIENT_ID"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_KAFKA_CLIENT_ID override must not be empty")
+			}
 			cfg.Kafka.ClientID = v
 		}
 		if v, ok := lookup("EVENTWORKS_KAFKA_SASL_USERNAME"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_KAFKA_SASL_USERNAME override must not be empty")
+			}
 			cfg.Kafka.SASLUsername = v
 		}
 		if v, ok := lookup("EVENTWORKS_KAFKA_SASL_PASSWORD"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_KAFKA_SASL_PASSWORD override must not be empty")
+			}
 			cfg.Kafka.SASLPassword = v
 		}
 	}
@@ -286,25 +310,25 @@ func parseHTTPLimits(raw []byte, dst *HTTPAdmissionLimits) error {
 	if err != nil {
 		return err
 	}
-	if v, ok, err := decodeInt64Field(m, "max_body_bytes"); err != nil {
+	if v, ok, err := decodeInt64BoundedField(m, "max_body_bytes", 1, MaxAllowedBodyBytes); err != nil {
 		return err
 	} else if ok {
 		dst.MaxBodyBytes = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_payload_bytes"); err != nil {
+	if v, ok, err := decodeInt64BoundedField(m, "max_payload_bytes", 1, MaxAllowedBodyBytes); err != nil {
 		return err
 	} else if ok {
 		dst.MaxPayloadBytes = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_json_depth"); err != nil {
+	if v, ok, err := decodeIntField(m, "max_json_depth", 2, MaxAllowedJSONDepth); err != nil {
 		return err
 	} else if ok {
-		dst.MaxJSONDepth = int(v)
+		dst.MaxJSONDepth = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_auth_header_bytes"); err != nil {
+	if v, ok, err := decodeIntField(m, "max_auth_header_bytes", 64, MaxAllowedAuthHeaderBytes); err != nil {
 		return err
 	} else if ok {
-		dst.MaxAuthHeaderBytes = int(v)
+		dst.MaxAuthHeaderBytes = v
 	}
 	return nil
 }
@@ -345,10 +369,10 @@ func parseAuthSection(raw []byte, dst *JWTAuthConfig, staticFile *string) error 
 	} else if ok {
 		dst.AllowedTypes = v
 	}
-	if v, ok, err := decodeInt64Field(m, "clock_skew_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "clock_skew_seconds", 0, 300); err != nil {
 		return err
 	} else if ok {
-		dst.ClockSkew = time.Duration(v) * time.Second
+		dst.ClockSkew = v
 	}
 	if v, ok, err := decodeStringField(m, "roles_claim"); err != nil {
 		return err
@@ -365,22 +389,22 @@ func parseAuthSection(raw []byte, dst *JWTAuthConfig, staticFile *string) error 
 	} else if ok {
 		dst.JWKSURL = v
 	}
-	if v, ok, err := decodeInt64Field(m, "jwks_timeout_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "jwks_timeout_seconds", 1, 30); err != nil {
 		return err
 	} else if ok {
-		dst.JWKSTimeout = time.Duration(v) * time.Second
+		dst.JWKSTimeout = v
 	}
-	if v, ok, err := decodeInt64Field(m, "jwks_cache_ttl_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "jwks_cache_ttl_seconds", 1, 86400); err != nil {
 		return err
 	} else if ok {
-		dst.JWKSCacheTTL = time.Duration(v) * time.Second
+		dst.JWKSCacheTTL = v
 	}
-	if v, ok, err := decodeInt64Field(m, "jwks_min_refresh_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "jwks_min_refresh_seconds", 1, 86400); err != nil {
 		return err
 	} else if ok {
-		dst.JWKSMinRefreshInterval = time.Duration(v) * time.Second
+		dst.JWKSMinRefreshInterval = v
 	}
-	if v, ok, err := decodeInt64Field(m, "jwks_max_response_bytes"); err != nil {
+	if v, ok, err := decodeInt64BoundedField(m, "jwks_max_response_bytes", 1024, 4<<20); err != nil {
 		return err
 	} else if ok {
 		dst.JWKSMaxResponseBytes = v
@@ -416,8 +440,12 @@ func parseAuthzSection(raw []byte, dst *AuthzConfig) error {
 }
 
 func parseGrantMap(raw []byte, section string) (map[string]AuthzGrantConfig, error) {
+	trimmed := trimJSONWS(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("%s must be a non-null JSON object", section)
+	}
 	var entries map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &entries); err != nil {
+	if err := json.Unmarshal(trimmed, &entries); err != nil {
 		return nil, fmt.Errorf("%s must be an object: %w", section, err)
 	}
 	out := make(map[string]AuthzGrantConfig, len(entries))
@@ -464,35 +492,35 @@ func parsePostgresSection(raw []byte, dst *PostgresConfig) error {
 	} else if ok {
 		dst.DSN = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_conns"); err != nil {
+	if v, ok, err := decodeInt32Field(m, "max_conns", 1, MaxAllowedDBConns); err != nil {
 		return err
 	} else if ok {
-		dst.MaxConns = int32(v)
+		dst.MaxConns = v
 	}
-	if v, ok, err := decodeInt64Field(m, "min_conns"); err != nil {
+	if v, ok, err := decodeInt32Field(m, "min_conns", 0, MaxAllowedDBConns); err != nil {
 		return err
 	} else if ok {
-		dst.MinConns = int32(v)
+		dst.MinConns = v
 	}
-	if v, ok, err := decodeInt64Field(m, "connect_timeout_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "connect_timeout_seconds", 1, 60); err != nil {
 		return err
 	} else if ok {
-		dst.ConnectTimeout = time.Duration(v) * time.Second
+		dst.ConnectTimeout = v
 	}
-	if v, ok, err := decodeInt64Field(m, "operation_timeout_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "operation_timeout_seconds", 1, 60); err != nil {
 		return err
 	} else if ok {
-		dst.OperationTimeout = time.Duration(v) * time.Second
+		dst.OperationTimeout = v
 	}
-	if v, ok, err := decodeInt64Field(m, "lock_timeout_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "lock_timeout_seconds", 1, 60); err != nil {
 		return err
 	} else if ok {
-		dst.LockTimeout = time.Duration(v) * time.Second
+		dst.LockTimeout = v
 	}
-	if v, ok, err := decodeInt64Field(m, "statement_timeout_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "statement_timeout_seconds", 1, 60); err != nil {
 		return err
 	} else if ok {
-		dst.StatementTimeout = time.Duration(v) * time.Second
+		dst.StatementTimeout = v
 	}
 	if v, ok, err := decodeBoolField(m, "require_tls"); err != nil {
 		return err
@@ -534,35 +562,35 @@ func parseKafkaSection(raw []byte, dst *KafkaConfig) error {
 	} else if ok {
 		dst.AllowedTopics = v
 	}
-	if v, ok, err := decodeInt64Field(m, "delivery_timeout_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "delivery_timeout_seconds", 1, 300); err != nil {
 		return err
 	} else if ok {
-		dst.DeliveryTimeout = time.Duration(v) * time.Second
+		dst.DeliveryTimeout = v
 	}
-	if v, ok, err := decodeInt64Field(m, "request_timeout_seconds"); err != nil {
+	if v, ok, err := decodeDurationSeconds(m, "request_timeout_seconds", 1, 300); err != nil {
 		return err
 	} else if ok {
-		dst.RequestTimeout = time.Duration(v) * time.Second
+		dst.RequestTimeout = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_buffered_records"); err != nil {
+	if v, ok, err := decodeIntField(m, "max_buffered_records", 1, MaxAllowedKafkaBufferedRecords); err != nil {
 		return err
 	} else if ok {
-		dst.MaxBufferedRecords = int(v)
+		dst.MaxBufferedRecords = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_buffered_bytes"); err != nil {
+	if v, ok, err := decodeIntField(m, "max_buffered_bytes", 65536, MaxAllowedKafkaBufferedBytes); err != nil {
 		return err
 	} else if ok {
-		dst.MaxBufferedBytes = int(v)
+		dst.MaxBufferedBytes = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_record_bytes"); err != nil {
+	if v, ok, err := decodeIntField(m, "max_record_bytes", 1024, MaxAllowedKafkaRecordBytes); err != nil {
 		return err
 	} else if ok {
-		dst.MaxRecordBytes = int(v)
+		dst.MaxRecordBytes = v
 	}
-	if v, ok, err := decodeInt64Field(m, "max_client_retries"); err != nil {
+	if v, ok, err := decodeIntField(m, "max_client_retries", 0, MaxAllowedKafkaClientRetries); err != nil {
 		return err
 	} else if ok {
-		dst.MaxClientRetries = int(v)
+		dst.MaxClientRetries = v
 	}
 	if v, ok, err := decodeBoolField(m, "require_tls"); err != nil {
 		return err
@@ -623,65 +651,77 @@ func parseRuntimeSection(raw []byte, dst *DurableRuntimeConfig) error {
 	if err != nil {
 		return err
 	}
-	setInt := func(k string, target *int) error {
-		if v, ok, err := decodeInt64Field(m, k); err != nil {
-			return err
-		} else if ok {
-			*target = int(v)
-		}
-		return nil
-	}
-	setInt64 := func(k string, target *int64) error {
-		if v, ok, err := decodeInt64Field(m, k); err != nil {
+	setInt := func(k string, minV, maxV int, target *int) error {
+		if v, ok, err := decodeIntField(m, k, minV, maxV); err != nil {
 			return err
 		} else if ok {
 			*target = v
 		}
 		return nil
 	}
-	setDurSec := func(k string, target *time.Duration) error {
-		if v, ok, err := decodeInt64Field(m, k); err != nil {
+	setInt64 := func(k string, minV, maxV int64, target *int64) error {
+		if v, ok, err := decodeInt64BoundedField(m, k, minV, maxV); err != nil {
 			return err
 		} else if ok {
-			*target = time.Duration(v) * time.Second
+			*target = v
 		}
 		return nil
 	}
-	setDurMS := func(k string, target *time.Duration) error {
-		if v, ok, err := decodeInt64Field(m, k); err != nil {
+	setDurSec := func(k string, minSec, maxSec int64, target *time.Duration) error {
+		if v, ok, err := decodeDurationSeconds(m, k, minSec, maxSec); err != nil {
 			return err
 		} else if ok {
-			*target = time.Duration(v) * time.Millisecond
+			*target = v
+		}
+		return nil
+	}
+	setDurMS := func(k string, minMS, maxMS int64, target *time.Duration) error {
+		if v, ok, err := decodeDurationMillis(m, k, minMS, maxMS); err != nil {
+			return err
+		} else if ok {
+			*target = v
 		}
 		return nil
 	}
 	for _, fn := range []func() error{
-		func() error { return setInt("worker_slots", &dst.WorkerSlots) },
-		func() error { return setInt("claim_batch_size", &dst.ClaimBatchSize) },
-		func() error { return setDurMS("poll_interval_ms", &dst.PollInterval) },
-		func() error { return setDurSec("attempt_timeout_seconds", &dst.AttemptTimeout) },
-		func() error { return setDurSec("lease_duration_seconds", &dst.LeaseDuration) },
-		func() error { return setDurSec("renewal_interval_seconds", &dst.RenewalInterval) },
-		func() error { return setDurSec("reap_interval_seconds", &dst.ReapInterval) },
-		func() error { return setInt("reap_batch_size", &dst.ReapBatchSize) },
-		func() error { return setInt("max_processing_attempts", &dst.MaxProcessingAttempts) },
-		func() error { return setDurSec("processing_deadline_seconds", &dst.ProcessingDeadline) },
-		func() error { return setInt("relay_slots", &dst.RelaySlots) },
-		func() error { return setInt("relay_claim_batch_size", &dst.RelayClaimBatchSize) },
-		func() error { return setDurSec("publish_delivery_timeout_seconds", &dst.PublishDeliveryTimeout) },
-		func() error { return setDurSec("publication_lease_duration_seconds", &dst.PublicationLeaseDuration) },
+		func() error { return setInt("worker_slots", 1, MaxAllowedWorkerSlots, &dst.WorkerSlots) },
+		func() error { return setInt("claim_batch_size", 1, MaxAllowedWorkerSlots, &dst.ClaimBatchSize) },
+		func() error { return setDurMS("poll_interval_ms", 10, 30000, &dst.PollInterval) },
+		func() error { return setDurSec("attempt_timeout_seconds", 1, 600, &dst.AttemptTimeout) },
+		func() error { return setDurSec("lease_duration_seconds", 1, 1800, &dst.LeaseDuration) },
+		func() error { return setDurSec("renewal_interval_seconds", 1, 600, &dst.RenewalInterval) },
+		func() error { return setDurSec("reap_interval_seconds", 1, 600, &dst.ReapInterval) },
+		func() error { return setInt("reap_batch_size", 1, MaxAllowedReapBatchSize, &dst.ReapBatchSize) },
 		func() error {
-			return setDurSec("publication_renewal_interval_seconds", &dst.PublicationRenewalInterval)
+			return setInt("max_processing_attempts", 1, MaxAllowedProcessingAttempt, &dst.MaxProcessingAttempts)
 		},
-		func() error { return setInt("max_publication_attempts", &dst.MaxPublicationAttempts) },
-		func() error { return setDurSec("publication_deadline_seconds", &dst.PublicationDeadline) },
-		func() error { return setDurSec("shutdown_timeout_seconds", &dst.ShutdownTimeout) },
-		func() error { return setDurMS("retry_base_delay_ms", &dst.RetryBaseDelay) },
-		func() error { return setDurMS("retry_max_delay_ms", &dst.RetryMaxDelay) },
-		func() error { return setInt64("max_active_jobs", &dst.MaxActiveJobs) },
-		func() error { return setInt64("max_logical_bytes", &dst.MaxLogicalBytes) },
-		func() error { return setInt64("max_result_bytes", &dst.MaxResultBytes) },
-		func() error { return setInt64("max_event_value_bytes", &dst.MaxEventValueBytes) },
+		func() error { return setDurSec("processing_deadline_seconds", 1, 86400, &dst.ProcessingDeadline) },
+		func() error { return setInt("relay_slots", 1, MaxAllowedRelaySlots, &dst.RelaySlots) },
+		func() error {
+			return setInt("relay_claim_batch_size", 1, MaxAllowedRelaySlots, &dst.RelayClaimBatchSize)
+		},
+		func() error {
+			return setDurSec("publish_delivery_timeout_seconds", 1, 600, &dst.PublishDeliveryTimeout)
+		},
+		func() error {
+			return setDurSec("publication_lease_duration_seconds", 1, 1800, &dst.PublicationLeaseDuration)
+		},
+		func() error {
+			return setDurSec("publication_renewal_interval_seconds", 1, 600, &dst.PublicationRenewalInterval)
+		},
+		func() error {
+			return setInt("max_publication_attempts", 1, MaxAllowedPublicationAttempt, &dst.MaxPublicationAttempts)
+		},
+		func() error { return setDurSec("publication_deadline_seconds", 1, 86400, &dst.PublicationDeadline) },
+		func() error { return setDurSec("shutdown_timeout_seconds", 5, 120, &dst.ShutdownTimeout) },
+		func() error { return setDurMS("retry_base_delay_ms", 10, 300000, &dst.RetryBaseDelay) },
+		func() error { return setDurMS("retry_max_delay_ms", 10, 3600000, &dst.RetryMaxDelay) },
+		func() error { return setInt64("max_active_jobs", 1, MaxAllowedActiveJobs, &dst.MaxActiveJobs) },
+		func() error { return setInt64("max_logical_bytes", 1, MaxAllowedLogicalBytes, &dst.MaxLogicalBytes) },
+		func() error { return setInt64("max_result_bytes", 1, MaxAllowedResultBytes, &dst.MaxResultBytes) },
+		func() error {
+			return setInt64("max_event_value_bytes", 1, MaxAllowedEventValueBytes, &dst.MaxEventValueBytes)
+		},
 	} {
 		if err := fn(); err != nil {
 			return err
@@ -691,9 +731,9 @@ func parseRuntimeSection(raw []byte, dst *DurableRuntimeConfig) error {
 }
 
 func parsePipelinesSection(raw []byte, rt DurableRuntimeConfig, dst *[]PipelineConfig) error {
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return fmt.Errorf("pipelines must be a JSON array: %w", err)
+	items, err := decodeStrictArrayRaw(raw, "pipelines")
+	if err != nil {
+		return err
 	}
 	allowed := keySet(
 		"id", "revision", "enabled", "processor_id", "processor_version",
@@ -789,32 +829,32 @@ func parsePipelinesSection(raw []byte, rt DurableRuntimeConfig, dst *[]PipelineC
 		} else if ok {
 			p.EventType = v
 		}
-		if v, ok, err := decodeInt64Field(m, "max_processing_attempts"); err != nil {
+		if v, ok, err := decodeIntField(m, "max_processing_attempts", 1, MaxAllowedProcessingAttempt); err != nil {
 			return err
 		} else if ok {
-			p.MaxProcessingAttempts = int(v)
+			p.MaxProcessingAttempts = v
 		}
-		if v, ok, err := decodeInt64Field(m, "processing_deadline_seconds"); err != nil {
+		if v, ok, err := decodeDurationSeconds(m, "processing_deadline_seconds", 1, 86400); err != nil {
 			return err
 		} else if ok {
-			p.ProcessingDeadline = time.Duration(v) * time.Second
+			p.ProcessingDeadline = v
 		}
-		if v, ok, err := decodeInt64Field(m, "max_publication_attempts"); err != nil {
+		if v, ok, err := decodeIntField(m, "max_publication_attempts", 1, MaxAllowedPublicationAttempt); err != nil {
 			return err
 		} else if ok {
-			p.MaxPublicationAttempts = int(v)
+			p.MaxPublicationAttempts = v
 		}
-		if v, ok, err := decodeInt64Field(m, "publication_deadline_seconds"); err != nil {
+		if v, ok, err := decodeDurationSeconds(m, "publication_deadline_seconds", 1, 86400); err != nil {
 			return err
 		} else if ok {
-			p.PublicationDeadline = time.Duration(v) * time.Second
+			p.PublicationDeadline = v
 		}
-		if v, ok, err := decodeInt64Field(m, "max_result_bytes"); err != nil {
+		if v, ok, err := decodeInt64BoundedField(m, "max_result_bytes", 1, MaxAllowedResultBytes); err != nil {
 			return err
 		} else if ok {
 			p.MaxResultBytes = v
 		}
-		if v, ok, err := decodeInt64Field(m, "max_event_value_bytes"); err != nil {
+		if v, ok, err := decodeInt64BoundedField(m, "max_event_value_bytes", 1, MaxAllowedEventValueBytes); err != nil {
 			return err
 		} else if ok {
 			p.MaxEventValueBytes = v

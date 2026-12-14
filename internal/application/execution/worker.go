@@ -163,8 +163,19 @@ func NewWorkerPool(
 // canceled, then stops claiming immediately and waits for all active worker
 // slots and their renewal goroutines to finish cleanly.
 func (w *WorkerPool) Run(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
+	return w.RunWithDrain(ctx, ctx)
+}
+
+// RunWithDrain separates the stop-claim barrier (claimCtx) from active-attempt
+// cancellation (workCtx) so graceful shutdown stops claiming new jobs immediately
+// while allowing already-claimed cooperative processing attempts to finish cleanly
+// (with active lease renewal) until workCtx is canceled at the grace deadline (F03).
+func (w *WorkerPool) RunWithDrain(claimCtx, workCtx context.Context) error {
+	if claimCtx == nil {
+		claimCtx = context.Background()
+	}
+	if workCtx == nil {
+		workCtx = context.Background()
 	}
 	var wg sync.WaitGroup
 
@@ -176,10 +187,10 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 			defer ticker.Stop()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-claimCtx.Done():
 					return
 				case <-ticker.C:
-					_, _ = w.store.ReapExpiredAndExhausted(ctx, w.cfg.ReapBatchSize)
+					_, _ = w.store.ReapExpiredAndExhausted(claimCtx, w.cfg.ReapBatchSize)
 				}
 			}
 		}()
@@ -189,7 +200,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 	defer pollTicker.Stop()
 
 	claimAndDispatch := func() {
-		if ctx.Err() != nil {
+		if claimCtx.Err() != nil {
 			return
 		}
 		free := cap(w.slots) - len(w.slots)
@@ -197,7 +208,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 			return
 		}
 		batch := min(free, w.cfg.ClaimBatchSize)
-		claims, err := w.store.ClaimJobs(ctx, w.cfg.WorkerOwner, batch, w.cfg.LeaseDuration)
+		claims, err := w.store.ClaimJobs(claimCtx, w.cfg.WorkerOwner, batch, w.cfg.LeaseDuration)
 		if err != nil || len(claims) == 0 {
 			return
 		}
@@ -210,7 +221,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 					<-w.slots
 					wg.Done()
 				}()
-				_ = w.ProcessClaim(ctx, c)
+				_ = w.ProcessClaim(workCtx, c)
 			}()
 		}
 	}
@@ -220,7 +231,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-claimCtx.Done():
 			wg.Wait()
 			return nil
 		case <-pollTicker.C:

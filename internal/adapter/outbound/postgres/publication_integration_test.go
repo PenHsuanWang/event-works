@@ -320,3 +320,182 @@ func TestPostgresPR05PublicationT6T7T8T9AndIntegrityGate(t *testing.T) {
 	}
 	_ = jobIDs
 }
+
+// TestPostgresF05PairedStateAndArtifactIntegrity verifies exact paired-state
+// reconciliation (PUBLISH_PENDING vs PUBLISH_RETRYING), receipt topic matching,
+// and fail-closed rejection of malformed persisted publication artifacts (F05).
+func TestPostgresF05PairedStateAndArtifactIntegrity(t *testing.T) {
+	env := requireRealPostgres(t)
+	ctx := context.Background()
+	migPool, store := resetAndMigrate(t, env)
+
+	jobIDs := seedPublishPendingJobs(t, ctx, store, 4)
+
+	// 1. PUBLISH_PENDING paired with publication state RETRYING -> drift detected & T6 skips it!
+	t.Run("publish_pending_paired_with_retrying_rejected", func(t *testing.T) {
+		_, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET state = 'RETRYING' WHERE job_id = $1`, jobIDs[0].String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := store.ReconcileCapacity(ctx)
+		if !errors.Is(err, application.ErrCapacityDrift) || rep.Consistent || rep.PerJobMismatchCount < 1 {
+			t.Fatalf("PUBLISH_PENDING+RETRYING not detected: rep=%+v err=%v", rep, err)
+		}
+		// Restore cleanly.
+		_, _ = migPool.Exec(ctx, `UPDATE eventworks.publications SET state = 'PENDING' WHERE job_id = $1`, jobIDs[0].String())
+		if rep, err := store.ReconcileCapacity(ctx); err != nil || !rep.Consistent {
+			t.Fatalf("restore failed: (%+v, %v)", rep, err)
+		}
+	})
+
+	// 2. PUBLISH_RETRYING paired with publication state PENDING -> drift detected!
+	t.Run("publish_retrying_paired_with_pending_rejected", func(t *testing.T) {
+		_, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET status = 'PUBLISH_RETRYING' WHERE id = $1`, jobIDs[1].String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := store.ReconcileCapacity(ctx)
+		if !errors.Is(err, application.ErrCapacityDrift) || rep.Consistent || rep.PerJobMismatchCount < 1 {
+			t.Fatalf("PUBLISH_RETRYING+PENDING not detected: rep=%+v err=%v", rep, err)
+		}
+		_, _ = migPool.Exec(ctx, `UPDATE eventworks.jobs SET status = 'PUBLISH_PENDING' WHERE id = $1`, jobIDs[1].String())
+		if rep, err := store.ReconcileCapacity(ctx); err != nil || !rep.Consistent {
+			t.Fatalf("restore failed: (%+v, %v)", rep, err)
+		}
+	})
+
+	// 3. COMPLETED + ACKED where ack_topic != stored topic -> drift detected!
+	t.Run("acked_receipt_topic_mismatch_rejected", func(t *testing.T) {
+		claims, err := store.ClaimPublications(ctx, "relay-f05", 1, 30*time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim for ack_topic mismatch: (%d, %v)", len(claims), err)
+		}
+		c := claims[0]
+		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+			EventID: c.Record.EventID(), JobID: c.Record.JobID(),
+			LeaseOwner: c.LeaseOwner, LeaseFence: c.LeaseFence,
+			Receipt: application.PublishReceipt{Topic: c.Record.Topic(), Partition: 0, Offset: 1, AckedAt: time.Now().UTC()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err = migPool.Exec(ctx, `UPDATE eventworks.publications SET ack_topic = 'other.wrong.topic' WHERE event_id = $1`, c.Record.EventID().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := store.ReconcileCapacity(ctx)
+		if !errors.Is(err, application.ErrCapacityDrift) || rep.Consistent || rep.PerJobMismatchCount < 1 {
+			t.Fatalf("ack_topic != topic not detected: rep=%+v err=%v", rep, err)
+		}
+		_, _ = migPool.Exec(ctx, `UPDATE eventworks.publications SET ack_topic = topic WHERE event_id = $1`, c.Record.EventID().String())
+		if rep, err := store.ReconcileCapacity(ctx); err != nil || !rep.Consistent {
+			t.Fatalf("restore ack_topic failed: (%+v, %v)", rep, err)
+		}
+	})
+
+	// 4. Corrupt persisted publication value_bytes (mismatched event_id in JSON) -> T6 fails closed without claiming!
+	t.Run("corrupt_publication_artifact_rejected_before_claim", func(t *testing.T) {
+		// Find remaining PENDING publication and corrupt its value_bytes (preserving length in committed_bytes so only artifact is corrupt).
+		var targetJob, targetEvt string
+		if err := migPool.QueryRow(ctx, `SELECT job_id, event_id FROM eventworks.publications WHERE state = 'PENDING' ORDER BY next_at, created_at, event_id LIMIT 1`).Scan(&targetJob, &targetEvt); err != nil {
+			t.Fatal(err)
+		}
+		badPayload := []byte(`{"event_id":"wrong_evt_id","job_id":"wrong_job_id"}`)
+		_, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET value_bytes = $2 WHERE event_id = $1`, targetEvt, badPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ClaimPublications(ctx, "relay-f05-corrupt", 1, 30*time.Second); !errors.Is(err, application.ErrInvalidState) {
+			t.Fatalf("ClaimPublications on corrupt artifact err = %v, want ErrInvalidState", err)
+		}
+		// Verify publication stayed PENDING (zero partial claim mutation!).
+		var st string
+		_ = migPool.QueryRow(ctx, `SELECT state FROM eventworks.publications WHERE event_id = $1`, targetEvt).Scan(&st)
+		if st != "PENDING" {
+			t.Fatalf("corrupt artifact state mutated to %s, want PENDING", st)
+		}
+		_ = targetJob
+	})
+}
+
+// TestPostgresF08RenewalLockWaitAndLastAttemptSuccess verifies post-lock
+// RenewPublicationLease expiry rejection and final permitted publication attempt success (F08).
+func TestPostgresF08RenewalLockWaitAndLastAttemptSuccess(t *testing.T) {
+	env := requireRealPostgres(t)
+	ctx := context.Background()
+	migPool, store := resetAndMigrate(t, env)
+
+	_ = seedPublishPendingJobs(t, ctx, store, 2)
+
+	// 1. Renewal lock-wait crossing lease_until expiry MUST be rejected with ErrStaleLease!
+	t.Run("renewal_lock_wait_crossing_expiry_rejected", func(t *testing.T) {
+		claims, err := store.ClaimPublications(ctx, "relay-lockwait", 1, 400*time.Millisecond)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim for lock-wait: (%d, %v)", len(claims), err)
+		}
+		c := claims[0]
+
+		// Hold FOR UPDATE on the publication row in a separate migrator TX until after lease expires!
+		tx, err := migPool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var locked string
+		if err := tx.QueryRow(ctx, `SELECT event_id FROM eventworks.publications WHERE event_id = $1 FOR UPDATE`, c.Record.EventID().String()).Scan(&locked); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		renewErrCh := make(chan error, 1)
+		go func() {
+			_, rErr := store.RenewPublicationLease(ctx, c.Record.EventID(), c.Record.JobID(), c.LeaseOwner, c.LeaseFence, 30*time.Second)
+			renewErrCh <- rErr
+		}()
+		// Hold lock past the 400ms lease expiration, then release.
+		time.Sleep(550 * time.Millisecond)
+		_ = tx.Rollback(ctx)
+
+		if rErr := <-renewErrCh; !errors.Is(rErr, application.ErrStaleLease) {
+			t.Fatalf("RenewPublicationLease after lock-wait expiry = %v, want ErrStaleLease", rErr)
+		}
+	})
+
+	// 2. Last permitted publication attempt (attempt == max_attempts == 3) succeeds cleanly!
+	t.Run("last_permitted_publication_attempt_succeeds", func(t *testing.T) {
+		claims, err := store.ClaimPublications(ctx, "relay-last", 1, 30*time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim attempt 1: (%d, %v)", len(claims), err)
+		}
+		c := claims[0]
+		// Fail attempts 1 and 2 transiently with zero backoff; max_attempts is 3.
+		for att := 1; att < c.MaxAttempts; att++ {
+			res, err := store.RecordPublicationFailure(ctx, application.PublicationFailureCommit{
+				EventID: c.Record.EventID(), JobID: c.Record.JobID(),
+				LeaseOwner: c.LeaseOwner, LeaseFence: c.LeaseFence,
+				Retryable: true, FailureCode: "KAFKA_BROKER_UNAVAILABLE", Backoff: 0, Reason: "transient",
+			})
+			if err != nil || res.Terminal || res.PublicationState != domain.PublicationStateRetrying {
+				t.Fatalf("attempt %d transient failure = (%+v, %v)", att, res, err)
+			}
+			nextClaims, err := store.ClaimPublications(ctx, "relay-last", 1, 30*time.Second)
+			if err != nil || len(nextClaims) != 1 {
+				t.Fatalf("reclaim for attempt %d = (%d, %v)", att+1, len(nextClaims), err)
+			}
+			c = nextClaims[0]
+		}
+		if c.GenerationAttempt != c.MaxAttempts {
+			t.Fatalf("final claim attempt = %d, want max_attempts=%d", c.GenerationAttempt, c.MaxAttempts)
+		}
+		// Final permitted attempt commits T7 successfully!
+		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+			EventID: c.Record.EventID(), JobID: c.Record.JobID(),
+			LeaseOwner: c.LeaseOwner, LeaseFence: c.LeaseFence,
+			Receipt: application.PublishReceipt{Topic: c.Record.Topic(), Partition: 0, Offset: 99, AckedAt: time.Now().UTC()},
+		}); err != nil {
+			t.Fatalf("final permitted attempt T7 commit failed: %v", err)
+		}
+		var jobSt, pubSt string
+		_ = migPool.QueryRow(ctx, `SELECT j.status, p.state FROM eventworks.jobs j JOIN eventworks.publications p ON p.job_id = j.id WHERE j.id = $1`, c.Record.JobID().String()).Scan(&jobSt, &pubSt)
+		if jobSt != "COMPLETED" || pubSt != "ACKED" {
+			t.Fatalf("final attempt state = (%s, %s), want (COMPLETED, ACKED)", jobSt, pubSt)
+		}
+	})
+}

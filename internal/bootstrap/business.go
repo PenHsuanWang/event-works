@@ -28,9 +28,77 @@ import (
 	"github.com/PenHsuanWang/event-works/internal/processor/transform"
 )
 
-const maxLocalPEMOrJWKSFileBytes int64 = 256 << 10
+const (
+	maxLocalPEMOrJWKSFileBytes int64 = 256 << 10
+	defaultReadinessInterval         = 1 * time.Second
+)
+
+// BusinessOptions provides optional runtime tuning seams (primarily for
+// deterministic readiness/shutdown tests without altering production defaults).
+type BusinessOptions struct {
+	ReadinessInterval     time.Duration
+	AllowRevisionRollback bool
+	ExtraProcessors       []application.ProcessorRegistration
+}
+
+// RunBusinessWithOptions launches the explicitly activated business runtime
+// with optional tuning hooks (used by tests to verify F01/F02/F03 deterministically).
+func RunBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, opts BusinessOptions) error {
+	return runBusinessWithOptions(ctx, cfg, logger, opts)
+}
 
 func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	return runBusinessWithOptions(ctx, cfg, logger, BusinessOptions{})
+}
+
+// businessReadiness tracks bounded admission readiness for GET /readyz (F02):
+//   - Immediate false on shutdown (lifecycleReady=false).
+//   - Reflects live PostgreSQL availability AND shared capacity.integrity_blocked
+//     within <= 1 probe interval using a single primary-key GetCapacity read
+//     (never running a full-table ReconcileCapacity scan per HTTP probe).
+//   - Independent of transient Kafka outages (durable admission remains valid).
+//   - /healthz remains strictly independent of external dependencies.
+type businessReadiness struct {
+	lifecycleReady atomic.Bool
+	admissionReady atomic.Bool
+	lastProbeNano  atomic.Int64
+	staleWindow    time.Duration
+}
+
+func newBusinessReadiness(interval time.Duration) *businessReadiness {
+	br := &businessReadiness{
+		staleWindow: max(3*interval, 500*time.Millisecond),
+	}
+	return br
+}
+
+func (r *businessReadiness) isReady(_ context.Context) bool {
+	if !r.lifecycleReady.Load() || !r.admissionReady.Load() {
+		return false
+	}
+	last := r.lastProbeNano.Load()
+	if last == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, last)) <= r.staleWindow
+}
+
+func (r *businessReadiness) probeOnce(ctx context.Context, capStore application.CapacityStore, timeout time.Duration) bool {
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	snap, err := capStore.GetCapacity(pCtx)
+	now := time.Now()
+	if err != nil || snap.IntegrityBlocked {
+		r.admissionReady.Store(false)
+		r.lastProbeNano.Store(now.UnixNano())
+		return false
+	}
+	r.admissionReady.Store(true)
+	r.lastProbeNano.Store(now.UnixNano())
+	return true
+}
+
+func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, opts BusinessOptions) error {
 	if cfg.Business == nil {
 		return fmt.Errorf("business runtime enabled without validated BusinessConfig")
 	}
@@ -39,7 +107,12 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		return fmt.Errorf("invalid business config: %w", err)
 	}
 
-	// 1. Build authentication key set & JWT Bearer verifier (fail closed).
+	// =========================================================================
+	// PHASE 1 (F01): Complete offline pre-validation BEFORE touching PostgreSQL
+	// or mutating any shared pipeline activation state.
+	// =========================================================================
+
+	// 1a. Build authentication key set & JWT Bearer verifier (fail closed).
 	keySet, err := buildKeySet(bcfg)
 	if err != nil {
 		return fmt.Errorf("build auth key set: %w", err)
@@ -57,20 +130,47 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		return fmt.Errorf("build JWT verifier: %w", err)
 	}
 
-	// 2. Build deny-by-default server-owned authorization policy.
+	// 1b. Build deny-by-default server-owned authorization policy.
 	authorizer, err := buildAuthorizer(bcfg.Authz)
 	if err != nil {
 		return fmt.Errorf("build authorizer: %w", err)
 	}
 
-	// 3. Build immutable versioned processor registry with compiled reference processors.
-	registry, err := buildProcessorRegistry()
+	// 1c. Build immutable versioned processor registry with compiled processors.
+	registry, err := buildProcessorRegistry(opts.ExtraProcessors)
 	if err != nil {
 		return fmt.Errorf("build processor registry: %w", err)
 	}
 	schemaCompiler := schema.NewCompiler(schema.DefaultValidatorOptions())
 
-	// 4. Open PostgreSQL store, verify schema version 3, and run startup capacity reconciliation.
+	// 1d. Prepare & compile ALL configured pipelines (schemas, digests, processor keys, topics)
+	// strictly BEFORE opening or mutating PostgreSQL!
+	preparedPipelines, err := preparePipelines(bcfg, registry, schemaCompiler)
+	if err != nil {
+		return fmt.Errorf("prepare pipelines: %w", err)
+	}
+
+	// 1e. Load & validate ALL Kafka TLS/SASL/timeout configuration and build reusable producer
+	// strictly BEFORE mutating shared PostgreSQL pipeline activations!
+	kafkaAdapterCfg, err := buildKafkaAdapterConfig(bcfg)
+	if err != nil {
+		return fmt.Errorf("build kafka config: %w", err)
+	}
+	producer, err := kafka.NewProducer(kafkaAdapterCfg)
+	if err != nil {
+		return fmt.Errorf("create kafka producer: %w", err)
+	}
+	cleanupKafka := true
+	defer func() {
+		if cleanupKafka {
+			producer.Close()
+		}
+	}()
+
+	// =========================================================================
+	// PHASE 2: Open PostgreSQL, verify schema v3, reconcile capacity, bind port,
+	// and atomically publish all revisions & activations in one transaction.
+	// =========================================================================
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelStartup()
 
@@ -102,28 +202,9 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		return fmt.Errorf("startup capacity reconciliation failed: %w", err)
 	}
 
-	// 5. Load, validate, compile, and register configured immutable pipeline revisions & activations.
-	if err := bootstrapPipelines(startupCtx, bcfg, registry, schemaCompiler, pgStore); err != nil {
-		return fmt.Errorf("bootstrap pipelines: %w", err)
-	}
-
-	// 6. Build single reusable external Kafka producer adapter (Decision M/N).
-	kafkaAdapterCfg, err := buildKafkaAdapterConfig(bcfg)
-	if err != nil {
-		return fmt.Errorf("build kafka config: %w", err)
-	}
-	producer, err := kafka.NewProducer(kafkaAdapterCfg)
-	if err != nil {
-		return fmt.Errorf("create kafka producer: %w", err)
-	}
-	cleanupKafka := true
-	defer func() {
-		if cleanupKafka {
-			producer.Close()
-		}
-	}()
-
-	// 7. Wire narrow application services, worker pool, and publication relay pool.
+	// Wire narrow application services, worker pool, relay pool, and HTTP handlers
+	// BEFORE publishing shared pipeline activations so any config/wiring failure
+	// leaves persistent activations completely untouched.
 	admitSvc, err := execution.NewAdmissionService(authorizer, pgStore, pgStore, schemaCompiler, execution.AdmissionLimits{
 		MaxActiveJobs:   bcfg.Runtime.MaxActiveJobs,
 		MaxLogicalBytes: bcfg.Runtime.MaxLogicalBytes,
@@ -132,6 +213,10 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 	if err != nil {
 		return fmt.Errorf("build admission service: %w", err)
 	}
+	// F01 #10: Bind runtime compatibility checks so this instance never admits new
+	// work for a pipeline/topic incompatible with its compiled processors or Kafka allowlist.
+	admitSvc.WithRuntimeCompatibility(registry, bcfg.Kafka.AllowedTopics)
+
 	querySvc, err := execution.NewJobQueryService(authorizer, pgStore)
 	if err != nil {
 		return fmt.Errorf("build job query service: %w", err)
@@ -174,7 +259,6 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		return fmt.Errorf("build publication relay pool: %w", err)
 	}
 
-	// 8. Wire explicit business HTTP router (/healthz, /readyz, POST /api/v1/jobs, GET /api/v1/jobs/{id}).
 	admitHandler, err := httpapi.NewAdmissionHandler(httpapi.AdmissionHandlerConfig{
 		Verifier:   verifier,
 		Authorizer: authorizer,
@@ -198,17 +282,37 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		return fmt.Errorf("build job query handler: %w", err)
 	}
 
-	var ready atomic.Bool
-	handler, err := httpapi.NewWithBusiness(&ready, admitHandler, queryHandler)
+	probeInterval := opts.ReadinessInterval
+	if probeInterval <= 0 {
+		probeInterval = defaultReadinessInterval
+	}
+	probeTimeout := min(time.Second, bcfg.Runtime.Postgres.OperationTimeout)
+	readiness := newBusinessReadiness(probeInterval)
+
+	handler, err := httpapi.NewWithBusinessReadiness(readiness.isReady, admitHandler, queryHandler)
 	if err != nil {
 		return fmt.Errorf("build business router: %w", err)
 	}
 
+	// Bind HTTP listener BEFORE publishing activations so bind conflicts leave DB untouched.
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
+
+	// Atomically register all revisions and publish governed activations in ONE SQL TX (F01).
+	if err := pgStore.SyncPipelineActivations(startupCtx, application.PipelineActivationSyncRequest{
+		Entries:               preparedPipelines,
+		AllowRevisionRollback: opts.AllowRevisionRollback,
+	}); err != nil {
+		return fmt.Errorf("sync pipeline activations: %w", err)
+	}
+
+	// Run initial readiness observation (must succeed to mark ready).
+	if !readiness.probeOnce(startupCtx, pgStore, probeTimeout) {
+		return fmt.Errorf("initial admission readiness probe failed")
+	}
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -219,45 +323,85 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		MaxHeaderBytes:    32 << 10,
 	}
 
-	// Start bounded worker and relay loops, then mark /readyz ready.
-	loopCtx, stopLoops := context.WithCancel(context.Background())
+	// Start bounded readiness observer (F02).
+	probeCtx, stopProbe := context.WithCancel(context.Background())
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		ticker := time.NewTicker(probeInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-probeCtx.Done():
+				return
+			case <-ticker.C:
+				readiness.probeOnce(probeCtx, pgStore, probeTimeout)
+			}
+		}
+	}()
+
+	// F03: Separate stop-claim context (claimCtx) from active-work cancellation (workCtx).
+	claimCtx, stopClaims := context.WithCancel(context.Background())
+	workCtx, cancelWork := context.WithCancel(context.Background())
 	workerDone := make(chan error, 1)
 	relayDone := make(chan error, 1)
-	go func() { workerDone <- workerPool.Run(loopCtx) }()
-	go func() { relayDone <- relayPool.Run(loopCtx) }()
+	go func() { workerDone <- workerPool.RunWithDrain(claimCtx, workCtx) }()
+	go func() { relayDone <- relayPool.RunWithDrain(claimCtx, workCtx) }()
 
 	httpDone := make(chan error, 1)
 	go func() { httpDone <- srv.Serve(listener) }()
 
-	ready.Store(true)
-	defer ready.Store(false)
+	readiness.lifecycleReady.Store(true)
+	defer readiness.lifecycleReady.Store(false)
 	logger.Info("business HTTP runtime listening",
 		"addr", listener.Addr().String(),
 		"pipelines", len(bcfg.Pipelines),
 		"worker_slots", bcfg.Runtime.WorkerSlots,
 		"relay_slots", bcfg.Runtime.RelaySlots,
+		"readiness_probe_interval", probeInterval.String(),
 	)
 
 	// Wait for termination signal or unexpected HTTP server error.
 	var serveErr error
 	select {
 	case serveErr = <-httpDone:
-		ready.Store(false)
+		readiness.lifecycleReady.Store(false)
 	case <-ctx.Done():
-		ready.Store(false)
+		readiness.lifecycleReady.Store(false)
 	}
 
-	// Coordinated bounded shutdown sequence (Decision P/Q):
-	// 1) /readyz already set false
-	// 2) stop HTTP intake & drain in-flight HTTP requests
-	// 3) cancel worker & relay loops (stop claiming) and drain active attempts / T7 receipt commits
-	// 4) close Kafka producer
-	// 5) close PostgreSQL pool LAST
+	// =========================================================================
+	// PHASE 3 (F03): Coordinated Bounded Shutdown Within ONE Total Budget
+	//   1) /readyz immediately false; stop readiness probe goroutine.
+	//   2) Stop-claim barrier (stopClaims) immediately halts new T2/T6 claims.
+	//   3) Stop new HTTP intake & drain active HTTP requests (srv.Shutdown).
+	//   4) Allow in-flight cooperative processors, Kafka sends, lease renewals,
+	//      and T4/T7 receipt commits to drain cleanly under workCtx until
+	//      drainDeadline = shutdownDeadline - cleanupReserve.
+	//   5) On grace deadline expiry, cancel workCtx (cooperative cancellation)
+	//      and join remaining goroutines up to shutdownDeadline.
+	//   6) Close Kafka producer first, then PostgreSQL pool LAST (never closing
+	//      PostgreSQL underneath still-draining valid receipt commits before
+	//      shutdownDeadline). Noncooperative goroutines that ignore ctx.Done()
+	//      exit boundedly when the process terminates after ShutdownTimeout;
+	//      durable leases recover cleanly after expiry.
+	// =========================================================================
 	totalBudget := bcfg.Runtime.ShutdownTimeout
 	shutdownDeadline := time.Now().Add(totalBudget)
+	cleanupReserve := min(3*time.Second, totalBudget/5)
+	drainDeadline := shutdownDeadline.Add(-cleanupReserve)
+
+	stopProbe()
+	<-probeDone
+
+	// Immediately engage stop-claim barrier BEFORE waiting on HTTP drain.
+	stopClaims()
 
 	httpBudget := min(8*time.Second, totalBudget/3)
-	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), httpBudget)
+	if rem := time.Until(drainDeadline); rem < httpBudget && rem > 0 {
+		httpBudget = rem
+	}
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), max(httpBudget, 100*time.Millisecond))
 	shutdownErr := srv.Shutdown(httpShutdownCtx)
 	cancelHTTP()
 	if shutdownErr != nil {
@@ -267,27 +411,60 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		serveErr = <-httpDone
 	}
 
-	stopLoops()
-	waitForLoop := func(ch <-chan error) error {
-		rem := time.Until(shutdownDeadline)
-		if rem <= 0 {
-			return context.DeadlineExceeded
-		}
-		timer := time.NewTimer(rem)
-		defer timer.Stop()
-		select {
-		case err := <-ch:
-			return err
-		case <-timer.C:
-			return context.DeadlineExceeded
+	// Wait for active workers & relays to drain cleanly while workCtx stays alive.
+	workerFinished := false
+	relayFinished := false
+	var wErr, rErr error
+
+	waitLoopsUntil := func(until time.Time) {
+		for !workerFinished || !relayFinished {
+			rem := time.Until(until)
+			if rem <= 0 {
+				return
+			}
+			timer := time.NewTimer(rem)
+			var wCh <-chan error
+			var rCh <-chan error
+			if !workerFinished {
+				wCh = workerDone
+			}
+			if !relayFinished {
+				rCh = relayDone
+			}
+			select {
+			case wErr = <-wCh:
+				workerFinished = true
+				timer.Stop()
+			case rErr = <-rCh:
+				relayFinished = true
+				timer.Stop()
+			case <-timer.C:
+				return
+			}
 		}
 	}
-	wErr := waitForLoop(workerDone)
-	rErr := waitForLoop(relayDone)
 
-	// Explicitly close Kafka producer first, then PostgreSQL pool last.
+	waitLoopsUntil(drainDeadline)
+
+	// If active work did not finish within the drain window, issue cooperative
+	// cancellation and wait up to the final shutdown deadline (bounded cleanup).
+	cancelWork()
+	if !workerFinished || !relayFinished {
+		forceJoinDeadline := shutdownDeadline.Add(-min(500*time.Millisecond, cleanupReserve/3))
+		if time.Now().Before(forceJoinDeadline) {
+			waitLoopsUntil(forceJoinDeadline)
+		}
+	}
+	if !workerFinished {
+		wErr = context.DeadlineExceeded
+	}
+	if !relayFinished {
+		rErr = context.DeadlineExceeded
+	}
+
+	// Close Kafka producer bounded within remaining shutdown window, then PostgreSQL LAST.
 	cleanupKafka = false
-	producer.Close()
+	closeProducerBounded(producer, max(time.Until(shutdownDeadline)/2, 200*time.Millisecond))
 	cleanupPG = false
 	pgStore.Close()
 
@@ -304,6 +481,20 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 		return fmt.Errorf("relay pool shutdown: %w", rErr)
 	}
 	return nil
+}
+
+func closeProducerBounded(producer *kafka.Producer, budget time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		producer.Close()
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 func buildKeySet(bcfg *config.BusinessConfig) (authjwt.KeySet, error) {
@@ -358,58 +549,61 @@ func buildAuthorizer(cfg config.AuthzConfig) (*application.PolicyAuthorizer, err
 	return application.NewPolicyAuthorizer(roles, scopes)
 }
 
-func buildProcessorRegistry() (*application.ProcessorRegistry, error) {
-	return application.NewProcessorRegistry([]application.ProcessorRegistration{
+func buildProcessorRegistry(extra []application.ProcessorRegistration) (*application.ProcessorRegistry, error) {
+	regs := []application.ProcessorRegistration{
 		{Key: passthrough.Key(), Processor: passthrough.New()},
 		{Key: transform.Key(), Processor: transform.New()},
-	})
+	}
+	regs = append(regs, extra...)
+	return application.NewProcessorRegistry(regs)
 }
 
-func bootstrapPipelines(
-	ctx context.Context,
+// preparePipelines loads, validates, computes digests, and compiles ALL pipeline
+// schemas strictly in memory BEFORE any PostgreSQL revision or activation mutation (F01).
+func preparePipelines(
 	bcfg *config.BusinessConfig,
 	registry *application.ProcessorRegistry,
 	compiler application.SchemaCompiler,
-	store application.PipelineStore,
-) error {
+) ([]application.PipelineActivationEntry, error) {
+	out := make([]application.PipelineActivationEntry, 0, len(bcfg.Pipelines))
 	for _, pc := range bcfg.Pipelines {
 		pipeID, err := domain.ParsePipelineID(pc.ID)
 		if err != nil {
-			return fmt.Errorf("pipeline %q id: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q id: %w", pc.ID, err)
 		}
 		rev, err := domain.ParsePipelineRevision(pc.Revision)
 		if err != nil {
-			return fmt.Errorf("pipeline %q revision: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q revision: %w", pc.ID, err)
 		}
 		procID, err := domain.ParseProcessorID(pc.ProcessorID)
 		if err != nil {
-			return fmt.Errorf("pipeline %q processor_id: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q processor_id: %w", pc.ID, err)
 		}
 		procVer, err := domain.ParseProcessorVersion(pc.ProcessorVersion)
 		if err != nil {
-			return fmt.Errorf("pipeline %q processor_version: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q processor_version: %w", pc.ID, err)
 		}
 		procKey, err := domain.NewProcessorKey(procID, procVer)
 		if err != nil {
-			return fmt.Errorf("pipeline %q processor key: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q processor key: %w", pc.ID, err)
 		}
 		if _, err := registry.Resolve(procKey); err != nil {
-			return fmt.Errorf("pipeline %q processor %s not registered: %w", pc.ID, procKey, err)
+			return nil, fmt.Errorf("pipeline %q processor %s not registered: %w", pc.ID, procKey, err)
 		}
 
 		inBytes, err := readBoundedLocalFile(bcfg.ResolvePath(pc.InputSchemaFile), config.MaxLocalSchemaFileBytes)
 		if err != nil {
-			return fmt.Errorf("pipeline %q input_schema_file: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q input_schema_file: %w", pc.ID, err)
 		}
 		outBytes, err := readBoundedLocalFile(bcfg.ResolvePath(pc.OutputSchemaFile), config.MaxLocalSchemaFileBytes)
 		if err != nil {
-			return fmt.Errorf("pipeline %q output_schema_file: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q output_schema_file: %w", pc.ID, err)
 		}
 		addSchemas := make(map[string][]byte, len(pc.AdditionalSchemaFiles))
 		for sid, spath := range pc.AdditionalSchemaFiles {
 			b, err := readBoundedLocalFile(bcfg.ResolvePath(spath), config.MaxLocalSchemaFileBytes)
 			if err != nil {
-				return fmt.Errorf("pipeline %q additional schema %q: %w", pc.ID, sid, err)
+				return nil, fmt.Errorf("pipeline %q additional schema %q: %w", pc.ID, sid, err)
 			}
 			addSchemas[sid] = b
 		}
@@ -418,15 +612,15 @@ func bootstrapPipelines(
 		switch pc.PartitionKeyMode {
 		case "", "job_id":
 			if pc.PartitionKeyField != "" {
-				return fmt.Errorf("pipeline %q partition_key_field requires partition_key_mode=payload_field", pc.ID)
+				return nil, fmt.Errorf("pipeline %q partition_key_field requires partition_key_mode=payload_field", pc.ID)
 			}
 		case "payload_field":
 			if pc.PartitionKeyField == "" {
-				return fmt.Errorf("pipeline %q partition_key_mode=payload_field requires partition_key_field", pc.ID)
+				return nil, fmt.Errorf("pipeline %q partition_key_mode=payload_field requires partition_key_field", pc.ID)
 			}
 			keyField = pc.PartitionKeyField
 		default:
-			return fmt.Errorf("pipeline %q unsupported partition_key_mode %q", pc.ID, pc.PartitionKeyMode)
+			return nil, fmt.Errorf("pipeline %q unsupported partition_key_mode %q", pc.ID, pc.PartitionKeyMode)
 		}
 
 		snap := application.PipelineRevisionSnapshot{
@@ -454,30 +648,24 @@ func bootstrapPipelines(
 		}
 		digest, err := snap.ComputeDigest()
 		if err != nil {
-			return fmt.Errorf("pipeline %q snapshot validation: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q snapshot validation: %w", pc.ID, err)
 		}
 		snap.Digest = digest
 		if err := snap.Validate(); err != nil {
-			return fmt.Errorf("pipeline %q snapshot: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q snapshot: %w", pc.ID, err)
 		}
 
-		// Compile both input and output schemas at startup so broken schemas fail closed immediately.
+		// Compile both input and output schemas at startup BEFORE touching DB.
 		if _, err := compiler.Compile(snap.SchemaDocuments()); err != nil {
-			return fmt.Errorf("pipeline %q compile schemas: %w", pc.ID, err)
+			return nil, fmt.Errorf("pipeline %q compile schemas: %w", pc.ID, err)
 		}
 
-		if err := store.PutRevision(ctx, snap); err != nil {
-			return fmt.Errorf("pipeline %q put immutable revision: %w", pc.ID, err)
-		}
-		if err := store.SetActivation(ctx, application.PipelineActivation{
-			Pipeline:       pipeID,
-			ActiveRevision: rev,
-			Enabled:        pc.Enabled,
-		}); err != nil {
-			return fmt.Errorf("pipeline %q set activation: %w", pc.ID, err)
-		}
+		out = append(out, application.PipelineActivationEntry{
+			Snapshot: snap,
+			Enabled:  pc.Enabled,
+		})
 	}
-	return nil
+	return out, nil
 }
 
 func buildKafkaAdapterConfig(bcfg *config.BusinessConfig) (kafka.Config, error) {
@@ -487,6 +675,7 @@ func buildKafkaAdapterConfig(bcfg *config.BusinessConfig) (kafka.Config, error) 
 		ClientID:              kc.ClientID,
 		AllowedTopics:         kc.AllowedTopics,
 		DeliveryTimeout:       kc.DeliveryTimeout,
+		RequestTimeout:        kc.RequestTimeout,
 		RequestRetries:        kc.MaxClientRetries,
 		MaxBufferedRecords:    kc.MaxBufferedRecords,
 		MaxBufferedBytes:      kc.MaxBufferedBytes,

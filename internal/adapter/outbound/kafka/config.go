@@ -24,8 +24,10 @@ import (
 const (
 	// DefaultClientID is the default Kafka client.id.
 	DefaultClientID = "eventworks"
-	// DefaultDeliveryTimeout bounds synchronous single-attempt Kafka delivery.
+	// DefaultDeliveryTimeout bounds synchronous single-attempt Kafka delivery across client retries.
 	DefaultDeliveryTimeout = 10 * time.Second
+	// DefaultRequestTimeout bounds each individual broker Produce RPC request.
+	DefaultRequestTimeout = 5 * time.Second
 	// DefaultRequestRetries bounds franz-go client-internal retries within one attempt.
 	DefaultRequestRetries = 3
 	// DefaultMaxBufferedRecords bounds in-memory producer buffering.
@@ -60,6 +62,7 @@ type Config struct {
 	ClientID              string
 	AllowedTopics         []string
 	DeliveryTimeout       time.Duration
+	RequestTimeout        time.Duration
 	RequestRetries        int
 	MaxBufferedRecords    int
 	MaxBufferedBytes      int
@@ -110,8 +113,13 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
-	if c.DeliveryTimeout < 100*time.Millisecond || c.DeliveryTimeout > 5*time.Minute {
-		return fmt.Errorf("kafka DeliveryTimeout must be between 100ms and 5m: %w", application.ErrInvalidConfig)
+	if c.DeliveryTimeout < 1*time.Second || c.DeliveryTimeout > 5*time.Minute {
+		return fmt.Errorf("kafka DeliveryTimeout must be between 1s and 5m: %w", application.ErrInvalidConfig)
+	}
+	reqTimeout := c.EffectiveRequestTimeout()
+	if reqTimeout < 1*time.Second || reqTimeout > c.DeliveryTimeout {
+		return fmt.Errorf("kafka RequestTimeout (%s) must be between 1s and DeliveryTimeout (%s): %w",
+			reqTimeout, c.DeliveryTimeout, application.ErrInvalidConfig)
 	}
 	if c.RequestRetries < 0 || c.RequestRetries > 10 {
 		return fmt.Errorf("kafka RequestRetries must be between 0 and 10: %w", application.ErrInvalidConfig)
@@ -160,6 +168,15 @@ func (c Config) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// EffectiveRequestTimeout returns the configured per-RPC RequestTimeout,
+// defaulting cleanly to min(DefaultRequestTimeout, DeliveryTimeout) when omitted.
+func (c Config) EffectiveRequestTimeout() time.Duration {
+	if c.RequestTimeout != 0 {
+		return c.RequestTimeout
+	}
+	return min(DefaultRequestTimeout, c.DeliveryTimeout)
 }
 
 func (c Config) buildTLSConfig() (*tls.Config, error) {

@@ -1,7 +1,6 @@
 package postgres
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,8 +35,9 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 		claims = claims[:0]
 
 		// Lock jobs FIRST via FOR UPDATE OF j SKIP LOCKED (matches global lock order: jobs -> publications).
+		// Enforce exact F05 paired states: PUBLISH_PENDING <-> PENDING|SENDING, PUBLISH_RETRYING <-> RETRYING|SENDING.
 		rows, err := tx.Query(ctx, `
-			SELECT j.id, p.event_id
+			SELECT j.id, j.status, p.event_id
 			FROM eventworks.jobs j
 			JOIN eventworks.publications p ON p.job_id = j.id
 			WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')
@@ -46,7 +46,8 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 			  AND p.deadline > clock_timestamp()
 			  AND p.generation_attempt < p.max_attempts
 			  AND (
-			      (p.state IN ('PENDING', 'RETRYING') AND p.next_at <= clock_timestamp())
+			      (j.status = 'PUBLISH_PENDING' AND p.state = 'PENDING' AND p.next_at <= clock_timestamp())
+			      OR (j.status = 'PUBLISH_RETRYING' AND p.state = 'RETRYING' AND p.next_at <= clock_timestamp())
 			      OR (p.state = 'SENDING' AND p.lease_until <= clock_timestamp())
 			  )
 			ORDER BY p.next_at ASC, p.created_at ASC, p.event_id ASC
@@ -58,13 +59,14 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 			return err
 		}
 		type candPair struct {
-			jobID   string
-			eventID string
+			jobID     string
+			jobStatus string
+			eventID   string
 		}
 		var cands []candPair
 		for rows.Next() {
 			var c candPair
-			if err := rows.Scan(&c.jobID, &c.eventID); err != nil {
+			if err := rows.Scan(&c.jobID, &c.jobStatus, &c.eventID); err != nil {
 				rows.Close()
 				return err
 			}
@@ -118,13 +120,35 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 			}
 			eligible := false
 			switch prevState {
-			case string(domain.PublicationStatePending), string(domain.PublicationStateRetrying):
-				eligible = !nextAt.After(dbNow)
+			case string(domain.PublicationStatePending):
+				eligible = cand.jobStatus == string(domain.JobStatePublishPending) && !nextAt.After(dbNow)
+			case string(domain.PublicationStateRetrying):
+				eligible = cand.jobStatus == string(domain.JobStatePublishRetrying) && !nextAt.After(dbNow)
 			case string(domain.PublicationStateSending):
 				eligible = leaseUntil != nil && !leaseUntil.After(dbNow)
 			}
 			if !eligible {
 				continue
+			}
+
+			// F05: Validate persisted publication artifact & envelope identity BEFORE mutating state.
+			evID, err := domain.ParseEventID(cand.eventID)
+			if err != nil {
+				return fmt.Errorf("stored publication event_id invalid: %w", application.ErrInvalidState)
+			}
+			jID, err := domain.ParseJobID(cand.jobID)
+			if err != nil {
+				return fmt.Errorf("stored publication job_id invalid: %w", application.ErrInvalidState)
+			}
+			var headers map[string]string
+			if len(headersRaw) > 0 {
+				if err := json.Unmarshal(headersRaw, &headers); err != nil {
+					return fmt.Errorf("stored publication headers invalid: %w", application.ErrInvalidState)
+				}
+			}
+			rec, err := application.NewPublicationRecord(evID, jID, topic, partKey, valBytes, headers)
+			if err != nil {
+				return fmt.Errorf("stored publication artifact corrupt: %w", application.ErrInvalidState)
 			}
 
 			var (
@@ -161,25 +185,6 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 				VALUES ($1, $2, $3, $4, $5, $6)`,
 				cand.jobID, cand.eventID, transition, reason, attTotal, newFence,
 			); err != nil {
-				return err
-			}
-
-			evID, err := domain.ParseEventID(cand.eventID)
-			if err != nil {
-				return err
-			}
-			jobID, err := domain.ParseJobID(cand.jobID)
-			if err != nil {
-				return err
-			}
-			var headers map[string]string
-			if len(headersRaw) > 0 {
-				if err := json.Unmarshal(headersRaw, &headers); err != nil {
-					return fmt.Errorf("stored publication headers invalid: %w", application.ErrInvalidState)
-				}
-			}
-			rec, err := application.NewPublicationRecord(evID, jobID, topic, bytes.Clone(partKey), json.RawMessage(bytes.Clone(valBytes)), headers)
-			if err != nil {
 				return err
 			}
 
@@ -1068,22 +1073,27 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 			return err
 		}
 
-		// Global Lock #4: publication row.
+		// Global Lock #4: publication row (including immutable artifact fields for F05 verification).
 		var (
-			eventID   string
-			pubState  string
-			pubAtt    int
-			pubFence  int64
-			retryable *bool
-			ackAt     *time.Time
+			eventID    string
+			topic      string
+			partKey    []byte
+			valBytes   []byte
+			headersRaw []byte
+			pubState   string
+			pubAtt     int
+			pubFence   int64
+			retryable  *bool
+			ackAt      *time.Time
 		)
 		err = tx.QueryRow(ctx, `
-			SELECT event_id, state, attempt_total, lease_fence, failure_retryable, ack_at
+			SELECT event_id, topic, partition_key, value_bytes, headers,
+			       state, attempt_total, lease_fence, failure_retryable, ack_at
 			FROM eventworks.publications
 			WHERE job_id = $1
 			FOR UPDATE`,
 			req.JobID.String(),
-		).Scan(&eventID, &pubState, &pubAtt, &pubFence, &retryable, &ackAt)
+		).Scan(&eventID, &topic, &partKey, &valBytes, &headersRaw, &pubState, &pubAtt, &pubFence, &retryable, &ackAt)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return application.ErrInvalidState
@@ -1096,6 +1106,21 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 			retryable == nil || !*retryable ||
 			ackAt != nil {
 			return application.ErrInvalidState
+		}
+
+		// F05: Reject T9 requeue if the persisted publication artifact or envelope identity is malformed.
+		evIDParsed, err := domain.ParseEventID(eventID)
+		if err != nil {
+			return fmt.Errorf("stored publication event_id invalid: %w", application.ErrInvalidState)
+		}
+		var headersMap map[string]string
+		if len(headersRaw) > 0 {
+			if err := json.Unmarshal(headersRaw, &headersMap); err != nil {
+				return fmt.Errorf("stored publication headers invalid: %w", application.ErrInvalidState)
+			}
+		}
+		if _, err := application.NewPublicationRecord(evIDParsed, req.JobID, topic, partKey, valBytes, headersMap); err != nil {
+			return fmt.Errorf("stored publication artifact corrupt: %w", application.ErrInvalidState)
 		}
 
 		var hasResult bool

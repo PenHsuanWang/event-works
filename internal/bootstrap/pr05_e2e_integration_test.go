@@ -39,11 +39,14 @@ import (
 )
 
 type pr05LiveEnv struct {
-	migDSN      string
-	runDSN      string
-	runtimeRole string
-	brokers     []string
-	topic       string
+	migDSN         string
+	runDSN         string
+	runtimeRole    string
+	pgTarget       validatedPR05PGTarget
+	brokers        []string
+	topic          string
+	aclBrokers     []string
+	aclDeniedTopic string
 }
 
 func requirePR05LiveEnv(t *testing.T) pr05LiveEnv {
@@ -54,15 +57,17 @@ func requirePR05LiveEnv(t *testing.T) pr05LiveEnv {
 	if role == "" {
 		role = "ew_runtime"
 	}
-	optIn := strings.TrimSpace(os.Getenv("EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE"))
+	pgOptIn := strings.TrimSpace(os.Getenv(pgDestructiveOptInEnv))
+	kafkaOptIn := strings.TrimSpace(os.Getenv(kafkaIsolatedOptInEnv))
 	brokersRaw := strings.TrimSpace(os.Getenv("EVENTWORKS_TEST_KAFKA_BROKERS"))
 	topic := strings.TrimSpace(os.Getenv("EVENTWORKS_TEST_KAFKA_TOPIC"))
 
 	if mig == "" || run == "" || brokersRaw == "" || topic == "" {
 		t.Skip("real PR05 PostgreSQL+Kafka integration test requires EVENTWORKS_TEST_PG_MIGRATOR_DSN, EVENTWORKS_TEST_PG_RUNTIME_DSN, EVENTWORKS_TEST_KAFKA_BROKERS, and EVENTWORKS_TEST_KAFKA_TOPIC")
 	}
-	if optIn != "YES_DROP_EVENTWORKS_TEST_SCHEMA" {
-		t.Fatalf("refused destructive test without EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE=YES_DROP_EVENTWORKS_TEST_SCHEMA")
+	pgTarget, err := validatePR05PGIsolation(pgOptIn, mig, run, role)
+	if err != nil {
+		t.Fatalf("F04 PostgreSQL isolation guard blocked test: %v", err)
 	}
 	var brokers []string
 	for _, b := range strings.Split(brokersRaw, ",") {
@@ -70,12 +75,32 @@ func requirePR05LiveEnv(t *testing.T) pr05LiveEnv {
 			brokers = append(brokers, s)
 		}
 	}
+	if err := validatePR05KafkaIsolation(kafkaOptIn, brokers, topic); err != nil {
+		t.Fatalf("F04 Kafka isolation guard blocked test: %v", err)
+	}
+	var aclBrokers []string
+	if raw := strings.TrimSpace(os.Getenv("EVENTWORKS_TEST_KAFKA_ACL_BROKERS")); raw != "" {
+		for _, b := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(b); s != "" {
+				aclBrokers = append(aclBrokers, s)
+			}
+		}
+	}
+	aclDeniedTopic := strings.TrimSpace(os.Getenv("EVENTWORKS_TEST_KAFKA_ACL_DENIED_TOPIC"))
+	if len(aclBrokers) > 0 && aclDeniedTopic != "" {
+		if err := validatePR05KafkaIsolation(kafkaOptIn, aclBrokers, aclDeniedTopic); err != nil {
+			t.Fatalf("F04 Kafka ACL isolation guard blocked test: %v", err)
+		}
+	}
 	return pr05LiveEnv{
-		migDSN:      mig,
-		runDSN:      run,
-		runtimeRole: role,
-		brokers:     brokers,
-		topic:       topic,
+		migDSN:         mig,
+		runDSN:         run,
+		runtimeRole:    role,
+		pgTarget:       pgTarget,
+		brokers:        brokers,
+		topic:          topic,
+		aclBrokers:     aclBrokers,
+		aclDeniedTopic: aclDeniedTopic,
 	}
 }
 
@@ -105,17 +130,9 @@ func resetPR05DB(t *testing.T, env pr05LiveEnv) *postgres.Store {
 	}
 	defer migPool.Close()
 
-	var dbName string
-	var comment *string
-	if err := migPool.QueryRow(ctx, `
-		SELECT current_database(), shobj_description(oid, 'pg_database')
-		FROM pg_database WHERE datname = current_database()`,
-	).Scan(&dbName, &comment); err != nil {
-		t.Fatalf("verify disposable db comment: %v", err)
-	}
-	if !strings.HasSuffix(dbName, "_test") || comment == nil || *comment != "eventworks_disposable_test_db" {
-		t.Fatalf("refused reset on non-disposable database %q", dbName)
-	}
+	// F04: Verify BOTH live migrator and runtime connections (DB, roles, port, disposable sentinel)
+	// strictly BEFORE executing DROP SCHEMA.
+	verifyDualLivePGIdentity(t, ctx, migPool, env.runDSN, env.pgTarget)
 
 	if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
 		t.Fatalf("drop schema: %v", err)
@@ -266,7 +283,7 @@ func TestPR05RealKafkaQ05AAndQ05B(t *testing.T) {
 
 		evtID, _ := domain.ParseEventID("evt_q05b_timeout_0001")
 		jobID, _ := domain.ParseJobID("job_q05b_timeout_0001")
-		rec, err := application.NewPublicationRecord(evtID, jobID, env.topic, []byte("k1"), json.RawMessage(`{"ok":1}`), map[string]string{"event_id": evtID.String()})
+		rec, err := application.NewPublicationRecord(evtID, jobID, env.topic, []byte("k1"), json.RawMessage(`{"event_id":"evt_q05b_timeout_0001","job_id":"job_q05b_timeout_0001","ok":1}`), map[string]string{"event_id": evtID.String()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -312,8 +329,11 @@ func TestPR05RealKafkaQ05AAndQ05B(t *testing.T) {
 	t.Run("q05b_nonexistent_topic_no_autocreate", func(t *testing.T) {
 		evtID, _ := domain.ParseEventID("evt_q05b_missing_topic_01")
 		jobID, _ := domain.ParseJobID("job_q05b_missing_topic_01")
-		rec, _ := application.NewPublicationRecord(evtID, jobID, "eventworks.test.nonexistent.v1", []byte("k1"), json.RawMessage(`{"x":1}`), nil)
-		_, err := prod.Publish(ctx, rec)
+		rec, err := application.NewPublicationRecord(evtID, jobID, "eventworks.test.nonexistent.v1", []byte("k1"), json.RawMessage(`{"event_id":"evt_q05b_missing_topic_01","job_id":"job_q05b_missing_topic_01","x":1}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = prod.Publish(ctx, rec)
 		if err == nil {
 			t.Fatal("expected publish to non-existent topic to fail when auto.create.topics.enable=false")
 		}
@@ -328,8 +348,11 @@ func TestPR05RealKafkaQ05AAndQ05B(t *testing.T) {
 	t.Run("q05b_unauthorized_topic_rejected", func(t *testing.T) {
 		evtID, _ := domain.ParseEventID("evt_q05b_unauth_topic_01")
 		jobID, _ := domain.ParseJobID("job_q05b_unauth_topic_01")
-		rec, _ := application.NewPublicationRecord(evtID, jobID, "eventworks.forbidden.topic", []byte("k1"), json.RawMessage(`{"x":1}`), nil)
-		_, err := prod.Publish(ctx, rec)
+		rec, err := application.NewPublicationRecord(evtID, jobID, "eventworks.forbidden.topic", []byte("k1"), json.RawMessage(`{"event_id":"evt_q05b_unauth_topic_01","job_id":"job_q05b_unauth_topic_01","x":1}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = prod.Publish(ctx, rec)
 		retryable, code, _ := application.ClassifyPublishError(err)
 		if err == nil || retryable || code != "TOPIC_NOT_AUTHORIZED" {
 			t.Fatalf("unauthorized topic = (retryable=%t, code=%s, err=%v), want permanent TOPIC_NOT_AUTHORIZED", retryable, code, err)
@@ -524,6 +547,9 @@ func TestHelperSubprocessACKBeforeT7(t *testing.T) {
 	runDSN := os.Getenv("EVENTWORKS_TEST_PG_RUNTIME_DSN")
 	brokers := strings.Split(os.Getenv("EVENTWORKS_TEST_KAFKA_BROKERS"), ",")
 	topic := os.Getenv("EVENTWORKS_TEST_KAFKA_TOPIC")
+	if err := validatePR05KafkaIsolation(os.Getenv(kafkaIsolatedOptInEnv), brokers, topic); err != nil {
+		t.Fatalf("subprocess F04 Kafka isolation blocked: %v", err)
+	}
 
 	store, err := postgres.NewStore(ctx, pgCfgFor(runDSN))
 	if err != nil {
@@ -1065,10 +1091,12 @@ func TestPR05FullEndToEndHTTPAndDefaultOffActivation(t *testing.T) {
 
 func waitHTTPReady(t *testing.T, url string, timeout time.Duration) {
 	t.Helper()
+	cl := &http.Client{Timeout: 2 * time.Second}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(url)
+		resp, err := cl.Get(url)
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return

@@ -29,7 +29,7 @@ func mustClaim(t *testing.T) application.PublicationClaim {
 		jobID,
 		"eventworks.test.processed.v1",
 		[]byte(jobID.String()),
-		json.RawMessage(`{"schema_version":"1.0","event_id":"evt_0123456789abcdef0123456789abcdef"}`),
+		json.RawMessage(`{"schema_version":"1.0","event_id":"evt_0123456789abcdef0123456789abcdef","job_id":"job_0123456789abcdef0123456789abcdef"}`),
 		map[string]string{"event_id": evtID.String(), "job_id": jobID.String()},
 	)
 	if err != nil {
@@ -538,5 +538,63 @@ func TestPublicationRequeueServiceAuthorization(t *testing.T) {
 	}
 	if snap.Status != domain.JobStatePublishRetrying || pubStore.requeueCalls != 1 {
 		t.Fatalf("unexpected operator requeue result: snap=%+v calls=%d", snap, pubStore.requeueCalls)
+	}
+}
+
+func TestF03RelayPoolRunWithDrainSeparatesStopClaimFromActiveWork(t *testing.T) {
+	c1 := mustClaim(t)
+	c2 := mustClaim(t)
+	store := &fakePubStore{
+		claimsQueue: [][]application.PublicationClaim{{c1}, {c2}},
+	}
+	pubStarted := make(chan struct{})
+	releasePub := make(chan struct{})
+	pub := &fakePublisher{
+		publishFn: func(ctx context.Context, rec application.PublicationRecord) (application.PublishReceipt, error) {
+			close(pubStarted)
+			select {
+			case <-releasePub:
+				return application.PublishReceipt{
+					Topic:     rec.Topic(),
+					Partition: 0,
+					Offset:    77,
+					AckedAt:   time.Now().UTC(),
+				}, nil
+			case <-ctx.Done():
+				return application.PublishReceipt{}, ctx.Err()
+			}
+		},
+	}
+
+	pool, err := publication.NewRelayPool(baseRelayCfg(), store, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claimCtx, stopClaims := context.WithCancel(context.Background())
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	defer cancelWork()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- pool.RunWithDrain(claimCtx, workCtx)
+	}()
+
+	// Wait for c1 to enter Publish, then engage stop-claim barrier ONLY (workCtx stays alive!).
+	<-pubStarted
+	stopClaims()
+	// Give poll loop time to prove c2 is NOT claimed after stopClaims().
+	time.Sleep(50 * time.Millisecond)
+	if pub.calls.Load() != 1 {
+		t.Fatalf("stop-claim barrier violated: publish calls = %d, want 1", pub.calls.Load())
+	}
+
+	// Release active c1 publication: it MUST finish cleanly AND commit T7 while draining!
+	close(releasePub)
+	if err := <-done; err != nil {
+		t.Fatalf("RunWithDrain failed: %v", err)
+	}
+	if pub.calls.Load() != 1 || store.commitCount() != 1 {
+		t.Fatalf("expected c1 drained & committed without claiming c2: calls=%d commits=%d", pub.calls.Load(), store.commitCount())
 	}
 }
