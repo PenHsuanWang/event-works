@@ -188,6 +188,15 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 				})
 				continue
 			}
+			if hasPrefixOrEqual(imp, "github.com/twmb/franz-go") &&
+				!hasPrefixOrEqual(importer, "internal/adapter/outbound/kafka") {
+				violations = append(violations, violation{
+					Importer: importer,
+					Imported: imp,
+					Rule:     "Q-ARCH-03: github.com/twmb/franz-go may be imported only by internal/adapter/outbound/kafka",
+				})
+				continue
+			}
 
 			imported, impInternal := relPkg(imp)
 
@@ -422,6 +431,7 @@ func TestRepositoryArchitectureConformance(t *testing.T) {
 		modulePath + "/internal/adapter/inbound/authjwt",
 		modulePath + "/internal/adapter/outbound/schema",
 		modulePath + "/internal/adapter/outbound/postgres",
+		modulePath + "/internal/adapter/outbound/kafka",
 		modulePath + "/internal/bootstrap",
 		modulePath + "/internal/config",
 		modulePath + "/cmd/eventworks",
@@ -484,8 +494,16 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 			Imports:    []string{"context", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgxpool", modulePath + "/internal/domain", modulePath + "/internal/application"},
 		},
 		{
+			ImportPath: modulePath + "/internal/adapter/outbound/kafka",
+			Imports:    []string{"context", "crypto/tls", "github.com/twmb/franz-go/pkg/kgo", "github.com/twmb/franz-go/pkg/kerr", modulePath + "/internal/application"},
+		},
+		{
 			ImportPath: modulePath + "/internal/application/execution",
 			Imports:    []string{"context", "crypto/rand", "encoding/hex", "encoding/json", "errors", "fmt", "sync", "time", modulePath + "/internal/domain", modulePath + "/internal/application"},
+		},
+		{
+			ImportPath: modulePath + "/internal/application/publication",
+			Imports:    []string{"context", "crypto/rand", "encoding/binary", "errors", "fmt", "math", "sync", "sync/atomic", "time", modulePath + "/internal/domain", modulePath + "/internal/application"},
 		},
 		{
 			ImportPath:   modulePath + "/internal/bootstrap",
@@ -739,6 +757,42 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		{
 			name: "postgres_adapter_imports_execution",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{modulePath + "/internal/application/execution"}},
+		},
+		{
+			name: "publication_imports_execution",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/publication", Imports: []string{modulePath + "/internal/application/execution"}},
+		},
+		{
+			name: "publication_imports_franz_go",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/publication", Imports: []string{"github.com/twmb/franz-go/pkg/kgo"}},
+		},
+		{
+			name: "publication_imports_kafka_adapter",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/publication", Imports: []string{modulePath + "/internal/adapter/outbound/kafka"}},
+		},
+		{
+			name: "httpapi_imports_franz_go",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{"github.com/twmb/franz-go/pkg/kgo"}},
+		},
+		{
+			name: "bootstrap_prod_imports_franz_go",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/bootstrap", Imports: []string{"github.com/twmb/franz-go/pkg/kgo"}},
+		},
+		{
+			name: "postgres_adapter_imports_franz_go",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{"github.com/twmb/franz-go/pkg/kgo"}},
+		},
+		{
+			name: "kafka_adapter_imports_postgres_adapter",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/kafka", Imports: []string{modulePath + "/internal/adapter/outbound/postgres"}},
+		},
+		{
+			name: "kafka_adapter_imports_config",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/kafka", Imports: []string{modulePath + "/internal/config"}},
+		},
+		{
+			name: "kafka_adapter_imports_publication_impl",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/kafka", Imports: []string{modulePath + "/internal/application/publication"}},
 		},
 		{
 			name: "config_imports_jwt_library",

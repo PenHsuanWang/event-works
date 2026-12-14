@@ -1,0 +1,311 @@
+package application
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/PenHsuanWang/event-works/internal/domain"
+)
+
+const (
+	// MaxPublicationKeyBytes bounds Kafka partition key size (Decision Q).
+	MaxPublicationKeyBytes = 256
+	// MaxPublicationHeaderCount bounds header entries per Kafka record.
+	MaxPublicationHeaderCount = 32
+	// MaxPublicationHeaderBytes bounds total encoded header name+value bytes per Kafka record.
+	MaxPublicationHeaderBytes = 8192
+)
+
+// PublicationRecord is the immutable, defensively copied durable event record
+// handed to EventPublisher.Publish. Publishers must never regenerate, mutate,
+// or reserialize ValueBytes, Key, Topic, EventID, or Headers.
+type PublicationRecord struct {
+	eventID      domain.EventID
+	jobID        domain.JobID
+	topic        string
+	partitionKey []byte
+	valueBytes   json.RawMessage
+	headers      map[string]string
+}
+
+// NewPublicationRecord validates and constructs an immutable PublicationRecord,
+// defensively copying mutable byte slices and headers.
+func NewPublicationRecord(
+	eventID domain.EventID,
+	jobID domain.JobID,
+	topic string,
+	partitionKey []byte,
+	valueBytes json.RawMessage,
+	headers map[string]string,
+) (PublicationRecord, error) {
+	if err := eventID.Validate(); err != nil {
+		return PublicationRecord{}, fmt.Errorf("event_id: %w", ErrInvalidInput)
+	}
+	if err := jobID.Validate(); err != nil {
+		return PublicationRecord{}, fmt.Errorf("job_id: %w", ErrInvalidInput)
+	}
+	if err := validateKafkaTopicName(topic); err != nil {
+		return PublicationRecord{}, err
+	}
+	if len(partitionKey) == 0 || len(partitionKey) > MaxPublicationKeyBytes || !utf8.Valid(partitionKey) {
+		return PublicationRecord{}, fmt.Errorf("partition key must be 1..%d valid UTF-8 bytes: %w", MaxPublicationKeyBytes, ErrInvalidInput)
+	}
+	if len(valueBytes) < 2 || !utf8.Valid(valueBytes) {
+		return PublicationRecord{}, fmt.Errorf("event value bytes invalid: %w", ErrInvalidInput)
+	}
+	if err := ValidatePublicationHeaders(headers); err != nil {
+		return PublicationRecord{}, err
+	}
+	return PublicationRecord{
+		eventID:      eventID,
+		jobID:        jobID,
+		topic:        topic,
+		partitionKey: bytes.Clone(partitionKey),
+		valueBytes:   json.RawMessage(bytes.Clone(valueBytes)),
+		headers:      maps.Clone(headers),
+	}, nil
+}
+
+// ValidatePublicationHeaders enforces count, UTF-8 validity, total encoded byte
+// ceiling, and prohibition of credential-bearing header names.
+func ValidatePublicationHeaders(headers map[string]string) error {
+	if len(headers) > MaxPublicationHeaderCount {
+		return fmt.Errorf("publication headers count %d exceeds limit %d: %w", len(headers), MaxPublicationHeaderCount, ErrInvalidInput)
+	}
+	totalBytes := 0
+	for k, v := range headers {
+		if len(k) == 0 || len(k) > 128 || strings.TrimSpace(k) != k || !utf8.ValidString(k) {
+			return fmt.Errorf("invalid publication header key %q: %w", k, ErrInvalidInput)
+		}
+		if !utf8.ValidString(v) || len(v) > 2048 {
+			return fmt.Errorf("invalid publication header value for %q: %w", k, ErrInvalidInput)
+		}
+		lower := strings.ToLower(k)
+		for _, forbidden := range []string{"authorization", "cookie", "password", "secret", "token", "dsn", "api-key", "apikey"} {
+			if strings.Contains(lower, forbidden) {
+				return fmt.Errorf("forbidden sensitive publication header %q: %w", k, ErrInvalidInput)
+			}
+		}
+		totalBytes += len(k) + len(v)
+		if totalBytes > MaxPublicationHeaderBytes {
+			return fmt.Errorf("publication headers total bytes exceed limit %d: %w", MaxPublicationHeaderBytes, ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
+func (r PublicationRecord) EventID() domain.EventID { return r.eventID }
+func (r PublicationRecord) JobID() domain.JobID     { return r.jobID }
+func (r PublicationRecord) Topic() string           { return r.topic }
+func (r PublicationRecord) PartitionKey() []byte    { return bytes.Clone(r.partitionKey) }
+func (r PublicationRecord) ValueBytes() json.RawMessage {
+	return json.RawMessage(bytes.Clone(r.valueBytes))
+}
+func (r PublicationRecord) Headers() map[string]string { return maps.Clone(r.headers) }
+
+// PublishReceipt carries broker-confirmed acknowledgement metadata returned
+// exclusively after synchronous broker ACK (never local buffer enqueue).
+type PublishReceipt struct {
+	Topic     string
+	Partition int32
+	Offset    int64
+	AckedAt   time.Time
+}
+
+// Validate enforces valid topic, non-negative partition/offset, and non-zero UTC timestamp.
+func (r PublishReceipt) Validate() error {
+	if err := validateKafkaTopicName(r.Topic); err != nil {
+		return err
+	}
+	if r.Partition < 0 {
+		return fmt.Errorf("receipt partition %d must be >= 0: %w", r.Partition, ErrInvalidInput)
+	}
+	if r.Offset < 0 {
+		return fmt.Errorf("receipt offset %d must be >= 0: %w", r.Offset, ErrInvalidInput)
+	}
+	if r.AckedAt.IsZero() {
+		return fmt.Errorf("receipt acked_at must not be zero: %w", ErrInvalidInput)
+	}
+	return nil
+}
+
+// PublishFailureClass classifies broker/transport publication failures without
+// leaking concrete Kafka SDK types into application packages.
+type PublishFailureClass string
+
+const (
+	// PublishFailureTransient indicates a retryable transient broker/network/buffer fault.
+	PublishFailureTransient PublishFailureClass = "TRANSIENT"
+	// PublishFailureAmbiguous indicates the broker outcome is unknown (e.g. timeout/cancel);
+	// safe to retry the exact immutable event within budget (duplicates possible).
+	PublishFailureAmbiguous PublishFailureClass = "AMBIGUOUS"
+	// PublishFailurePermanent indicates an operator/configuration/ACL/size defect that must
+	// not be retried automatically.
+	PublishFailurePermanent PublishFailureClass = "PERMANENT"
+)
+
+// PublishError carries classified, sanitized publication failure metadata.
+// Never embeds broker hostnames, credentials, or raw payloads.
+type PublishError struct {
+	Class   PublishFailureClass
+	Code    string
+	Message string
+	Cause   error
+}
+
+// Error returns a sanitized failure description.
+func (e *PublishError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("publish %s (%s): %s", e.Class, e.Code, e.Message)
+}
+
+// Unwrap maps to ErrPublishPermanent or ErrPublishTransient for errors.Is checks.
+func (e *PublishError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	if e.Class == PublishFailurePermanent {
+		return ErrPublishPermanent
+	}
+	return ErrPublishTransient
+}
+
+// IsRetryable reports whether this publication failure may be retried within budget.
+func (e *PublishError) IsRetryable() bool {
+	return e != nil && (e.Class == PublishFailureTransient || e.Class == PublishFailureAmbiguous)
+}
+
+// ClassifyPublishError inspects an error returned by EventPublisher.Publish and
+// returns (retryable, sanitizedCode, sanitizedReason).
+func ClassifyPublishError(err error) (retryable bool, code, reason string) {
+	if err == nil {
+		return false, "", ""
+	}
+	var pubErr *PublishError
+	if errors.As(err, &pubErr) {
+		c := pubErr.Code
+		if c == "" {
+			if pubErr.IsRetryable() {
+				c = "PUBLISH_TRANSIENT"
+			} else {
+				c = "PUBLISH_PERMANENT"
+			}
+		}
+		r := pubErr.Message
+		if r == "" {
+			r = c
+		}
+		return pubErr.IsRetryable(), c, r
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true, "PUBLISH_DELIVERY_TIMEOUT", "publication delivery timed out (outcome ambiguous)"
+	}
+	if errors.Is(err, ErrPublishPermanent) || errors.Is(err, ErrInvalidConfig) || errors.Is(err, ErrPayloadTooLarge) {
+		return false, "PUBLISH_PERMANENT", "permanent publication error"
+	}
+	return true, "PUBLISH_TRANSIENT", "transient or ambiguous publication error"
+}
+
+// EventPublisher is the narrow consumer-owned outbound port for immutable Kafka
+// publication. Implementations wrap one reusable producer client and confine
+// concrete Kafka SDK types to the adapter package.
+type EventPublisher interface {
+	Publish(ctx context.Context, record PublicationRecord) (PublishReceipt, error)
+	Close()
+}
+
+// PublicationClaim carries a fenced, leased durable publication returned by T6.
+type PublicationClaim struct {
+	Record                    PublicationRecord
+	AttemptTotal              int
+	Generation                int
+	GenerationAttempt         int
+	MaxAttempts               int
+	LeaseOwner                string
+	LeaseFence                int64
+	LeaseUntil                time.Time
+	Deadline                  time.Time
+	DBNow                     time.Time
+	RecoveredFromExpiredLease bool
+}
+
+// PublicationReceiptCommit carries the validated broker ACK receipt for atomic T7.
+type PublicationReceiptCommit struct {
+	EventID    domain.EventID
+	JobID      domain.JobID
+	LeaseOwner string
+	LeaseFence int64
+	Receipt    PublishReceipt
+}
+
+// PublicationReconcileStatus classifies ambiguous T7 SQL commit reconciliation.
+type PublicationReconcileStatus string
+
+const (
+	PublicationReconcileConfirmedSameReceipt    PublicationReconcileStatus = "CONFIRMED_SAME_RECEIPT"
+	PublicationReconcileCommittedByOtherReceipt PublicationReconcileStatus = "COMMITTED_BY_OTHER_RECEIPT"
+	PublicationReconcileUnresolved              PublicationReconcileStatus = "UNRESOLVED"
+)
+
+// PublicationReceiptReconciliation carries the verified durable outcome of T7 reconciliation.
+type PublicationReceiptReconciliation struct {
+	Status  PublicationReconcileStatus
+	Receipt PublishReceipt
+}
+
+// PublicationFailureCommit carries classified publication failure metadata for T8.
+type PublicationFailureCommit struct {
+	EventID     domain.EventID
+	JobID       domain.JobID
+	LeaseOwner  string
+	LeaseFence  int64
+	Retryable   bool
+	FailureCode string
+	Backoff     time.Duration
+	Reason      string
+}
+
+// PublicationFailureResult reports the resulting publication and job states after T8.
+type PublicationFailureResult struct {
+	Terminal         bool
+	PublicationState domain.PublicationState
+	JobState         domain.JobState
+}
+
+// PublicationReapResult summarizes bounded publication reaper recovery & exhaustion.
+type PublicationReapResult struct {
+	RecoveredExpiredCount int
+	FailedExpiredCount    int
+	FailedPreClaimCount   int
+}
+
+// PublicationRequeueRequest carries the validated operator publication requeue command for T9.
+type PublicationRequeueRequest struct {
+	JobID         domain.JobID
+	Actor         PrincipalKey
+	Reason        string
+	NewDeadline   time.Duration
+	MaxActiveJobs int64
+}
+
+// PublicationStore is the narrow consumer-owned persistence port for T6-T9
+// publication lifecycle operations. Implementations enforce global lock ordering
+// (capacity -> jobs -> publications -> job_history) and DB-time fencing.
+type PublicationStore interface {
+	ClaimPublications(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration) ([]PublicationClaim, error)
+	RenewPublicationLease(ctx context.Context, eventID domain.EventID, jobID domain.JobID, leaseOwner string, fence int64, leaseDuration time.Duration) (time.Time, error)
+	CommitPublicationReceipt(ctx context.Context, commit PublicationReceiptCommit) error
+	ReconcilePublicationReceipt(ctx context.Context, jobID domain.JobID, expectedEventID domain.EventID, expected PublishReceipt) (PublicationReceiptReconciliation, error)
+	RecordPublicationFailure(ctx context.Context, fail PublicationFailureCommit) (PublicationFailureResult, error)
+	ReapExpiredAndExhaustedPublications(ctx context.Context, limit int) (PublicationReapResult, error)
+	RequeuePublication(ctx context.Context, req PublicationRequeueRequest) (JobSnapshot, error)
+}

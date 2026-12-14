@@ -56,6 +56,10 @@ var (
 	ErrStaleLease = errors.New("application: stale or expired lease")
 	// ErrCapacityDrift indicates logical capacity counters do not match durable rows during reconciliation.
 	ErrCapacityDrift = errors.New("application: capacity reconciliation drift")
+	// ErrPublishTransient indicates a transient or ambiguous broker publication failure eligible for bounded retry.
+	ErrPublishTransient = errors.New("application: transient or ambiguous publication failure")
+	// ErrPublishPermanent indicates a permanent or operator-controlled publication failure (e.g., ACL, topic, size).
+	ErrPublishPermanent = errors.New("application: permanent publication failure")
 )
 
 // SchemaValidationError carries sanitized, bounded schema failure metadata without
