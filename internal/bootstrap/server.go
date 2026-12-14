@@ -14,6 +14,13 @@ import (
 )
 
 func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	if cfg.BusinessEnabled {
+		return runBusiness(ctx, cfg, logger)
+	}
+	return runFoundation(ctx, cfg, logger)
+}
+
+func runFoundation(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return err

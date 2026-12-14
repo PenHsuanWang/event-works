@@ -62,6 +62,16 @@ func NewStaticKeySet(keys map[string]KeyEntry) (*StaticKeySet, error) {
 	return &StaticKeySet{keys: copied}, nil
 }
 
+// NewStaticKeySetFromJWKSJSON parses a strict RFC 7517 public JWKS JSON document
+// (enforcing duplicate-key, case-alias, and private-key rejection) into a StaticKeySet.
+func NewStaticKeySetFromJWKSJSON(raw []byte) (*StaticKeySet, error) {
+	keys, err := parseJWKS(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse static jwks: %v: %w", err, application.ErrInvalidConfig)
+	}
+	return NewStaticKeySet(keys)
+}
+
 // ResolveKey looks up a pinned public key by kid and checks algorithm compatibility.
 func (s *StaticKeySet) ResolveKey(ctx context.Context, kid, alg string) (crypto.PublicKey, error) {
 	if ctx != nil {

@@ -15,7 +15,12 @@ func TestLoad(t *testing.T) {
 		{":0", true, true, ""},
 		{":65536", true, true, ""},
 	} {
-		cfg, err := Load(func(string) (string, bool) { return tc.value, tc.present })
+		cfg, err := Load(func(key string) (string, bool) {
+			if key == "EVENTWORKS_HTTP_ADDR" {
+				return tc.value, tc.present
+			}
+			return "", false
+		})
 		if (err != nil) != tc.wantErr || cfg.HTTPAddr != tc.want {
 			t.Errorf("Load(%q) = %+v, %v", tc.value, cfg, err)
 		}

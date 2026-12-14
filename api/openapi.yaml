@@ -1,7 +1,15 @@
 openapi: 3.1.0
 info:
-  title: EventWorks — Foundation
-  version: 0.1.0
+  title: EventWorks — HTTP API
+  version: 0.2.0
+  description: >-
+    Active HTTP endpoints implemented in the EventWorks repository.
+    By default (EVENTWORKS_BUSINESS_ENABLED unset or false), EventWorks runs the
+    Foundation health-only profile exposing /healthz and /readyz only (requests
+    to /api/v1/jobs* return HTTP 404). When explicitly activated via
+    EVENTWORKS_BUSINESS_ENABLED=true with a validated EVENTWORKS_CONFIG_FILE,
+    POST /api/v1/jobs and minimal GET /api/v1/jobs/{id} are mounted.
+    Operator, list, and payload routes remain unimplemented.
 paths:
   /healthz:
     get:
@@ -26,7 +34,7 @@ paths:
       operationId: getReadiness
       responses:
         '200':
-          description: Foundation HTTP runtime is ready (not business readiness)
+          description: Active HTTP runtime is ready to accept requests
           content:
             application/json:
               schema:
@@ -47,6 +55,230 @@ paths:
       operationId: headReadiness
       responses:
         '200':
-          description: Foundation runtime is ready (no body)
+          description: Active HTTP runtime is ready (no body)
         '503':
           description: Runtime is not ready (no body)
+  /api/v1/jobs:
+    post:
+      operationId: createJob
+      summary: Admit a durable job for asynchronous processing and Kafka publication
+      description: >-
+        Mounted only when EVENTWORKS_BUSINESS_ENABLED=true; returns HTTP 404 in
+        the default Foundation health-only profile.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Caller-provided idempotency key scoped per verified principal and pipeline
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdmissionRequest'
+      responses:
+        '202':
+          description: New durable job admitted
+          headers:
+            Location:
+              description: Canonical relative status URL (/api/v1/jobs/{job_id})
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobResponse'
+        '200':
+          description: Authorized idempotent replay with identical request body
+          headers:
+            Location:
+              description: Canonical relative status URL (/api/v1/jobs/{job_id})
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobResponse'
+        '400':
+          description: Malformed JSON, duplicate keys, unknown fields, or invalid envelope/headers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing, invalid, expired, or unverified Bearer access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Authenticated principal lacks permission for the requested operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Unknown pipeline, inaccessible replay resource, or business runtime disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Idempotency key reused with conflicting body, or pipeline disabled for new submissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body or payload exceeds configured byte ceiling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '415':
+          description: Unsupported Content-Type or Content-Encoding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Payload failed pinned JSON Schema Draft 2020-12 validation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Durable logical admission capacity exceeded
+          headers:
+            Retry-After:
+              description: Suggested retry delay in seconds
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Durable storage unavailable, commit outcome ambiguous, or capacity integrity gate blocked
+          headers:
+            Retry-After:
+              description: Suggested retry delay in seconds
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/jobs/{id}:
+    get:
+      operationId: getJobStatus
+      summary: Retrieve minimal durable job status metadata (no raw payload or result bytes)
+      description: >-
+        Mounted only when EVENTWORKS_BUSINESS_ENABLED=true; returns HTTP 404 in
+        the default Foundation health-only profile.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Canonical job identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Authorized minimal job status snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobResponse'
+        '400':
+          description: Invalid job identifier path segment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing, invalid, expired, or unverified Bearer access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Authenticated principal lacks read capability for its own resource
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Job not found, cross-principal non-disclosure, or business runtime disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Durable storage temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    AdmissionRequest:
+      type: object
+      additionalProperties: false
+      required: [pipeline, payload]
+      properties:
+        pipeline:
+          type: string
+          minLength: 1
+          maxLength: 128
+        payload:
+          type: object
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+    JobResponse:
+      type: object
+      additionalProperties: false
+      required: [job_id, status, status_url]
+      properties:
+        job_id: {type: string}
+        status:
+          type: string
+          enum:
+            - ACCEPTED
+            - PROCESSING
+            - PROCESS_RETRYING
+            - PROCESSING_FAILED
+            - PUBLISH_PENDING
+            - PUBLISH_RETRYING
+            - PUBLISH_FAILED
+            - COMPLETED
+        status_url: {type: string}
+        pipeline: {type: string}
+        revision: {type: string}
+        correlation_id: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        processing_attempts: {type: integer, minimum: 0}
+        publication_attempts: {type: integer, minimum: 0}
+        failure_code: {type: string}
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [code, message, correlation_id]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        correlation_id: {type: string}
