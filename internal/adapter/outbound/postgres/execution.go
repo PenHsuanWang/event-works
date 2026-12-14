@@ -1,0 +1,1102 @@
+package postgres
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/PenHsuanWang/event-works/internal/application"
+	"github.com/PenHsuanWang/event-works/internal/domain"
+)
+
+var (
+	_ application.JobExecutionStore = (*Store)(nil)
+	_ application.CapacityStore     = (*Store)(nil)
+)
+
+// ClaimJobs atomically leases up to limit eligible jobs using FOR UPDATE SKIP LOCKED,
+// DB-authoritative clock_timestamp() lease expiry, and monotonically increasing fences.
+func (s *Store) ClaimJobs(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration) ([]application.JobClaim, error) {
+	if len(leaseOwner) == 0 || len(leaseOwner) > 128 || strings.TrimSpace(leaseOwner) != leaseOwner {
+		return nil, fmt.Errorf("invalid lease owner: %w", application.ErrInvalidConfig)
+	}
+	if limit < 1 || leaseDuration < 100*time.Millisecond {
+		return nil, fmt.Errorf("invalid claim limit or lease duration: %w", application.ErrInvalidConfig)
+	}
+
+	var claims []application.JobClaim
+	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT
+				id, principal_issuer, principal_subject,
+				pipeline_id, pipeline_revision,
+				input_bytes, metadata, correlation_id,
+				status,
+				process_attempt_total, process_generation, process_generation_attempt,
+				max_attempts, processing_deadline, lease_until
+			FROM eventworks.jobs
+			WHERE (
+				status IN ('ACCEPTED', 'PROCESS_RETRYING')
+				AND next_at <= clock_timestamp()
+				AND processing_deadline > clock_timestamp()
+				AND process_generation_attempt < max_attempts
+			) OR (
+				status = 'PROCESSING'
+				AND lease_until <= clock_timestamp()
+				AND processing_deadline > clock_timestamp()
+				AND process_generation_attempt < max_attempts
+			)
+			ORDER BY next_at ASC, created_at ASC, id ASC
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED`,
+			limit,
+		)
+		if err != nil {
+			return err
+		}
+
+		type lockedRow struct {
+			id           string
+			issuer       string
+			subject      string
+			pipeID       string
+			rev          string
+			inputBytes   []byte
+			metaJSON     []byte
+			corrID       string
+			prevStatus   string
+			gen          int
+			maxAtt       int
+			deadline     time.Time
+			prevLeaseEnd *time.Time
+		}
+		var candidates []lockedRow
+		for rows.Next() {
+			var r lockedRow
+			if err := rows.Scan(
+				&r.id, &r.issuer, &r.subject,
+				&r.pipeID, &r.rev,
+				&r.inputBytes, &r.metaJSON, &r.corrID,
+				&r.prevStatus,
+				new(int), &r.gen, new(int),
+				&r.maxAtt, &r.deadline, &r.prevLeaseEnd,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			candidates = append(candidates, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		leaseSecs := leaseDuration.Seconds()
+		claims = claims[:0]
+
+		for _, cand := range candidates {
+			// Re-verify fresh DB-time eligibility after row lock acquisition.
+			var (
+				newFence int64
+				newUntil time.Time
+				attTotal int
+				genAtt   int
+				dbNow    time.Time
+			)
+			err := tx.QueryRow(ctx, `
+				UPDATE eventworks.jobs
+				   SET status = 'PROCESSING',
+				       lease_owner = $2,
+				       lease_fence = lease_fence + 1,
+				       lease_until = clock_timestamp() + make_interval(secs => $3),
+				       process_attempt_total = process_attempt_total + 1,
+				       process_generation_attempt = process_generation_attempt + 1,
+				       updated_at = clock_timestamp()
+				 WHERE id = $1
+				   AND processing_deadline > clock_timestamp()
+				   AND process_generation_attempt < max_attempts
+				   AND (
+				       (status IN ('ACCEPTED', 'PROCESS_RETRYING') AND next_at <= clock_timestamp())
+				       OR (status = 'PROCESSING' AND lease_until <= clock_timestamp())
+				   )
+				 RETURNING lease_fence, lease_until, process_attempt_total, process_generation_attempt, clock_timestamp()`,
+				cand.id, leaseOwner, leaseSecs,
+			).Scan(&newFence, &newUntil, &attTotal, &genAtt, &dbNow)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					continue
+				}
+				return err
+			}
+
+			recovered := cand.prevStatus == string(domain.JobStateProcessing)
+			transition := "PROCESSING"
+			reason := "claimed"
+			if recovered {
+				transition = "RECOVERED"
+				reason = "expired_lease_reclaimed"
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO eventworks.job_history (job_id, transition, reason, attempt, fence)
+				VALUES ($1, $2, $3, $4, $5)`,
+				cand.id, transition, reason, attTotal, newFence,
+			); err != nil {
+				return err
+			}
+
+			jobID, err := domain.ParseJobID(cand.id)
+			if err != nil {
+				return err
+			}
+			ownerKey, err := application.NewPrincipalKey(cand.issuer, cand.subject)
+			if err != nil {
+				return err
+			}
+			pipeID, err := domain.ParsePipelineID(cand.pipeID)
+			if err != nil {
+				return err
+			}
+			rev, err := domain.ParsePipelineRevision(cand.rev)
+			if err != nil {
+				return err
+			}
+			corrID, err := application.ParseCorrelationID(cand.corrID)
+			if err != nil {
+				return err
+			}
+			var meta map[string]string
+			if len(cand.metaJSON) > 0 {
+				_ = json.Unmarshal(cand.metaJSON, &meta)
+			}
+
+			claims = append(claims, application.JobClaim{
+				JobID:                     jobID,
+				Owner:                     ownerKey,
+				Pipeline:                  pipeID,
+				Revision:                  rev,
+				Payload:                   json.RawMessage(bytes.Clone(cand.inputBytes)),
+				Metadata:                  meta,
+				CorrelationID:             corrID,
+				AttemptTotal:              attTotal,
+				Generation:                cand.gen,
+				GenerationAttempt:         genAtt,
+				MaxAttempts:               cand.maxAtt,
+				LeaseOwner:                leaseOwner,
+				LeaseFence:                newFence,
+				LeaseUntil:                newUntil.UTC(),
+				ProcessingDeadline:        cand.deadline.UTC(),
+				DBNow:                     dbNow.UTC(),
+				RecoveredFromExpiredLease: recovered,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return claims, nil
+}
+
+// RenewLease extends an active unexpired lease strictly matching (job_id, status='PROCESSING',
+// lease_owner, lease_fence) with DB-authoritative lease_until > clock_timestamp().
+// It NEVER revives an already-expired lease.
+func (s *Store) RenewLease(ctx context.Context, jobID domain.JobID, leaseOwner string, fence int64, leaseDuration time.Duration) (time.Time, error) {
+	if err := jobID.Validate(); err != nil {
+		return time.Time{}, fmt.Errorf("job id: %w", application.ErrInvalidInput)
+	}
+	if len(leaseOwner) == 0 || fence <= 0 || leaseDuration < 100*time.Millisecond {
+		return time.Time{}, application.ErrStaleLease
+	}
+	opCtx, cancel := s.withOpTimeout(ctx)
+	defer cancel()
+
+	var newUntil time.Time
+	err := s.pool.QueryRow(opCtx, `
+		UPDATE eventworks.jobs
+		   SET lease_until = clock_timestamp() + make_interval(secs => $4),
+		       updated_at  = clock_timestamp()
+		 WHERE id = $1
+		   AND status = 'PROCESSING'
+		   AND lease_owner = $2
+		   AND lease_fence = $3
+		   AND lease_until > clock_timestamp()
+		   AND processing_deadline > clock_timestamp()
+		 RETURNING lease_until`,
+		jobID.String(), leaseOwner, fence, leaseDuration.Seconds(),
+	).Scan(&newUntil)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return time.Time{}, application.ErrStaleLease
+		}
+		return time.Time{}, mapPgError(err)
+	}
+	return newUntil.UTC(), nil
+}
+
+// CommitResultAndOutbox atomically persists the processing result, immutable
+// PENDING publication outbox row, job transition to PUBLISH_PENDING, PROCESSED
+// timeline milestone, and logical capacity reservation conversion in one short TX.
+func (s *Store) CommitResultAndOutbox(ctx context.Context, commit application.ResultAndOutboxCommit) error {
+	if err := validateResultCommit(commit); err != nil {
+		return err
+	}
+	headersJSON := []byte("{}")
+	if len(commit.EventHeaders) > 0 {
+		var err error
+		headersJSON, err = json.Marshal(commit.EventHeaders)
+		if err != nil {
+			return fmt.Errorf("marshal event headers: %w", application.ErrInvalidInput)
+		}
+	}
+
+	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// Global Lock #1: capacity row FIRST.
+		var capActive, capActual, capReserved int64
+		if err := tx.QueryRow(ctx, `
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes
+			FROM eventworks.capacity
+			WHERE id = 1
+			FOR UPDATE`,
+		).Scan(&capActive, &capActual, &capReserved); err != nil {
+			return err
+		}
+
+		// Global Lock #3: lock target job row FIRST, then read post-lock clock_timestamp()
+		// so a lease that expires while blocked on FOR UPDATE is never treated as valid.
+		var (
+			status      string
+			owner       *string
+			fence       int64
+			leaseUntil  *time.Time
+			attTotal    int
+			jobReserved int64
+			dbNow       time.Time
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT status, lease_owner, lease_fence, lease_until,
+			       process_attempt_total, reserved_bytes
+			FROM eventworks.jobs
+			WHERE id = $1
+			FOR UPDATE`,
+			commit.JobID.String(),
+		).Scan(&status, &owner, &fence, &leaseUntil, &attTotal, &jobReserved)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return application.ErrNotFound
+			}
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&dbNow); err != nil {
+			return err
+		}
+
+		// Fenced DB-time ownership & unexpired-lease check.
+		if status != string(domain.JobStateProcessing) ||
+			owner == nil || *owner != commit.LeaseOwner ||
+			fence != commit.LeaseFence ||
+			leaseUntil == nil || !leaseUntil.After(dbNow) {
+			return application.ErrStaleLease
+		}
+
+		if s.hooks != nil && s.hooks.BeforeT4ResultInsert != nil {
+			if err := s.hooks.BeforeT4ResultInsert(ctx); err != nil {
+				return err
+			}
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO eventworks.results (
+				job_id, data_bytes, output_schema_digest,
+				processor_id, processor_version, processed_at
+			) VALUES ($1, $2, $3, $4, $5, clock_timestamp())`,
+			commit.JobID.String(),
+			[]byte(commit.ResultBytes),
+			commit.OutputSchemaDigest,
+			commit.Processor.ID().String(),
+			commit.Processor.Version().String(),
+		); err != nil {
+			return err
+		}
+
+		if s.hooks != nil && s.hooks.AfterT4ResultInsert != nil {
+			if err := s.hooks.AfterT4ResultInsert(ctx); err != nil {
+				return err
+			}
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO eventworks.publications (
+				event_id, job_id, topic, partition_key, value_bytes, headers,
+				state, attempt_total, generation, generation_attempt,
+				max_attempts, deadline, next_at, lease_owner, lease_fence, lease_until
+			) VALUES (
+				$1, $2, $3, $4, $5, $6,
+				'PENDING', 0, 1, 0,
+				$7,
+				clock_timestamp() + make_interval(secs => $8),
+				clock_timestamp(),
+				NULL, 0, NULL
+			)`,
+			commit.EventID.String(),
+			commit.JobID.String(),
+			commit.Topic,
+			commit.PartitionKey,
+			[]byte(commit.EventValueBytes),
+			headersJSON,
+			commit.MaxPublicationAttempts,
+			commit.PublicationDeadline.Seconds(),
+		); err != nil {
+			return err
+		}
+
+		if s.hooks != nil && s.hooks.AfterT4OutboxInsert != nil {
+			if err := s.hooks.AfterT4OutboxInsert(ctx); err != nil {
+				return err
+			}
+		}
+
+		addedBytes, err := checkedAddInt64(int64(len(commit.ResultBytes)), int64(len(commit.EventValueBytes)))
+		if err != nil {
+			return err
+		}
+		newActual, err := checkedAddInt64(capActual, addedBytes)
+		if err != nil {
+			return err
+		}
+		newReserved, err := checkedSubInt64(capReserved, jobReserved)
+		if err != nil {
+			return err
+		}
+		if commit.MaxLogicalBytes > 0 {
+			totalLogical, err := checkedAddInt64(newActual, newReserved)
+			if err != nil {
+				return err
+			}
+			if totalLogical > commit.MaxLogicalBytes {
+				return application.ErrCapacityExceeded
+			}
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.jobs
+			   SET status = 'PUBLISH_PENDING',
+			       lease_owner = NULL,
+			       lease_until = NULL,
+			       reserved_bytes = 0,
+			       committed_bytes = $2,
+			       failure_code = NULL,
+			       failure_retryable = NULL,
+			       updated_at = clock_timestamp()
+			 WHERE id = $1`,
+			commit.JobID.String(), addedBytes,
+		); err != nil {
+			return err
+		}
+
+		if s.hooks != nil && s.hooks.AfterT4JobUpdate != nil {
+			if err := s.hooks.AfterT4JobUpdate(ctx); err != nil {
+				return err
+			}
+		}
+
+		// Record PROCESSED timeline milestone followed by PUBLISH_PENDING durable transition.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO eventworks.job_history (job_id, event_id, transition, reason, attempt, fence)
+			VALUES
+				($1, $2, 'PROCESSED', 'result_validated', $3, $4),
+				($1, $2, 'PUBLISH_PENDING', 'outbox_committed', $3, $4)`,
+			commit.JobID.String(), commit.EventID.String(), attTotal, commit.LeaseFence,
+		); err != nil {
+			return err
+		}
+
+		// active_jobs remains unchanged until PR05 T7 receipt-backed completion.
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.capacity
+			   SET actual_logical_bytes = $1,
+			       reserved_logical_bytes = $2,
+			       updated_at = clock_timestamp()
+			 WHERE id = 1`,
+			newActual, newReserved,
+		); err != nil {
+			return err
+		}
+
+		if s.hooks != nil && s.hooks.AfterT4HistoryAndCapacityBeforeCommit != nil {
+			if err := s.hooks.AfterT4HistoryAndCapacityBeforeCommit(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if s.hooks != nil && s.hooks.AfterT4CommitAmbiguous != nil {
+		if err := s.hooks.AfterT4CommitAmbiguous(ctx); err != nil {
+			return fmt.Errorf("simulated T4 commit ambiguity: %w", application.ErrAmbiguousCommit)
+		}
+	}
+	return nil
+}
+
+// ReconcileResultCommit inspects durable state after an ambiguous T4 commit outcome.
+func (s *Store) ReconcileResultCommit(ctx context.Context, jobID domain.JobID) (bool, error) {
+	if err := jobID.Validate(); err != nil {
+		return false, fmt.Errorf("job id: %w", application.ErrInvalidInput)
+	}
+	opCtx, cancel := s.withOpTimeout(ctx)
+	defer cancel()
+
+	var committed bool
+	err := s.pool.QueryRow(opCtx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM eventworks.jobs j
+			JOIN eventworks.results r ON r.job_id = j.id
+			JOIN eventworks.publications p ON p.job_id = j.id
+			WHERE j.id = $1 AND j.status = 'PUBLISH_PENDING'
+		)`,
+		jobID.String(),
+	).Scan(&committed)
+	if err != nil {
+		return false, mapPgError(err)
+	}
+	return committed, nil
+}
+
+// RecordProcessingFailure executes fenced T5 processing failure handling,
+// transitioning either to PROCESS_RETRYING (with DB-time backoff) or to
+// PROCESSING_FAILED (releasing active slot & reserved bytes while retaining input bytes).
+func (s *Store) RecordProcessingFailure(ctx context.Context, fail application.ProcessingFailureCommit) (application.ProcessingFailureResult, error) {
+	if err := fail.JobID.Validate(); err != nil {
+		return application.ProcessingFailureResult{}, fmt.Errorf("job id: %w", application.ErrInvalidInput)
+	}
+	if len(fail.LeaseOwner) == 0 || fail.LeaseFence <= 0 {
+		return application.ProcessingFailureResult{}, application.ErrStaleLease
+	}
+	code := sanitizeShortCode(fail.FailureCode, "PROCESSING_ERROR", 64)
+	reason := sanitizeShortCode(fail.Reason, code, 256)
+	backoff := fail.Backoff
+	if backoff < 0 {
+		backoff = 0
+	}
+
+	var out application.ProcessingFailureResult
+	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// Global Lock #1: capacity row FIRST.
+		var capActive, capActual, capReserved int64
+		if err := tx.QueryRow(ctx, `
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes
+			FROM eventworks.capacity
+			WHERE id = 1
+			FOR UPDATE`,
+		).Scan(&capActive, &capActual, &capReserved); err != nil {
+			return err
+		}
+
+		// Global Lock #3: lock job row FIRST, then evaluate post-lock clock_timestamp().
+		var (
+			status      string
+			owner       *string
+			fence       int64
+			leaseUntil  *time.Time
+			attTotal    int
+			genAtt      int
+			maxAtt      int
+			deadline    time.Time
+			jobReserved int64
+			dbNow       time.Time
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT status, lease_owner, lease_fence, lease_until,
+			       process_attempt_total, process_generation_attempt, max_attempts,
+			       processing_deadline, reserved_bytes
+			FROM eventworks.jobs
+			WHERE id = $1
+			FOR UPDATE`,
+			fail.JobID.String(),
+		).Scan(&status, &owner, &fence, &leaseUntil, &attTotal, &genAtt, &maxAtt, &deadline, &jobReserved)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return application.ErrNotFound
+			}
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&dbNow); err != nil {
+			return err
+		}
+
+		if status != string(domain.JobStateProcessing) ||
+			owner == nil || *owner != fail.LeaseOwner ||
+			fence != fail.LeaseFence ||
+			leaseUntil == nil || !leaseUntil.After(dbNow) {
+			return application.ErrStaleLease
+		}
+
+		nextAt := dbNow.Add(backoff)
+		terminal := !fail.Retryable || genAtt >= maxAtt || !nextAt.Before(deadline)
+		if !terminal {
+			if _, err := tx.Exec(ctx, `
+				UPDATE eventworks.jobs
+				   SET status = 'PROCESS_RETRYING',
+				       lease_owner = NULL,
+				       lease_until = NULL,
+				       next_at = clock_timestamp() + make_interval(secs => $2),
+				       failure_code = $3,
+				       failure_retryable = true,
+				       updated_at = clock_timestamp()
+				 WHERE id = $1`,
+				fail.JobID.String(), backoff.Seconds(), code,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO eventworks.job_history (job_id, transition, reason, attempt, fence)
+				VALUES ($1, 'PROCESS_RETRYING', $2, $3, $4)`,
+				fail.JobID.String(), reason, attTotal, fence,
+			); err != nil {
+				return err
+			}
+			out = application.ProcessingFailureResult{
+				Terminal: false,
+				NewState: domain.JobStateProcessRetrying,
+			}
+			return nil
+		}
+
+		newActive, err := checkedSubInt64(capActive, 1)
+		if err != nil {
+			return err
+		}
+		newReserved, err := checkedSubInt64(capReserved, jobReserved)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.jobs
+			   SET status = 'PROCESSING_FAILED',
+			       lease_owner = NULL,
+			       lease_until = NULL,
+			       reserved_bytes = 0,
+			       failure_code = $2,
+			       failure_retryable = $3,
+			       updated_at = clock_timestamp()
+			 WHERE id = $1`,
+			fail.JobID.String(), code, fail.Retryable,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.capacity
+			   SET active_jobs = $1,
+			       reserved_logical_bytes = $2,
+			       updated_at = clock_timestamp()
+			 WHERE id = 1`,
+			newActive, newReserved,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO eventworks.job_history (job_id, transition, reason, attempt, fence)
+			VALUES ($1, 'PROCESSING_FAILED', $2, $3, $4)`,
+			fail.JobID.String(), reason, attTotal, fence,
+		); err != nil {
+			return err
+		}
+		out = application.ProcessingFailureResult{
+			Terminal: true,
+			NewState: domain.JobStateProcessingFailed,
+		}
+		return nil
+	})
+	if err != nil {
+		return application.ProcessingFailureResult{}, err
+	}
+	return out, nil
+}
+
+// ReapExpiredAndExhausted performs a bounded DB-time scan that recovers expired
+// PROCESSING leases (when budget & deadline remain), terminalizes expired
+// PROCESSING leases with exhausted budget/deadline, and terminalizes pre-claim
+// exhausted ACCEPTED/PROCESS_RETRYING jobs without incrementing attempts.
+// Valid unexpired leases are never modified.
+func (s *Store) ReapExpiredAndExhausted(ctx context.Context, limit int) (application.ReapResult, error) {
+	if limit < 1 {
+		return application.ReapResult{}, fmt.Errorf("reap limit must be >= 1: %w", application.ErrInvalidConfig)
+	}
+	var res application.ReapResult
+
+	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// Global Lock #1: capacity row FIRST.
+		var capActive, capActual, capReserved int64
+		if err := tx.QueryRow(ctx, `
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes
+			FROM eventworks.capacity
+			WHERE id = 1
+			FOR UPDATE`,
+		).Scan(&capActive, &capActual, &capReserved); err != nil {
+			return err
+		}
+
+		rows, err := tx.Query(ctx, `
+			SELECT id, status, process_attempt_total, process_generation_attempt,
+			       max_attempts, processing_deadline, lease_fence, lease_until,
+			       reserved_bytes, clock_timestamp()
+			FROM eventworks.jobs
+			WHERE (
+				status = 'PROCESSING' AND lease_until <= clock_timestamp()
+			) OR (
+				status IN ('ACCEPTED', 'PROCESS_RETRYING')
+				AND (processing_deadline <= clock_timestamp() OR process_generation_attempt >= max_attempts)
+			)
+			ORDER BY updated_at ASC, id ASC
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED`,
+			limit,
+		)
+		if err != nil {
+			return err
+		}
+
+		type reapRow struct {
+			id          string
+			status      string
+			attTotal    int
+			genAtt      int
+			maxAtt      int
+			deadline    time.Time
+			fence       int64
+			leaseUntil  *time.Time
+			jobReserved int64
+			dbNow       time.Time
+		}
+		var targets []reapRow
+		for rows.Next() {
+			var r reapRow
+			if err := rows.Scan(
+				&r.id, &r.status, &r.attTotal, &r.genAtt,
+				&r.maxAtt, &r.deadline, &r.fence, &r.leaseUntil,
+				&r.jobReserved, &r.dbNow,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			targets = append(targets, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		var dbNow time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&dbNow); err != nil {
+			return err
+		}
+
+		capChanged := false
+		for _, t := range targets {
+			t.dbNow = dbNow
+			switch t.status {
+			case string(domain.JobStateProcessing):
+				if t.leaseUntil == nil || t.leaseUntil.After(t.dbNow) {
+					continue
+				}
+				if t.genAtt < t.maxAtt && t.deadline.After(t.dbNow) {
+					// Recover expired claim back to PROCESS_RETRYING; capacity unchanged.
+					if _, err := tx.Exec(ctx, `
+						UPDATE eventworks.jobs
+						   SET status = 'PROCESS_RETRYING',
+						       lease_owner = NULL,
+						       lease_until = NULL,
+						       next_at = clock_timestamp(),
+						       failure_code = 'LEASE_EXPIRED_RECOVERED',
+						       failure_retryable = true,
+						       updated_at = clock_timestamp()
+						 WHERE id = $1`,
+						t.id,
+					); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `
+						INSERT INTO eventworks.job_history (job_id, transition, reason, attempt, fence)
+						VALUES ($1, 'PROCESS_RETRYING', 'lease_expired_recovered', $2, $3)`,
+						t.id, t.attTotal, t.fence,
+					); err != nil {
+						return err
+					}
+					res.RecoveredExpiredCount++
+				} else {
+					// Expired claim with exhausted budget or deadline -> PROCESSING_FAILED.
+					capActive, err = checkedSubInt64(capActive, 1)
+					if err != nil {
+						return err
+					}
+					capReserved, err = checkedSubInt64(capReserved, t.jobReserved)
+					if err != nil {
+						return err
+					}
+					capChanged = true
+					if _, err := tx.Exec(ctx, `
+						UPDATE eventworks.jobs
+						   SET status = 'PROCESSING_FAILED',
+						       lease_owner = NULL,
+						       lease_until = NULL,
+						       reserved_bytes = 0,
+						       failure_code = 'LEASE_EXPIRED_EXHAUSTED',
+						       failure_retryable = true,
+						       updated_at = clock_timestamp()
+						 WHERE id = $1`,
+						t.id,
+					); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `
+						INSERT INTO eventworks.job_history (job_id, transition, reason, attempt, fence)
+						VALUES ($1, 'PROCESSING_FAILED', 'lease_expired_exhausted', $2, $3)`,
+						t.id, t.attTotal, t.fence,
+					); err != nil {
+						return err
+					}
+					res.FailedExpiredCount++
+				}
+
+			case string(domain.JobStateAccepted), string(domain.JobStateProcessRetrying):
+				if t.deadline.After(t.dbNow) && t.genAtt < t.maxAtt {
+					continue
+				}
+				code := "PROCESSING_DEADLINE_EXHAUSTED"
+				if t.genAtt >= t.maxAtt {
+					code = "PROCESSING_BUDGET_EXHAUSTED"
+				}
+				capActive, err = checkedSubInt64(capActive, 1)
+				if err != nil {
+					return err
+				}
+				capReserved, err = checkedSubInt64(capReserved, t.jobReserved)
+				if err != nil {
+					return err
+				}
+				capChanged = true
+				// Pre-claim exhaustion NEVER increments attempt counters or generation.
+				if _, err := tx.Exec(ctx, `
+					UPDATE eventworks.jobs
+					   SET status = 'PROCESSING_FAILED',
+					       reserved_bytes = 0,
+					       failure_code = $2,
+					       failure_retryable = true,
+					       updated_at = clock_timestamp()
+					 WHERE id = $1`,
+					t.id, code,
+				); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO eventworks.job_history (job_id, transition, reason, attempt, fence)
+					VALUES ($1, 'PROCESSING_FAILED', 'pre_claim_exhausted', $2, $3)`,
+					t.id, t.attTotal, t.fence,
+				); err != nil {
+					return err
+				}
+				res.FailedPreClaimCount++
+			}
+		}
+
+		if capChanged {
+			if _, err := tx.Exec(ctx, `
+				UPDATE eventworks.capacity
+				   SET active_jobs = $1,
+				       reserved_logical_bytes = $2,
+				       updated_at = clock_timestamp()
+				 WHERE id = 1`,
+				capActive, capReserved,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return application.ReapResult{}, err
+	}
+	return res, nil
+}
+
+// RequeueProcessing executes T9 authorized operator processing requeue:
+// requires PROCESSING_FAILED, retryable cause, no existing result/outbox,
+// reacquires capacity, increments process_generation, resets only generation
+// attempts and deadline, preserves process_attempt_total, and appends audit history.
+func (s *Store) RequeueProcessing(ctx context.Context, req application.ProcessingRequeueRequest) (application.JobSnapshot, error) {
+	if err := req.JobID.Validate(); err != nil {
+		return application.JobSnapshot{}, fmt.Errorf("job id: %w", application.ErrInvalidInput)
+	}
+	if err := req.Actor.Validate(); err != nil {
+		return application.JobSnapshot{}, err
+	}
+	if req.NewDeadline < time.Second || req.ReservedBytes < 0 || req.MaxActiveJobs < 1 || req.MaxLogicalBytes < 1 {
+		return application.JobSnapshot{}, fmt.Errorf("invalid requeue bounds: %w", application.ErrInvalidConfig)
+	}
+	reason := sanitizeShortCode(req.Reason, "operator_requeue", 256)
+
+	var out application.JobSnapshot
+	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// Global Lock #1: capacity row FIRST.
+		var capActive, capActual, capReserved int64
+		if err := tx.QueryRow(ctx, `
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes
+			FROM eventworks.capacity
+			WHERE id = 1
+			FOR UPDATE`,
+		).Scan(&capActive, &capActual, &capReserved); err != nil {
+			return err
+		}
+
+		// Global Lock #3: lock job row.
+		var (
+			issuer    string
+			subject   string
+			pipeStr   string
+			revStr    string
+			status    string
+			corrStr   string
+			attTotal  int
+			fence     int64
+			retryable *bool
+			createdAt time.Time
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT principal_issuer, principal_subject, pipeline_id, pipeline_revision,
+			       status, correlation_id, process_attempt_total, lease_fence,
+			       failure_retryable, created_at
+			FROM eventworks.jobs
+			WHERE id = $1
+			FOR UPDATE`,
+			req.JobID.String(),
+		).Scan(&issuer, &subject, &pipeStr, &revStr, &status, &corrStr, &attTotal, &fence, &retryable, &createdAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return application.ErrNotFound
+			}
+			return err
+		}
+
+		if status != string(domain.JobStateProcessingFailed) || retryable == nil || !*retryable {
+			return application.ErrInvalidState
+		}
+
+		// Verify no result or publication already exists.
+		var hasArtifacts bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM eventworks.results WHERE job_id = $1)
+			    OR EXISTS(SELECT 1 FROM eventworks.publications WHERE job_id = $1)`,
+			req.JobID.String(),
+		).Scan(&hasArtifacts); err != nil {
+			return err
+		}
+		if hasArtifacts {
+			return application.ErrInvalidState
+		}
+
+		// Reacquire active slot & output/event byte reservation under capacity ceiling.
+		newActive, err := checkedAddInt64(capActive, 1)
+		if err != nil {
+			return err
+		}
+		if newActive > req.MaxActiveJobs {
+			return application.ErrCapacityExceeded
+		}
+		newReserved, err := checkedAddInt64(capReserved, req.ReservedBytes)
+		if err != nil {
+			return err
+		}
+		totalLogical, err := checkedAddInt64(capActual, newReserved)
+		if err != nil {
+			return err
+		}
+		if totalLogical > req.MaxLogicalBytes {
+			return application.ErrCapacityExceeded
+		}
+
+		var updatedAt time.Time
+		if err := tx.QueryRow(ctx, `
+			UPDATE eventworks.jobs
+			   SET status = 'PROCESS_RETRYING',
+			       process_generation = process_generation + 1,
+			       process_generation_attempt = 0,
+			       processing_deadline = clock_timestamp() + make_interval(secs => $2),
+			       next_at = clock_timestamp(),
+			       reserved_bytes = $3,
+			       failure_code = NULL,
+			       failure_retryable = NULL,
+			       updated_at = clock_timestamp()
+			 WHERE id = $1
+			 RETURNING updated_at`,
+			req.JobID.String(), req.NewDeadline.Seconds(), req.ReservedBytes,
+		).Scan(&updatedAt); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.capacity
+			   SET active_jobs = $1,
+			       reserved_logical_bytes = $2,
+			       updated_at = clock_timestamp()
+			 WHERE id = 1`,
+			newActive, newReserved,
+		); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO eventworks.job_history (
+				job_id, transition, actor_issuer, actor_subject, reason, attempt, fence
+			) VALUES ($1, 'PROCESS_RETRYING', $2, $3, $4, $5, $6)`,
+			req.JobID.String(), req.Actor.Issuer(), req.Actor.Subject(), reason, attTotal, fence,
+		); err != nil {
+			return err
+		}
+
+		snap, _, err := buildJobSnapshotAndOwner(
+			req.JobID.String(), issuer, subject, pipeStr, revStr,
+			string(domain.JobStateProcessRetrying), corrStr,
+			createdAt, updatedAt, attTotal, 0, nil,
+		)
+		if err != nil {
+			return err
+		}
+		out = snap
+		return nil
+	})
+	if err != nil {
+		return application.JobSnapshot{}, err
+	}
+	return out, nil
+}
+
+// GetCapacity returns the persisted singleton logical capacity counters.
+func (s *Store) GetCapacity(ctx context.Context) (application.CapacitySnapshot, error) {
+	opCtx, cancel := s.withOpTimeout(ctx)
+	defer cancel()
+
+	var snap application.CapacitySnapshot
+	err := s.pool.QueryRow(opCtx, `
+		SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes, updated_at
+		FROM eventworks.capacity
+		WHERE id = 1`,
+	).Scan(&snap.ActiveJobs, &snap.ActualLogicalBytes, &snap.ReservedLogicalBytes, &snap.UpdatedAt)
+	if err != nil {
+		return application.CapacitySnapshot{}, mapPgError(err)
+	}
+	snap.UpdatedAt = snap.UpdatedAt.UTC()
+	return snap, nil
+}
+
+// ReconcileCapacity compares the persisted singleton capacity row against exact
+// aggregates recomputed from durable job rows. Fails closed with ErrCapacityDrift
+// on any mismatch and never silently resets counters.
+func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDriftReport, error) {
+	var report application.CapacityDriftReport
+	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes, updated_at
+			FROM eventworks.capacity
+			WHERE id = 1
+			FOR SHARE`,
+		).Scan(
+			&report.Persisted.ActiveJobs,
+			&report.Persisted.ActualLogicalBytes,
+			&report.Persisted.ReservedLogicalBytes,
+			&report.Persisted.UpdatedAt,
+		); err != nil {
+			return err
+		}
+		report.Persisted.UpdatedAt = report.Persisted.UpdatedAt.UTC()
+
+		if err := tx.QueryRow(ctx, `
+			SELECT
+				COUNT(*) FILTER (WHERE status NOT IN ('PROCESSING_FAILED', 'PUBLISH_FAILED', 'COMPLETED')),
+				COALESCE(SUM(input_bytes_len + committed_bytes), 0),
+				COALESCE(SUM(reserved_bytes), 0),
+				clock_timestamp()
+			FROM eventworks.jobs`,
+		).Scan(
+			&report.Recomputed.ActiveJobs,
+			&report.Recomputed.ActualLogicalBytes,
+			&report.Recomputed.ReservedLogicalBytes,
+			&report.Recomputed.UpdatedAt,
+		); err != nil {
+			return err
+		}
+		report.Recomputed.UpdatedAt = report.Recomputed.UpdatedAt.UTC()
+
+		report.Consistent = report.Persisted.ActiveJobs == report.Recomputed.ActiveJobs &&
+			report.Persisted.ActualLogicalBytes == report.Recomputed.ActualLogicalBytes &&
+			report.Persisted.ReservedLogicalBytes == report.Recomputed.ReservedLogicalBytes
+		return nil
+	})
+	if err != nil {
+		return application.CapacityDriftReport{}, err
+	}
+	if !report.Consistent {
+		return report, application.ErrCapacityDrift
+	}
+	return report, nil
+}
+
+func validateResultCommit(c application.ResultAndOutboxCommit) error {
+	if err := c.JobID.Validate(); err != nil {
+		return fmt.Errorf("job id: %w", application.ErrInvalidInput)
+	}
+	if len(c.LeaseOwner) == 0 || c.LeaseFence <= 0 {
+		return application.ErrStaleLease
+	}
+	if err := c.Processor.Validate(); err != nil {
+		return fmt.Errorf("processor: %w", application.ErrInvalidConfig)
+	}
+	if len(c.ResultBytes) < 2 || len(c.OutputSchemaDigest) != 64 {
+		return fmt.Errorf("result payload or digest invalid: %w", application.ErrInvalidInput)
+	}
+	if err := c.EventID.Validate(); err != nil {
+		return fmt.Errorf("event id: %w", application.ErrInvalidInput)
+	}
+	if len(c.Topic) == 0 || len(c.Topic) > 249 {
+		return fmt.Errorf("topic invalid: %w", application.ErrInvalidConfig)
+	}
+	if len(c.PartitionKey) == 0 || len(c.PartitionKey) > 256 {
+		return fmt.Errorf("partition key invalid: %w", application.ErrInvalidInput)
+	}
+	if len(c.EventValueBytes) < 2 {
+		return fmt.Errorf("event value bytes invalid: %w", application.ErrInvalidInput)
+	}
+	if c.MaxPublicationAttempts < 1 || c.PublicationDeadline < time.Second {
+		return fmt.Errorf("publication policy invalid: %w", application.ErrInvalidConfig)
+	}
+	return nil
+}
+
+func sanitizeShortCode(raw, fallback string, maxLen int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	var b strings.Builder
+	for i := 0; i < len(trimmed) && b.Len() < maxLen; i++ {
+		c := trimmed[i]
+		if c >= 0x20 && c <= 0x7e {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return fallback
+	}
+	return b.String()
+}

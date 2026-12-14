@@ -1,0 +1,453 @@
+package execution
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/PenHsuanWang/event-works/internal/application"
+	"github.com/PenHsuanWang/event-works/internal/domain"
+)
+
+// WorkerPoolConfig defines bounded concurrency, lease renewal, reaper, and retry
+// parameters for the processing worker pool.
+type WorkerPoolConfig struct {
+	WorkerOwner      string
+	WorkerSlots      int
+	ClaimBatchSize   int
+	PollInterval     time.Duration
+	AttemptTimeout   time.Duration
+	LeaseDuration    time.Duration
+	RenewalInterval  time.Duration
+	ReapInterval     time.Duration
+	ReapBatchSize    int
+	RetryBaseDelay   time.Duration
+	RetryMaxDelay    time.Duration
+	MaxLogicalBytes  int64
+	EventIDGenerator func() (domain.EventID, error)
+	RandUnit         func() float64
+}
+
+// Validate checks bounds and cross-field timing safety invariants.
+func (c WorkerPoolConfig) Validate() error {
+	if len(c.WorkerOwner) == 0 || len(c.WorkerOwner) > 128 || strings.TrimSpace(c.WorkerOwner) != c.WorkerOwner {
+		return fmt.Errorf("WorkerOwner must be 1..128 trimmed characters: %w", application.ErrInvalidConfig)
+	}
+	if c.WorkerSlots < 1 || c.WorkerSlots > 64 {
+		return fmt.Errorf("WorkerSlots must be 1..64: %w", application.ErrInvalidConfig)
+	}
+	if c.ClaimBatchSize < 1 || c.ClaimBatchSize > c.WorkerSlots {
+		return fmt.Errorf("ClaimBatchSize must be 1..WorkerSlots: %w", application.ErrInvalidConfig)
+	}
+	if c.PollInterval < 10*time.Millisecond {
+		return fmt.Errorf("PollInterval must be >= 10ms: %w", application.ErrInvalidConfig)
+	}
+	if c.AttemptTimeout < 50*time.Millisecond {
+		return fmt.Errorf("AttemptTimeout must be >= 50ms: %w", application.ErrInvalidConfig)
+	}
+	if c.RenewalInterval < 20*time.Millisecond {
+		return fmt.Errorf("RenewalInterval must be >= 20ms: %w", application.ErrInvalidConfig)
+	}
+	if c.LeaseDuration < 3*c.RenewalInterval {
+		return fmt.Errorf("LeaseDuration must be >= 3x RenewalInterval: %w", application.ErrInvalidConfig)
+	}
+	if c.ReapInterval > 0 && c.ReapBatchSize < 1 {
+		return fmt.Errorf("ReapBatchSize must be >= 1 when ReapInterval > 0: %w", application.ErrInvalidConfig)
+	}
+	if c.RetryBaseDelay < 0 || c.RetryMaxDelay < c.RetryBaseDelay {
+		return fmt.Errorf("RetryMaxDelay must be >= RetryBaseDelay >= 0: %w", application.ErrInvalidConfig)
+	}
+	return nil
+}
+
+// ComputeBackoff returns a capped exponential full-jitter delay in [0, min(capDelay, base * 2^(attempt-1))].
+// Arithmetic is saturating and never overflows even for large attempt counts.
+func ComputeBackoff(base, capDelay time.Duration, attempt int, jitterUnit float64) time.Duration {
+	if base <= 0 || capDelay <= 0 {
+		return 0
+	}
+	if base > capDelay {
+		base = capDelay
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	if jitterUnit < 0 {
+		jitterUnit = 0
+	}
+	if jitterUnit > 1 {
+		jitterUnit = 1
+	}
+
+	ceiling := base
+	for i := 1; i < attempt; i++ {
+		if ceiling >= capDelay {
+			ceiling = capDelay
+			break
+		}
+		if ceiling > math.MaxInt64/2 {
+			ceiling = capDelay
+			break
+		}
+		ceiling *= 2
+		if ceiling > capDelay {
+			ceiling = capDelay
+			break
+		}
+	}
+	delay := time.Duration(float64(ceiling) * jitterUnit)
+	if delay < 0 {
+		return 0
+	}
+	if delay > capDelay {
+		return capDelay
+	}
+	return delay
+}
+
+// WorkerPool runs a fixed-slot bounded processing worker loop and optional
+// bounded reaper loop backed strictly by consumer-owned application ports.
+type WorkerPool struct {
+	cfg       WorkerPoolConfig
+	store     application.JobExecutionStore
+	pipelines application.PipelineStore
+	registry  *application.ProcessorRegistry
+	schemas   application.SchemaCompiler
+	eventIDFn func() (domain.EventID, error)
+	randUnit  func() float64
+	slots     chan struct{}
+}
+
+// NewWorkerPool validates configuration and dependencies and returns a WorkerPool.
+func NewWorkerPool(
+	cfg WorkerPoolConfig,
+	store application.JobExecutionStore,
+	pipelines application.PipelineStore,
+	registry *application.ProcessorRegistry,
+	schemas application.SchemaCompiler,
+) (*WorkerPool, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if store == nil || pipelines == nil || registry == nil || schemas == nil {
+		return nil, fmt.Errorf("WorkerPool requires non-nil store, pipelines, registry, and schemas: %w", application.ErrInvalidConfig)
+	}
+	eventIDFn := cfg.EventIDGenerator
+	if eventIDFn == nil {
+		eventIDFn = generateCryptoEventID
+	}
+	randUnit := cfg.RandUnit
+	if randUnit == nil {
+		randUnit = cryptoRandUnit
+	}
+	return &WorkerPool{
+		cfg:       cfg,
+		store:     store,
+		pipelines: pipelines,
+		registry:  registry,
+		schemas:   schemas,
+		eventIDFn: eventIDFn,
+		randUnit:  randUnit,
+		slots:     make(chan struct{}, cfg.WorkerSlots),
+	}, nil
+}
+
+// Run polls for eligible work and runs bounded expiration reaping until ctx is
+// canceled, then stops claiming immediately and waits for all active worker
+// slots and their renewal goroutines to finish cleanly.
+func (w *WorkerPool) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var wg sync.WaitGroup
+
+	if w.cfg.ReapInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(w.cfg.ReapInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					_, _ = w.store.ReapExpiredAndExhausted(ctx, w.cfg.ReapBatchSize)
+				}
+			}
+		}()
+	}
+
+	pollTicker := time.NewTicker(w.cfg.PollInterval)
+	defer pollTicker.Stop()
+
+	claimAndDispatch := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		free := cap(w.slots) - len(w.slots)
+		if free <= 0 {
+			return
+		}
+		batch := min(free, w.cfg.ClaimBatchSize)
+		claims, err := w.store.ClaimJobs(ctx, w.cfg.WorkerOwner, batch, w.cfg.LeaseDuration)
+		if err != nil || len(claims) == 0 {
+			return
+		}
+		for _, claim := range claims {
+			w.slots <- struct{}{}
+			wg.Add(1)
+			c := claim
+			go func() {
+				defer func() {
+					<-w.slots
+					wg.Done()
+				}()
+				_ = w.ProcessClaim(ctx, c)
+			}()
+		}
+	}
+
+	// Run one immediate poll cycle on startup before waiting on ticker.
+	claimAndDispatch()
+
+	for {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return nil
+		case <-pollTicker.C:
+			claimAndDispatch()
+		}
+	}
+}
+
+// ProcessOnce performs a single bounded poll-and-process cycle synchronously,
+// returning the number of claimed jobs processed. Useful for deterministic tests.
+func (w *WorkerPool) ProcessOnce(ctx context.Context) (int, error) {
+	claims, err := w.store.ClaimJobs(ctx, w.cfg.WorkerOwner, w.cfg.ClaimBatchSize, w.cfg.LeaseDuration)
+	if err != nil {
+		return 0, err
+	}
+	for _, claim := range claims {
+		if err := w.ProcessClaim(ctx, claim); err != nil {
+			return len(claims), err
+		}
+	}
+	return len(claims), nil
+}
+
+// ProcessClaim executes one claimed job end-to-end under its pinned historical
+// pipeline revision, cooperative lease renewal, panic containment, output schema
+// validation, canonical event construction, and atomic T4/T5 persistence.
+func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClaim) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Step 1: Resolve pinned historical pipeline revision (never reinterpret under newer active config).
+	snap, err := w.pipelines.GetRevision(ctx, claim.Pipeline, claim.Revision)
+	if err != nil {
+		if errors.Is(err, application.ErrNotFound) || errors.Is(err, application.ErrInvalidConfig) {
+			return w.recordFailure(ctx, claim, false, "PIPELINE_REVISION_MISSING", "pinned pipeline revision unavailable")
+		}
+		return err
+	}
+
+	// Step 2: Exact compiled processor lookup (never fallback to newer version).
+	proc, err := w.registry.Resolve(snap.Processor)
+	if err != nil {
+		return w.recordFailure(ctx, claim, false, "UNSUPPORTED_PROCESSOR", "pinned processor version not registered")
+	}
+
+	// Step 3: Bound attempt context by min(AttemptTimeout, remaining DB-authoritative deadline).
+	remaining := claim.ProcessingDeadline.Sub(claim.DBNow)
+	if remaining <= 0 {
+		return w.recordFailure(ctx, claim, true, "PROCESSING_DEADLINE_EXHAUSTED", "processing deadline already elapsed")
+	}
+	attemptDur := min(w.cfg.AttemptTimeout, remaining)
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptDur)
+	defer cancelAttempt()
+
+	// Step 4: Start one bounded lease-renewal goroutine strictly joined before returning.
+	var leaseLost atomic.Bool
+	renewCtx, stopRenew := context.WithCancel(context.Background())
+	var renewWG sync.WaitGroup
+	renewWG.Add(1)
+	go func() {
+		defer renewWG.Done()
+		ticker := time.NewTicker(w.cfg.RenewalInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				_, rErr := w.store.RenewLease(renewCtx, claim.JobID, claim.LeaseOwner, claim.LeaseFence, w.cfg.LeaseDuration)
+				if errors.Is(rErr, application.ErrStaleLease) {
+					leaseLost.Store(true)
+					cancelAttempt()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		stopRenew()
+		renewWG.Wait()
+	}()
+
+	// Step 5: Construct immutable ProcessInput for the pinned revision and invoke processor safely.
+	ref, err := snap.Ref()
+	if err != nil {
+		return w.recordFailure(ctx, claim, false, "INVALID_PIPELINE_REF", "invalid pinned pipeline reference")
+	}
+	pInput, err := application.NewProcessInputContext(attemptCtx, claim.JobID, ref, claim.Payload, claim.Metadata)
+	if err != nil {
+		return w.recordFailure(ctx, claim, false, "INVALID_INPUT", "invalid stored job payload")
+	}
+
+	res, procErr, panicked := invokeProcessorSafely(attemptCtx, proc, pInput)
+	if leaseLost.Load() {
+		return application.ErrStaleLease
+	}
+	if panicked {
+		return w.recordFailure(ctx, claim, false, "PROCESSOR_PANIC", "processor panicked during execution")
+	}
+	if procErr != nil {
+		if errors.Is(procErr, context.Canceled) && ctx.Err() != nil {
+			// Clean shutdown interruption: leave work for next worker/reaper rather than marking permanent failure.
+			return ctx.Err()
+		}
+		retryable, code, reason := classifyProcessingError(procErr)
+		return w.recordFailure(ctx, claim, retryable, code, reason)
+	}
+
+	// Step 6: Validate output size, pinned output JSON Schema, partition key, and canonical event envelope.
+	outBytes := res.Data()
+	if int64(len(outBytes)) > snap.MaxResultBytes {
+		return w.recordFailure(ctx, claim, false, "OUTPUT_TOO_LARGE", "processor output exceeds max_result_bytes")
+	}
+	validator, err := w.schemas.Compile(snap.SchemaDocuments())
+	if err != nil {
+		return w.recordFailure(ctx, claim, false, "SCHEMA_COMPILE_ERROR", "failed to compile pinned output schema")
+	}
+	if err := validator.ValidatePayload(attemptCtx, snap.OutputSchemaID, outBytes); err != nil {
+		return w.recordFailure(ctx, claim, false, "OUTPUT_SCHEMA_VIOLATION", "processor output violated pinned output schema")
+	}
+	partKey, err := ExtractPartitionKey(attemptCtx, outBytes, snap.KeyField)
+	if err != nil {
+		return w.recordFailure(ctx, claim, false, "INVALID_PARTITION_KEY", "missing or invalid output partition key")
+	}
+	eventID, err := w.eventIDFn()
+	if err != nil {
+		return w.recordFailure(ctx, claim, true, "EVENT_ID_GENERATION_FAILED", "failed to generate event identity")
+	}
+	eventBytes, err := BuildCanonicalEventEnvelope(attemptCtx, eventID, snap, claim.JobID, claim.CorrelationID, outBytes, claim.DBNow)
+	if err != nil {
+		if errors.Is(err, application.ErrPayloadTooLarge) {
+			return w.recordFailure(ctx, claim, false, "EVENT_TOO_LARGE", "canonical event exceeds max_event_value_bytes")
+		}
+		return w.recordFailure(ctx, claim, false, "EVENT_BUILD_FAILED", "failed to construct canonical event envelope")
+	}
+
+	if leaseLost.Load() {
+		return application.ErrStaleLease
+	}
+
+	// Step 7: Atomic T4 commit (result + PENDING outbox + PUBLISH_PENDING + PROCESSED milestone + capacity).
+	commit := application.ResultAndOutboxCommit{
+		JobID:                  claim.JobID,
+		LeaseOwner:             claim.LeaseOwner,
+		LeaseFence:             claim.LeaseFence,
+		Processor:              snap.Processor,
+		ResultBytes:            outBytes,
+		OutputSchemaDigest:     snap.OutputSchemaDigest,
+		EventID:                eventID,
+		Topic:                  snap.Topic,
+		PartitionKey:           partKey,
+		EventValueBytes:        eventBytes,
+		EventHeaders:           map[string]string{"event_id": eventID.String(), "event_type": snap.EventType, "correlation_id": claim.CorrelationID.String()},
+		MaxPublicationAttempts: snap.MaxPublicationAttempts,
+		PublicationDeadline:    snap.PublicationDeadline,
+		MaxLogicalBytes:        w.cfg.MaxLogicalBytes,
+	}
+
+	t4Err := w.store.CommitResultAndOutbox(ctx, commit)
+	if errors.Is(t4Err, application.ErrAmbiguousCommit) {
+		committed, recErr := w.store.ReconcileResultCommit(context.Background(), claim.JobID)
+		if recErr == nil && committed {
+			return nil
+		}
+		return t4Err
+	}
+	return t4Err
+}
+
+func (w *WorkerPool) recordFailure(ctx context.Context, claim application.JobClaim, retryable bool, code, reason string) error {
+	var backoff time.Duration
+	if retryable {
+		backoff = ComputeBackoff(w.cfg.RetryBaseDelay, w.cfg.RetryMaxDelay, claim.GenerationAttempt, w.randUnit())
+	}
+	// Use a detached bounded context when recording failure so cooperative shutdown doesn't drop terminal state if lease is still valid.
+	t5Ctx := ctx
+	if t5Ctx.Err() != nil {
+		t5Ctx = context.Background()
+	}
+	_, err := w.store.RecordProcessingFailure(t5Ctx, application.ProcessingFailureCommit{
+		JobID:       claim.JobID,
+		LeaseOwner:  claim.LeaseOwner,
+		LeaseFence:  claim.LeaseFence,
+		Retryable:   retryable,
+		FailureCode: code,
+		Backoff:     backoff,
+		Reason:      reason,
+	})
+	return err
+}
+
+func invokeProcessorSafely(
+	ctx context.Context,
+	proc application.Processor,
+	input application.ProcessInput,
+) (res application.ProcessResult, err error, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+		}
+	}()
+	res, err = proc.Process(ctx, input)
+	return res, err, false
+}
+
+func classifyProcessingError(err error) (retryable bool, code, reason string) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return true, "ATTEMPT_TIMEOUT", "processor attempt exceeded timeout"
+	case errors.Is(err, application.ErrInvalidInput), errors.Is(err, application.ErrInvalidEnvelope):
+		return false, "PROCESSOR_INVALID_INPUT", "processor rejected input as invalid"
+	case errors.Is(err, application.ErrUnsupportedProcessor), errors.Is(err, application.ErrInvalidConfig):
+		return false, "PROCESSOR_CONFIG_ERROR", "processor configuration or version error"
+	case errors.Is(err, application.ErrProcessingFailed):
+		return true, "PROCESSOR_TRANSIENT", "processor reported transient failure"
+	default:
+		return true, "PROCESSOR_TRANSIENT", "transient processing error"
+	}
+}
+
+func cryptoRandUnit() float64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0.5
+	}
+	// Top 53 bits mapped cleanly into [0, 1).
+	v := binary.BigEndian.Uint64(b[:]) >> 11
+	return float64(v) / float64(uint64(1)<<53)
+}

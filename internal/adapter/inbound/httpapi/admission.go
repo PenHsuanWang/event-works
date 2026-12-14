@@ -407,6 +407,8 @@ func writeMappedError(w http.ResponseWriter, err error, corrID application.Corre
 		writeErrorJSON(w, http.StatusNotFound, "NOT_FOUND", "resource not found", corrID)
 	case errors.Is(err, application.ErrIdempotencyConflict):
 		writeErrorJSON(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "idempotency key reused with conflicting request body", corrID)
+	case errors.Is(err, application.ErrPipelineDisabled):
+		writeErrorJSON(w, http.StatusConflict, "PIPELINE_DISABLED", "pipeline is disabled for new submissions", corrID)
 	case errors.Is(err, application.ErrInvalidState):
 		writeErrorJSON(w, http.StatusConflict, "INVALID_STATE", "operation not allowed in current state", corrID)
 	case errors.Is(err, application.ErrPayloadTooLarge):

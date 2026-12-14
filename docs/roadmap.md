@@ -1,6 +1,6 @@
 # Engineering roadmap and release gates
 
-Status as of master `23311be5ecabea284d3250af2af3ac7fc9015e90` (PR #6 / EW-PR02 merged, master CI `49166156340` passed); EW-PR03 is an implementation candidate on `feature/ew-pr03-rest-api`. Detailed PR04+ sequencing still requires review. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
+Status as of master `468765600d78b201a5f1255ce44cd0810fd6e51c` (PR #7 / EW-PR03 merged); EW-PR04 is an implementation candidate on `feature/ew-pr04-durable-runtime`. Detailed PR05+ sequencing still requires review. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
 
 | Work package | Scope | Exit gate | State |
 |---|---|---|---|
@@ -10,8 +10,8 @@ Status as of master `23311be5ecabea284d3250af2af3ac7fc9015e90` (PR #6 / EW-PR02 
 | [EW-DOC02](engineering/work-packages/ew-doc02.md) | Modular hexagonal architecture alignment | ADR-009, dependency policy, extension rules, Q-ARCH specs, doccheck | merged PR #4; basic CI PASS |
 | [EW-DOC03](engineering/work-packages/ew-doc03.md) | Human developer onboarding and README | architecture views, as-built quick start, contributor guide, doccheck | merged PR #5; master CI PASS |
 | [EW-PR02](engineering/work-packages/ew-pr02.md) | Domain, processor interface/registry and reference processors | pure Go invariant/registry/transform tests, dependency boundary | merged PR #6 (`23311be`); master CI PASS |
-| [EW-PR03](engineering/work-packages/ew-pr03.md) | REST semantic contract, validation, auth/authorization, idempotency contract | negative/security/contract tests; no public unfinished admission | candidate on `feature/ew-pr03-rest-api` (review ready; live route off) |
-| [EW-PR04](engineering/work-packages/ew-pr04.md) | PostgreSQL migrations, durable admission, worker, leases/fencing, minimum atomic outbox storage (proposed ADR-006) | transaction rollback, restart, concurrent claims, atomic result/outbox; isolated admission semantics | planned |
+| [EW-PR03](engineering/work-packages/ew-pr03.md) | REST semantic contract, validation, auth/authorization, idempotency contract | negative/security/contract tests; no public unfinished admission | merged PR #7 (`4687656`; live route off) |
+| [EW-PR04](engineering/work-packages/ew-pr04.md) | PostgreSQL migrations, durable admission, worker, leases/fencing, minimum atomic outbox storage (ADR-006 PR04) | transaction rollback, restart, concurrent claims, atomic result/outbox; isolated admission semantics | candidate on `feature/ew-pr04-durable-runtime` (real PG 16.13 Q-04A–E PASS; live activation off) |
 | [EW-PR05](engineering/work-packages/ew-pr05.md) | franz-go relay, delivery receipt, integrated explicit business activation | real test broker, outage, ACK/SQL crash window, immutable retry, stable ID, real durable 202 | planned |
 | [EW-PR06](engineering/work-packages/ew-pr06.md) | Telemetry, health policy, operations APIs | redaction, cardinality, query authorization, useful correlation | planned |
 | [EW-PR07](engineering/work-packages/ew-pr07.md) | VM/Compose and application-only K8s, capacity/fault/security acceptance | reproducible real integration, load/soak/recovery, agreed SLO | planned |

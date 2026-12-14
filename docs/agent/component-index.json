@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_baseline": "23311be5ecabea284d3250af2af3ac7fc9015e90",
-  "note": "EW-PR03 candidate on feature/ew-pr03-rest-api based on merged EW-PR02 master 23311be5ecabea284d3250af2af3ac7fc9015e90. Adds isolated REST admission handler/DTOs, JWT Bearer verifier, local JSON Schema Draft 2020-12 adapter, authorization policy, and admission ports. Live HTTP runtime remains health-only (POST /api/v1/jobs returns 404); no PostgreSQL, Kafka, or worker runtime.",
+  "source_baseline": "468765600d78b201a5f1255ce44cd0810fd6e51c",
+  "note": "EW-PR04 candidate on feature/ew-pr04-durable-runtime based on merged EW-PR03 master 468765600d78b201a5f1255ce44cd0810fd6e51c. Closes R01/R02 and adds reviewed PostgreSQL migrations, PostgreSQL 16+ outbound adapter, immutable pipeline snapshots, durable T1-T5/T9 services, canonical event builder, and bounded worker pool. Live HTTP runtime remains health-only (POST /api/v1/jobs returns 404); production workers and Kafka relay remain disabled/deferred to PR05.",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -49,11 +49,13 @@
       "status": "implemented",
       "actual_paths": [
         "internal/config/config.go",
-        "internal/config/rest.go"
+        "internal/config/rest.go",
+        "internal/config/runtime.go"
       ],
       "test_paths": [
         "internal/config/config_test.go",
-        "internal/config/rest_test.go"
+        "internal/config/rest_test.go",
+        "internal/config/runtime_test.go"
       ],
       "symbols": [
         "Config",
@@ -61,6 +63,10 @@
         "HTTPAdmissionLimits",
         "DefaultHTTPAdmissionLimits",
         "JWTAuthConfig",
+        "PostgresConfig",
+        "DefaultPostgresConfig",
+        "DurableRuntimeConfig",
+        "DefaultDurableRuntimeConfig",
         "TestLoad"
       ],
       "target_paths": [],
@@ -79,6 +85,7 @@
         "internal/adapter/inbound/authjwt/jwks.go",
         "internal/adapter/inbound/authjwt/verifier.go",
         "internal/adapter/outbound/schema/validator.go",
+        "internal/adapter/outbound/schema/compiler.go",
         "schemas/input-v1.schema.json",
         "schemas/output-v1.schema.json",
         "api/openapi.yaml"
@@ -189,11 +196,14 @@
         "internal/application/principal.go",
         "internal/application/authz.go",
         "internal/application/schema.go",
-        "internal/application/admission.go"
+        "internal/application/admission.go",
+        "internal/application/pipeline.go",
+        "internal/application/execution_ports.go"
       ],
       "test_paths": [
         "internal/application/application_test.go",
         "internal/application/admission_authz_test.go",
+        "internal/application/pipeline_test.go",
         "internal/archtest/dependency_test.go"
       ],
       "symbols": [
@@ -260,13 +270,25 @@
     },
     {
       "id": "CMP-WORKER",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/application/execution"
+      "status": "implemented",
+      "actual_paths": [
+        "internal/application/execution/admission.go",
+        "internal/application/execution/event_builder.go",
+        "internal/application/execution/worker.go"
       ],
+      "test_paths": [
+        "internal/application/execution/execution_test.go"
+      ],
+      "symbols": [
+        "AdmissionService",
+        "JobQueryService",
+        "RequeueService",
+        "WorkerPool",
+        "ComputeBackoff",
+        "ExtractPartitionKey",
+        "BuildCanonicalEventEnvelope"
+      ],
+      "target_paths": [],
       "contract": "docs/architecture/reliability.md",
       "requirements": [
         "R-04",
@@ -275,13 +297,37 @@
     },
     {
       "id": "CMP-PG",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/adapter/outbound/postgres"
+      "status": "implemented",
+      "actual_paths": [
+        "migrations/0001_initial.sql",
+        "migrations/embed.go",
+        "internal/adapter/outbound/postgres/store.go",
+        "internal/adapter/outbound/postgres/migrate.go",
+        "internal/adapter/outbound/postgres/pipeline.go",
+        "internal/adapter/outbound/postgres/admission.go",
+        "internal/adapter/outbound/postgres/execution.go"
       ],
+      "test_paths": [
+        "internal/adapter/outbound/postgres/config_test.go",
+        "internal/adapter/outbound/postgres/integration_test.go"
+      ],
+      "symbols": [
+        "Store",
+        "OpenPool",
+        "NewStore",
+        "Migrate",
+        "GrantRuntimeRoleSQL",
+        "VerifySchemaVersion",
+        "CommitAdmission",
+        "ClaimJobs",
+        "RenewLease",
+        "CommitResultAndOutbox",
+        "RecordProcessingFailure",
+        "ReapExpiredAndExhausted",
+        "RequeueProcessing",
+        "ReconcileCapacity"
+      ],
+      "target_paths": [],
       "contract": "docs/contracts/job-persistence.md",
       "requirements": [
         "R-03",
