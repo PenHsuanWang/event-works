@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -131,6 +133,7 @@ func NewValidatorWithOptions(definitions map[string][]byte, opts ValidatorOption
 	}
 	slices.Sort(ids)
 
+	docs := make(map[string]any, len(ids))
 	for _, id := range ids {
 		if !isValidSchemaID(id) {
 			return nil, fmt.Errorf("invalid schema id %q: %w", id, application.ErrInvalidConfig)
@@ -142,16 +145,24 @@ func NewValidatorWithOptions(definitions map[string][]byte, opts ValidatorOption
 		if err := application.ValidateJSONObjectBounded(context.Background(), raw, opts.MaxSchemaDepth); err != nil {
 			return nil, fmt.Errorf("schema %q invalid JSON object: %w", id, application.ErrInvalidConfig)
 		}
-		if err := validateSchemaHeaderPolicy(raw); err != nil {
-			return nil, fmt.Errorf("schema %q policy violation: %w: %v", id, application.ErrInvalidConfig, err)
-		}
 		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 		if err != nil {
 			return nil, fmt.Errorf("schema %q decode failed: %w", id, application.ErrInvalidConfig)
 		}
+		docs[id] = doc
 		uri := localSchemaPrefix + id
 		if err := compiler.AddResource(uri, doc); err != nil {
 			return nil, fmt.Errorf("schema %q resource registration failed: %w", id, application.ErrInvalidConfig)
+		}
+	}
+
+	// Enforce Draft 2020-12 dialect and local-resource policy across every root
+	// schema, every embedded subschema keyword position, AND every $ref/$dynamicRef
+	// target reachable via JSON Pointer or anchor across all registered documents (R02).
+	for _, id := range ids {
+		visited := make(map[string]struct{})
+		if err := validateSubschemaPolicy(id, "", docs[id], docs, visited); err != nil {
+			return nil, fmt.Errorf("schema %q policy violation: %w: %v", id, application.ErrInvalidConfig, err)
 		}
 	}
 
@@ -171,18 +182,6 @@ func NewValidatorWithOptions(definitions map[string][]byte, opts ValidatorOption
 	}, nil
 }
 
-// validateSchemaHeaderPolicy enforces explicit Draft 2020-12 dialect and forbids
-// remote/external $id declarations across the root schema AND all embedded
-// subschema resources, without rejecting ordinary business-data property names
-// literally named "$schema" or "$id" under "properties", "const", "enum", etc.
-func validateSchemaHeaderPolicy(raw []byte) error {
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	return validateSubschemaPolicy(doc)
-}
-
 var singleSubschemaKeywords = []string{
 	"not", "if", "then", "else", "contains", "propertyNames",
 	"additionalProperties", "items", "unevaluatedItems", "unevaluatedProperties",
@@ -197,10 +196,19 @@ var mapSubschemaKeywords = []string{
 	"$defs", "definitions", "properties", "patternProperties", "dependentSchemas",
 }
 
-func validateSubschemaPolicy(node any) error {
+// validateSubschemaPolicy enforces Draft 2020-12 dialect and local $id policy
+// across the root schema, all Draft 2020-12 subschema positions, and any
+// $ref / $dynamicRef JSON Pointer or anchor target (even under non-standard
+// custom keys), while leaving ordinary business property names untouched.
+func validateSubschemaPolicy(docID, pointer string, node any, allDocs map[string]any, visited map[string]struct{}) error {
+	visitKey := docID + "#" + pointer
+	if _, seen := visited[visitKey]; seen {
+		return nil
+	}
+	visited[visitKey] = struct{}{}
+
 	obj, ok := node.(map[string]any)
 	if !ok {
-		// Boolean schemas (true/false) carry no dialect or $id.
 		return nil
 	}
 
@@ -223,9 +231,23 @@ func validateSubschemaPolicy(node any) error {
 		}
 	}
 
+	// Follow $ref and $dynamicRef targets so any JSON Pointer or anchor target
+	// that becomes an executable subschema is verified under the same policy (R02).
+	for _, refKW := range []string{"$ref", "$dynamicRef"} {
+		if rawRef, exists := obj[refKW]; exists {
+			refStr, ok := rawRef.(string)
+			if !ok {
+				return fmt.Errorf("%s must be a string", refKW)
+			}
+			if err := validateRefTarget(docID, refStr, allDocs, visited); err != nil {
+				return err
+			}
+		}
+	}
+
 	for _, kw := range singleSubschemaKeywords {
 		if child, exists := obj[kw]; exists {
-			if err := validateSubschemaPolicy(child); err != nil {
+			if err := validateSubschemaPolicy(docID, pointer+"/"+escapeJSONPointer(kw), child, allDocs, visited); err != nil {
 				return err
 			}
 		}
@@ -233,8 +255,9 @@ func validateSubschemaPolicy(node any) error {
 	for _, kw := range arraySubschemaKeywords {
 		if rawArr, exists := obj[kw]; exists {
 			if arr, ok := rawArr.([]any); ok {
-				for _, elem := range arr {
-					if err := validateSubschemaPolicy(elem); err != nil {
+				for i, elem := range arr {
+					childPtr := pointer + "/" + escapeJSONPointer(kw) + "/" + strconv.Itoa(i)
+					if err := validateSubschemaPolicy(docID, childPtr, elem, allDocs, visited); err != nil {
 						return err
 					}
 				}
@@ -246,8 +269,9 @@ func validateSubschemaPolicy(node any) error {
 			// Inspect map VALUES (subschemas), never map KEYS (which under "properties"
 			// are ordinary business-data field names that may legitimately be "$schema" or "$id").
 			if subMap, ok := rawMap.(map[string]any); ok {
-				for _, val := range subMap {
-					if err := validateSubschemaPolicy(val); err != nil {
+				for k, val := range subMap {
+					childPtr := pointer + "/" + escapeJSONPointer(kw) + "/" + escapeJSONPointer(k)
+					if err := validateSubschemaPolicy(docID, childPtr, val, allDocs, visited); err != nil {
 						return err
 					}
 				}
@@ -256,9 +280,10 @@ func validateSubschemaPolicy(node any) error {
 	}
 	if rawDeps, exists := obj["dependencies"]; exists {
 		if depMap, ok := rawDeps.(map[string]any); ok {
-			for _, val := range depMap {
+			for k, val := range depMap {
 				if _, isObj := val.(map[string]any); isObj {
-					if err := validateSubschemaPolicy(val); err != nil {
+					childPtr := pointer + "/dependencies/" + escapeJSONPointer(k)
+					if err := validateSubschemaPolicy(docID, childPtr, val, allDocs, visited); err != nil {
 						return err
 					}
 				}
@@ -266,6 +291,103 @@ func validateSubschemaPolicy(node any) error {
 		}
 	}
 	return nil
+}
+
+func validateRefTarget(currentDocID, ref string, allDocs map[string]any, visited map[string]struct{}) error {
+	base, frag, hasFrag := strings.Cut(ref, "#")
+
+	targetDocID := currentDocID
+	if base != "" {
+		if !strings.HasPrefix(base, localSchemaPrefix) {
+			return fmt.Errorf("external or non-local reference %q is forbidden", ref)
+		}
+		targetDocID = strings.TrimPrefix(base, localSchemaPrefix)
+	}
+	targetRoot, exists := allDocs[targetDocID]
+	if !exists {
+		// Unregistered local URI may correspond to an embedded local $id; let compiler validate it,
+		// while still rejecting any external scheme above.
+		return nil
+	}
+	if !hasFrag || frag == "" {
+		return validateSubschemaPolicy(targetDocID, "", targetRoot, allDocs, visited)
+	}
+	if strings.HasPrefix(frag, "/") {
+		resolved, ok := resolveJSONPointer(targetRoot, frag)
+		if !ok {
+			return nil
+		}
+		return validateSubschemaPolicy(targetDocID, frag, resolved, allDocs, visited)
+	}
+	// Plain anchor (#anchor or $dynamicAnchor): scan target document for matching anchor declarations.
+	return validateMatchingAnchors(targetDocID, "", targetRoot, frag, allDocs, visited)
+}
+
+func resolveJSONPointer(root any, pointer string) (any, bool) {
+	if pointer == "" || pointer == "/" {
+		return root, true
+	}
+	if !strings.HasPrefix(pointer, "/") {
+		return nil, false
+	}
+	curr := root
+	parts := strings.Split(pointer[1:], "/")
+	for _, rawPart := range parts {
+		unescaped, err := url.PathUnescape(rawPart)
+		if err != nil {
+			unescaped = rawPart
+		}
+		seg := strings.ReplaceAll(strings.ReplaceAll(unescaped, "~1", "/"), "~0", "~")
+		switch typed := curr.(type) {
+		case map[string]any:
+			next, ok := typed[seg]
+			if !ok {
+				return nil, false
+			}
+			curr = next
+		case []any:
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= len(typed) {
+				return nil, false
+			}
+			curr = typed[idx]
+		default:
+			return nil, false
+		}
+	}
+	return curr, true
+}
+
+func validateMatchingAnchors(docID, pointer string, node any, anchor string, allDocs map[string]any, visited map[string]struct{}) error {
+	switch typed := node.(type) {
+	case map[string]any:
+		if a, ok := typed["$anchor"].(string); ok && a == anchor {
+			if err := validateSubschemaPolicy(docID, pointer, typed, allDocs, visited); err != nil {
+				return err
+			}
+		}
+		if da, ok := typed["$dynamicAnchor"].(string); ok && da == anchor {
+			if err := validateSubschemaPolicy(docID, pointer, typed, allDocs, visited); err != nil {
+				return err
+			}
+		}
+		for k, v := range typed {
+			if err := validateMatchingAnchors(docID, pointer+"/"+escapeJSONPointer(k), v, anchor, allDocs, visited); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, elem := range typed {
+			if err := validateMatchingAnchors(docID, pointer+"/"+strconv.Itoa(i), elem, anchor, allDocs, visited); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func escapeJSONPointer(seg string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(seg, "~", "~0"), "/", "~1")
 }
 
 // ValidatePayload validates a bounded JSON object payload against the compiled local

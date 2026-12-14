@@ -335,55 +335,66 @@ func validateResolvedEntry(entry KeyEntry, alg string) (crypto.PublicKey, error)
 }
 
 // canonicalJWKSecurityFields lists RFC 7517/7518 lowercase security-relevant
-// JWK parameter names whose case-variant aliases must be rejected before struct
-// decoding to avoid Go's case-insensitive JSON field matching ambiguity.
-var canonicalJWKSecurityFields = map[string]struct{}{
-	"kty":     {},
-	"use":     {},
-	"key_ops": {},
-	"kid":     {},
-	"alg":     {},
-	"n":       {},
-	"e":       {},
-	"crv":     {},
-	"x":       {},
-	"y":       {},
-	"d":       {},
-	"p":       {},
-	"q":       {},
-	"dp":      {},
-	"dq":      {},
-	"qi":      {},
-	"oth":     {},
-	"k":       {},
+// JWK parameter names whose ASCII/Unicode case-folded aliases (e.g. "KID",
+// "u\u017fe", "key_op\u017f", "\u212aid") must be rejected.
+var canonicalJWKSecurityFields = []string{
+	"kty", "use", "key_ops", "kid", "alg",
+	"n", "e", "crv", "x", "y",
+	"d", "p", "q", "dp", "dq", "qi", "oth", "k",
 }
 
 // forbiddenPrivateJWKFields lists RFC 7518 private/symmetric key parameters that
 // must never appear in a public JWKS document.
-var forbiddenPrivateJWKFields = map[string]struct{}{
-	"d":   {},
-	"p":   {},
-	"q":   {},
-	"dp":  {},
-	"dq":  {},
-	"qi":  {},
-	"oth": {},
-	"k":   {},
+var forbiddenPrivateJWKFields = []string{
+	"d", "p", "q", "dp", "dq", "qi", "oth", "k",
+}
+
+func matchesCaseFoldedAlias(field string, canonicals []string) (string, bool) {
+	for _, c := range canonicals {
+		if strings.EqualFold(field, c) {
+			return c, true
+		}
+	}
+	return "", false
+}
+
+func decodeExactStringField(fields map[string]json.RawMessage, name string) (string, error) {
+	raw, ok := fields[name]
+	if !ok {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", fmt.Errorf("invalid string field %q", name)
+	}
+	return s, nil
+}
+
+func decodeExactStringSliceField(fields map[string]json.RawMessage, name string) ([]string, error) {
+	raw, ok := fields[name]
+	if !ok {
+		return nil, nil
+	}
+	var out []string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("invalid string slice field %q", name)
+	}
+	return out, nil
 }
 
 type jwkRaw struct {
-	Kty    string   `json:"kty"`
-	Use    string   `json:"use"`
-	KeyOps []string `json:"key_ops"`
-	Kid    string   `json:"kid"`
-	Alg    string   `json:"alg"`
+	Kty    string
+	Use    string
+	KeyOps []string
+	Kid    string
+	Alg    string
 	// RSA public parameters
-	N string `json:"n"`
-	E string `json:"e"`
+	N string
+	E string
 	// EC / OKP public parameters
-	Crv string `json:"crv"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
+	Crv string
+	X   string
+	Y   string
 }
 
 func parseJWKS(raw []byte) (map[string]KeyEntry, error) {
@@ -391,14 +402,14 @@ func parseJWKS(raw []byte) (map[string]KeyEntry, error) {
 		return nil, errors.New("invalid jwks json object")
 	}
 
-	// Enforce exact lowercase "keys" root field; reject case-variant aliases (e.g. "KEYS").
+	// Enforce exact lowercase "keys" root field; reject ASCII and Unicode case-folded aliases (e.g. "KEYS", "\u212aeys").
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, err
 	}
 	for k := range root {
 		if strings.EqualFold(k, "keys") && k != "keys" {
-			return nil, errors.New("ambiguous case-variant keys field in jwks")
+			return nil, errors.New("ambiguous case-folded keys field in jwks")
 		}
 	}
 	rawKeys, ok := root["keys"]
@@ -421,19 +432,48 @@ func parseJWKS(raw []byte) (map[string]KeyEntry, error) {
 			return nil, errors.New("invalid jwk object")
 		}
 		for field := range rawFields {
-			lower := strings.ToLower(field)
-			if _, isCanonical := canonicalJWKSecurityFields[lower]; isCanonical && field != lower {
-				return nil, fmt.Errorf("ambiguous case-variant jwk field %q", field)
+			if canonical, matched := matchesCaseFoldedAlias(field, canonicalJWKSecurityFields); matched && field != canonical {
+				return nil, fmt.Errorf("ambiguous case-folded jwk field %q", field)
 			}
-			if _, isForbidden := forbiddenPrivateJWKFields[lower]; isForbidden {
+			if _, isForbidden := matchesCaseFoldedAlias(field, forbiddenPrivateJWKFields); isForbidden {
 				return nil, fmt.Errorf("private or symmetric jwk parameter %q is forbidden in public jwks", field)
 			}
 		}
 
+		// Extract canonical fields by exact key lookup (never struct-tag case-folded decoding).
 		var k jwkRaw
-		if err := json.Unmarshal(item, &k); err != nil {
-			return nil, errors.New("failed to decode jwk object")
+		var err error
+		if k.Kty, err = decodeExactStringField(rawFields, "kty"); err != nil {
+			return nil, err
 		}
+		if k.Use, err = decodeExactStringField(rawFields, "use"); err != nil {
+			return nil, err
+		}
+		if k.KeyOps, err = decodeExactStringSliceField(rawFields, "key_ops"); err != nil {
+			return nil, err
+		}
+		if k.Kid, err = decodeExactStringField(rawFields, "kid"); err != nil {
+			return nil, err
+		}
+		if k.Alg, err = decodeExactStringField(rawFields, "alg"); err != nil {
+			return nil, err
+		}
+		if k.N, err = decodeExactStringField(rawFields, "n"); err != nil {
+			return nil, err
+		}
+		if k.E, err = decodeExactStringField(rawFields, "e"); err != nil {
+			return nil, err
+		}
+		if k.Crv, err = decodeExactStringField(rawFields, "crv"); err != nil {
+			return nil, err
+		}
+		if k.X, err = decodeExactStringField(rawFields, "x"); err != nil {
+			return nil, err
+		}
+		if k.Y, err = decodeExactStringField(rawFields, "y"); err != nil {
+			return nil, err
+		}
+
 		if k.Kid == "" {
 			continue
 		}
