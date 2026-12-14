@@ -178,14 +178,16 @@ func (s *Store) VerifySchemaVersion(ctx context.Context) error {
 	return nil
 }
 
-// GrantRuntimeRoleSQL returns least-privilege PR04 SQL GRANT statements for a
-// dedicated non-owner runtime role (F05-A):
+// GrantRuntimeRoleSQL returns least-privilege PR05 SQL GRANT statements for a
+// dedicated non-owner runtime role (Decision O):
 //   - No DDL, no DELETE, no TRUNCATE.
-//   - No UPDATE on eventworks.publications (PR04 inserts PENDING outbox rows only;
-//     PR05 publication relay will scope state/lease/ACK column grants separately).
-//   - Column-scoped UPDATE on eventworks.jobs limited strictly to mutable T2-T5/T9
+//   - Column-scoped UPDATE on eventworks.jobs limited strictly to mutable T2-T9
 //     lifecycle/lease/capacity/failure columns so immutable identity, owner, input,
-//     and pinned revision columns are protected by PostgreSQL privileges.
+//     and pinned revision columns remain protected by PostgreSQL privileges.
+//   - Column-scoped UPDATE on eventworks.publications limited strictly to mutable
+//     T6-T9 lifecycle/lease/receipt/failure columns so immutable event_id, job_id,
+//     topic, partition_key, value_bytes, headers, and created_at remain protected
+//     by PostgreSQL privileges (SQLSTATE 42501).
 //   - SELECT/INSERT only on immutable results, idempotency_keys, pipeline_revisions,
 //     and append-only job_history.
 func GrantRuntimeRoleSQL(runtimeRole string) (string, error) {
@@ -220,6 +222,24 @@ GRANT UPDATE (
 GRANT SELECT, INSERT ON eventworks.idempotency_keys TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.results TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.publications TO %[1]s;
+GRANT UPDATE (
+    state,
+    attempt_total,
+    generation,
+    generation_attempt,
+    deadline,
+    next_at,
+    lease_owner,
+    lease_fence,
+    lease_until,
+    ack_topic,
+    ack_partition,
+    ack_offset,
+    ack_at,
+    failure_code,
+    failure_retryable,
+    updated_at
+) ON eventworks.publications TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.job_history TO %[1]s;
 GRANT USAGE, SELECT ON SEQUENCE eventworks.job_history_id_seq TO %[1]s;
 GRANT SELECT, UPDATE ON eventworks.capacity TO %[1]s;

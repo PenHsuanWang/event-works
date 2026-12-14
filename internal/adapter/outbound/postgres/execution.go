@@ -1226,6 +1226,11 @@ func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDrif
 					   )
 					   OR (j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING', 'PROCESSING_FAILED') AND (r.job_id IS NOT NULL OR p.job_id IS NOT NULL))
 					   OR (j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING', 'PUBLISH_FAILED', 'COMPLETED') AND (r.job_id IS NULL OR p.job_id IS NULL))
+					   OR (j.status = 'COMPLETED' AND (p.state IS DISTINCT FROM 'ACKED' OR p.ack_topic IS NULL OR p.ack_partition IS NULL OR p.ack_offset IS NULL OR p.ack_at IS NULL))
+					   OR (p.state = 'ACKED' AND j.status <> 'COMPLETED')
+					   OR (j.status = 'PUBLISH_FAILED' AND p.state IS DISTINCT FROM 'FAILED')
+					   OR (p.state = 'FAILED' AND j.status <> 'PUBLISH_FAILED')
+					   OR (j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING') AND p.state NOT IN ('PENDING', 'SENDING', 'RETRYING'))
 				),
 				clock_timestamp()
 			FROM eventworks.jobs j
