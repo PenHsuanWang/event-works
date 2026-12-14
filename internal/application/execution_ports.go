@@ -134,6 +134,23 @@ type ProcessingRequeueRequest struct {
 	MaxLogicalBytes int64
 }
 
+// ResultReconcileStatus distinguishes whether an ambiguous T4 commit confirmed
+// the exact attempted transaction, saw another valid attempt succeed, or remains unresolved.
+type ResultReconcileStatus string
+
+const (
+	ResultReconcileConfirmedSameAttempt    ResultReconcileStatus = "CONFIRMED_SAME_ATTEMPT"
+	ResultReconcileCommittedByOtherAttempt ResultReconcileStatus = "COMMITTED_BY_OTHER_ATTEMPT"
+	ResultReconcileUnresolved              ResultReconcileStatus = "UNRESOLVED"
+)
+
+// ResultCommitReconciliation carries the verified outcome of reconciling an
+// ambiguous T4 CommitResultAndOutbox attempt against durable rows.
+type ResultCommitReconciliation struct {
+	Status           ResultReconcileStatus
+	CommittedEventID domain.EventID
+}
+
 // JobExecutionStore is the narrow persistence port consumed by bounded worker
 // execution, lease renewal, reaper recovery, atomic T4 outbox commit, T5
 // failure handling, and T9 authorized processing requeue.
@@ -141,7 +158,7 @@ type JobExecutionStore interface {
 	ClaimJobs(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration) ([]JobClaim, error)
 	RenewLease(ctx context.Context, jobID domain.JobID, leaseOwner string, fence int64, leaseDuration time.Duration) (time.Time, error)
 	CommitResultAndOutbox(ctx context.Context, commit ResultAndOutboxCommit) error
-	ReconcileResultCommit(ctx context.Context, jobID domain.JobID) (bool, error)
+	ReconcileResultCommit(ctx context.Context, jobID domain.JobID, expectedEventID domain.EventID, expectedResultBytes json.RawMessage) (ResultCommitReconciliation, error)
 	RecordProcessingFailure(ctx context.Context, fail ProcessingFailureCommit) (ProcessingFailureResult, error)
 	ReapExpiredAndExhausted(ctx context.Context, limit int) (ReapResult, error)
 	RequeueProcessing(ctx context.Context, req ProcessingRequeueRequest) (JobSnapshot, error)
@@ -156,11 +173,13 @@ type CapacitySnapshot struct {
 }
 
 // CapacityDriftReport compares persisted capacity counters against recomputed
-// aggregates across durable rows.
+// aggregates across authoritative stored BYTEA payloads, results, publications,
+// and per-job accounting columns.
 type CapacityDriftReport struct {
-	Persisted  CapacitySnapshot
-	Recomputed CapacitySnapshot
-	Consistent bool
+	Persisted           CapacitySnapshot
+	Recomputed          CapacitySnapshot
+	PerJobMismatchCount int64
+	Consistent          bool
 }
 
 // CapacityStore exposes read and reconciliation checks for logical capacity accounting.

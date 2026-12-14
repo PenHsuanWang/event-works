@@ -127,14 +127,21 @@ func validatePostgresDSNPolicy(dsn string, requireTLS, allowInsecureTest bool) e
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
 		return fmt.Errorf("PostgresConfig.DSN must be a valid postgres:// or postgresql:// URI")
 	}
-	sslMode := strings.ToLower(strings.TrimSpace(u.Query().Get("sslmode")))
+	q := u.Query()
+	sslVals := q["sslmode"]
+	if len(sslVals) > 1 {
+		return fmt.Errorf("PostgresConfig.DSN contains ambiguous duplicate sslmode parameters")
+	}
+	sslMode := ""
+	if len(sslVals) == 1 {
+		sslMode = strings.ToLower(strings.TrimSpace(sslVals[0]))
+	}
 	if requireTLS {
-		switch sslMode {
-		case "require", "verify-ca", "verify-full":
-			return nil
-		default:
-			return fmt.Errorf("PostgresConfig requires sslmode=require|verify-ca|verify-full when RequireTLS is true")
+		// F04: Governed remote PostgreSQL connections require full certificate and hostname verification.
+		if sslMode != "verify-full" {
+			return fmt.Errorf("PostgresConfig requires sslmode=verify-full when RequireTLS is true")
 		}
+		return nil
 	}
 	if !allowInsecureTest {
 		return fmt.Errorf("PostgresConfig insecure mode requires explicit AllowInsecureTestMode=true")
@@ -205,8 +212,8 @@ func (c DurableRuntimeConfig) Validate() error {
 	if c.AttemptTimeout < 100*time.Millisecond || c.AttemptTimeout > 10*time.Minute {
 		return fmt.Errorf("AttemptTimeout must be between 100ms and 10m")
 	}
-	if c.RenewalInterval <= c.Postgres.OperationTimeout {
-		return fmt.Errorf("RenewalInterval (%s) must exceed Postgres.OperationTimeout (%s)", c.RenewalInterval, c.Postgres.OperationTimeout)
+	if c.RenewalInterval <= c.Postgres.OperationTimeout || c.RenewalInterval > 10*time.Minute {
+		return fmt.Errorf("RenewalInterval (%s) must exceed Postgres.OperationTimeout (%s) and be <= 10m", c.RenewalInterval, c.Postgres.OperationTimeout)
 	}
 	if c.LeaseDuration < 3*c.RenewalInterval || c.LeaseDuration > 30*time.Minute {
 		return fmt.Errorf("LeaseDuration (%s) must be at least 3x RenewalInterval (%s) and <= 30m", c.LeaseDuration, c.RenewalInterval)

@@ -257,6 +257,133 @@ func TestLocalIndirectDynamicRefsAndPolicyRejections(t *testing.T) {
 			t.Fatalf("cross-doc pointer ref to hidden Draft-07 err = %v, want ErrInvalidConfig", err)
 		}
 	})
+
+	// F08 negative & positive JSON Pointer / URI fragment / embedded $id base URI tests.
+	f08Negative := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "f08_slash_pointer_empty_key_draft07_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"": {
+					"$schema": "http://json-schema.org/draft-07/schema#",
+					"type": "string"
+				},
+				"type": "object",
+				"properties": { "v": { "$ref": "#/" } }
+			}`,
+		},
+		{
+			name: "f08_percent_encoded_slash_fragment_hidden_draft07_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"x hidden": {
+					"sub": {
+						"$schema": "http://json-schema.org/draft-07/schema#",
+						"type": "string"
+					}
+				},
+				"type": "object",
+				"properties": { "v": { "$ref": "#%2Fx%20hidden%2Fsub" } }
+			}`,
+		},
+		{
+			name: "f08_embedded_id_pointer_ref_to_hidden_draft07_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"$defs": {
+					"emb": {
+						"$id": "urn:eventworks:schema:emb-v1",
+						"$schema": "https://json-schema.org/draft/2020-12/schema",
+						"x-hidden": {
+							"bad": {
+								"$schema": "http://json-schema.org/draft-07/schema#",
+								"type": "string"
+							}
+						},
+						"type": "object",
+						"properties": { "v": { "$ref": "#/x-hidden/bad" } }
+					}
+				},
+				"type": "object",
+				"properties": { "e": { "$ref": "urn:eventworks:schema:emb-v1" } }
+			}`,
+		},
+		{
+			name: "f08_embedded_id_cross_ref_hidden_non_local_id_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"$defs": {
+					"emb": {
+						"$id": "urn:eventworks:schema:emb-v2",
+						"$schema": "https://json-schema.org/draft/2020-12/schema",
+						"x-hidden": {
+							"bad": {
+								"$id": "https://evil.example/emb.json",
+								"type": "string"
+							}
+						},
+						"type": "object"
+					}
+				},
+				"type": "object",
+				"properties": { "e": { "$ref": "urn:eventworks:schema:emb-v2#/x-hidden/bad" } }
+			}`,
+		},
+		{
+			name: "f08_unresolvable_pointer_fails_closed",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"type": "object",
+				"properties": { "v": { "$ref": "#/does/not/exist" } }
+			}`,
+		},
+	}
+	for _, tc := range f08Negative {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := schema.NewValidator(map[string][]byte{"bad": []byte(tc.raw)}); !errors.Is(err, application.ErrInvalidConfig) {
+				t.Fatalf("%s: err = %v, want ErrInvalidConfig", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("f08_valid_slash_pointer_percent_encoded_and_embedded_id_relative_ref", func(t *testing.T) {
+		doc := []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"": {
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"type": "string",
+				"minLength": 1
+			},
+			"$defs": {
+				"emb": {
+					"$id": "urn:eventworks:schema:emb-ok",
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"x local": {
+						"num": { "type": "number" }
+					},
+					"type": "object",
+					"required": ["n"],
+					"properties": { "n": { "$ref": "#/x%20local/num" } }
+				}
+			},
+			"type": "object",
+			"required": ["empty_key_ref", "emb_ref"],
+			"properties": {
+				"empty_key_ref": { "$ref": "#/" },
+				"emb_ref": { "$ref": "urn:eventworks:schema:emb-ok" }
+			}
+		}`)
+		val, err := schema.NewValidator(map[string][]byte{"ok": doc})
+		if err != nil {
+			t.Fatalf("valid F08 schema failed: %v", err)
+		}
+		if err := val.ValidatePayload(context.Background(), "ok", json.RawMessage(`{"empty_key_ref":"abc","emb_ref":{"n":42}}`)); err != nil {
+			t.Fatalf("valid F08 payload failed: %v", err)
+		}
+	})
 }
 
 type cancelAfterPollsCtx struct {

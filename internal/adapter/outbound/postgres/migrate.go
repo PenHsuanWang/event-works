@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -59,7 +60,9 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) (int, 
 		return 0, mapPgError(err)
 	}
 	defer func() {
-		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey)
+		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey)
+		unlockCancel()
 	}()
 
 	// Bootstrap schema_migrations ledger cleanly before reading applied versions.
@@ -131,14 +134,18 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) (int, 
 			return currentVersion, mapPgError(err)
 		}
 		if _, err := tx.Exec(ctx, mf.sql); err != nil {
-			_ = tx.Rollback(context.Background())
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = tx.Rollback(rbCtx)
+			rbCancel()
 			return currentVersion, fmt.Errorf("apply migration %d (%s): %w", mf.version, mf.name, mapPgError(err))
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO eventworks.schema_migrations (version, name, checksum) VALUES ($1, $2, $3)`,
 			mf.version, mf.name, mf.checksum,
 		); err != nil {
-			_ = tx.Rollback(context.Background())
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = tx.Rollback(rbCtx)
+			rbCancel()
 			return currentVersion, fmt.Errorf("record migration %d: %w", mf.version, mapPgError(err))
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -171,9 +178,16 @@ func (s *Store) VerifySchemaVersion(ctx context.Context) error {
 	return nil
 }
 
-// GrantRuntimeRoleSQL returns least-privilege SQL GRANT statements for a
-// dedicated non-owner runtime role (no DDL, no DELETE, no UPDATE on immutable
-// results, idempotency_keys, pipeline_revisions, or append-only job_history).
+// GrantRuntimeRoleSQL returns least-privilege PR04 SQL GRANT statements for a
+// dedicated non-owner runtime role (F05-A):
+//   - No DDL, no DELETE, no TRUNCATE.
+//   - No UPDATE on eventworks.publications (PR04 inserts PENDING outbox rows only;
+//     PR05 publication relay will scope state/lease/ACK column grants separately).
+//   - Column-scoped UPDATE on eventworks.jobs limited strictly to mutable T2-T5/T9
+//     lifecycle/lease/capacity/failure columns so immutable identity, owner, input,
+//     and pinned revision columns are protected by PostgreSQL privileges.
+//   - SELECT/INSERT only on immutable results, idempotency_keys, pipeline_revisions,
+//     and append-only job_history.
 func GrantRuntimeRoleSQL(runtimeRole string) (string, error) {
 	if !isSafePGIdentifier(runtimeRole) {
 		return "", fmt.Errorf("unsafe PostgreSQL role identifier %q: %w", runtimeRole, application.ErrInvalidConfig)
@@ -186,10 +200,26 @@ GRANT USAGE ON SCHEMA eventworks TO %[1]s;
 GRANT SELECT ON eventworks.schema_migrations TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.pipeline_revisions TO %[1]s;
 GRANT SELECT, INSERT, UPDATE ON eventworks.pipeline_activations TO %[1]s;
-GRANT SELECT, INSERT, UPDATE ON eventworks.jobs TO %[1]s;
+GRANT SELECT, INSERT ON eventworks.jobs TO %[1]s;
+GRANT UPDATE (
+    status,
+    process_attempt_total,
+    process_generation,
+    process_generation_attempt,
+    processing_deadline,
+    next_at,
+    lease_owner,
+    lease_fence,
+    lease_until,
+    reserved_bytes,
+    committed_bytes,
+    failure_code,
+    failure_retryable,
+    updated_at
+) ON eventworks.jobs TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.idempotency_keys TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.results TO %[1]s;
-GRANT SELECT, INSERT, UPDATE ON eventworks.publications TO %[1]s;
+GRANT SELECT, INSERT ON eventworks.publications TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.job_history TO %[1]s;
 GRANT USAGE, SELECT ON SEQUENCE eventworks.job_history_id_seq TO %[1]s;
 GRANT SELECT, UPDATE ON eventworks.capacity TO %[1]s;

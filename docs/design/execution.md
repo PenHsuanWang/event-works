@@ -1,6 +1,6 @@
 # Worker, relay and lifecycle design
 
-Status: proposed PR04–07. State enum lives in [job contract](../contracts/job-persistence.md); SQL atomic operations in [persistence](persistence.md). No separate message queue required inside EventWorks. PostgreSQL durable polling is initial choice; no RabbitMQ. In-memory channels only bounded coordination, not durable truth.
+Status: PR04 processing-side worker pool, lease renewal, reaper, and T1–T5/T9 orchestration accepted (Decision J) and implemented in `internal/application/execution` on `feature/ew-pr04-durable-runtime` (isolated composition; production worker activation and PR05 publication relay T6–T8 remain disabled/deferred). State enum lives in [job contract](../contracts/job-persistence.md); SQL atomic operations in [persistence](persistence.md). No separate message queue required inside EventWorks; PostgreSQL durable polling is used. Attempt contexts bound processor execution, output schema/key validation, and pre-T4 commit checks by `min(AttemptTimeout, remainingDBDeadline)`; claim and renewal leases are capped by `processing_deadline`; renewal goroutines are strictly joined before slot release; noncooperative processors occupy their slot until returning rather than leaking abandoned goroutines.
 
 ## Execution algorithm
 ```

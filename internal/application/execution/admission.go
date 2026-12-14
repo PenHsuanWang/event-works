@@ -120,9 +120,19 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 	// Step 4: Resolve active pipeline revision and verify it is enabled for new work.
 	snap, enabled, err := s.pipelines.GetActivePipeline(ctx, cmd.Pipeline())
 	if err != nil {
+		// F07: Re-check scoped idempotency if a concurrent request committed while we validated.
+		if errors.Is(err, application.ErrNotFound) {
+			if out, resolved, rErr := s.recheckConcurrentReplay(ctx, cmd); resolved {
+				return out, rErr
+			}
+		}
 		return application.AdmissionOutcome{}, s.wrapRetryAfter(err)
 	}
 	if !enabled {
+		// F07: Historical/concurrent commit under same scope bypasses current pipeline activation.
+		if out, resolved, rErr := s.recheckConcurrentReplay(ctx, cmd); resolved {
+			return out, rErr
+		}
 		return application.AdmissionOutcome{}, application.ErrPipelineDisabled
 	}
 
@@ -132,6 +142,11 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 		return application.AdmissionOutcome{}, err
 	}
 	if err := validator.ValidatePayload(ctx, snap.InputSchemaID, cmd.Payload()); err != nil {
+		// F07: If a concurrent request committed this scoped key before schema evolution/check,
+		// resolve as authorized replay (200) or conflict (409) per Decision E without disclosing inaccessible records.
+		if out, resolved, rErr := s.recheckConcurrentReplay(ctx, cmd); resolved {
+			return out, rErr
+		}
 		return application.AdmissionOutcome{}, err
 	}
 
@@ -211,6 +226,18 @@ func (s *AdmissionService) resolveExistingReplay(
 	}, nil
 }
 
+func (s *AdmissionService) recheckConcurrentReplay(
+	ctx context.Context,
+	cmd application.AdmissionCommand,
+) (application.AdmissionOutcome, bool, error) {
+	rec, found, err := s.store.LookupIdempotency(ctx, cmd.Scope())
+	if err != nil || !found {
+		return application.AdmissionOutcome{}, false, nil
+	}
+	out, rErr := s.resolveExistingReplay(ctx, cmd, rec)
+	return out, true, rErr
+}
+
 func (s *AdmissionService) reconcileAmbiguousAdmission(
 	ctx context.Context,
 	cmd application.AdmissionCommand,
@@ -224,14 +251,34 @@ func (s *AdmissionService) reconcileAmbiguousAdmission(
 		// Commit outcome cannot be confirmed; NEVER return 202.
 		return application.AdmissionOutcome{}, s.wrapRetryAfter(application.ErrAmbiguousCommit)
 	}
-	if res.Created {
-		// Durability confirmed by durable idempotency + job row matching our jobID and fingerprint.
+	// F06: Always enforce current authorization before disclosing any reconciled record.
+	if err := s.authorizer.AuthorizeReplay(ctx, cmd.Principal(), application.ResourceOwnership{
+		Owner:    res.Record.Owner,
+		Pipeline: res.Record.Pipeline,
+	}); err != nil {
+		return application.AdmissionOutcome{}, err
+	}
+	if res.Record.Fingerprint != cmd.Fingerprint() {
+		return application.AdmissionOutcome{}, application.ErrIdempotencyConflict
+	}
+	// F06: Preserve PR03 Created snapshot invariants! If the newly created job has already
+	// advanced past ACCEPTED (e.g. claimed into PROCESSING) before reconciliation read it back,
+	// NEVER fabricate an ACCEPTED snapshot or emit a malformed Created response — return
+	// AdmissionStatusReplayed (HTTP 200) with the truthful current snapshot.
+	if res.Created &&
+		res.Record.Job.Status == domain.JobStateAccepted &&
+		res.Record.Job.ProcessingAttempts == 0 &&
+		res.Record.Job.PublicationAttempts == 0 &&
+		res.Record.Job.FailureCode == nil {
 		return application.AdmissionOutcome{
 			Status: application.AdmissionStatusCreated,
 			Job:    res.Record.Job,
 		}, nil
 	}
-	return s.resolveExistingReplay(ctx, cmd, res.Record)
+	return application.AdmissionOutcome{
+		Status: application.AdmissionStatusReplayed,
+		Job:    res.Record.Job,
+	}, nil
 }
 
 func (s *AdmissionService) wrapRetryAfter(err error) error {

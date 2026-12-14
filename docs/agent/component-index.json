@@ -277,7 +277,8 @@
         "internal/application/execution/worker.go"
       ],
       "test_paths": [
-        "internal/application/execution/execution_test.go"
+        "internal/application/execution/execution_test.go",
+        "internal/application/execution/worker_admission_test.go"
       ],
       "symbols": [
         "AdmissionService",
@@ -309,7 +310,9 @@
       ],
       "test_paths": [
         "internal/adapter/outbound/postgres/config_test.go",
-        "internal/adapter/outbound/postgres/integration_test.go"
+        "internal/adapter/outbound/postgres/destructive_guard_test.go",
+        "internal/adapter/outbound/postgres/integration_test.go",
+        "internal/adapter/outbound/postgres/fix_integration_test.go"
       ],
       "symbols": [
         "Store",

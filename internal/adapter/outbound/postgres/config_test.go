@@ -38,6 +38,13 @@ func TestPostgresConfigValidation(t *testing.T) {
 		{"empty_dsn", func(c *postgres.Config) { c.DSN = "" }},
 		{"non_pg_scheme", func(c *postgres.Config) { c.DSN = "mysql://u:p@localhost/db" }},
 		{"tls_required_with_disable", func(c *postgres.Config) { c.DSN = "postgres://u:p@localhost/db?sslmode=disable" }},
+		{"f04_tls_required_rejects_require", func(c *postgres.Config) { c.DSN = "postgres://u:p@db.internal:5432/db?sslmode=require" }},
+		{"f04_tls_required_rejects_verify_ca", func(c *postgres.Config) { c.DSN = "postgres://u:p@db.internal:5432/db?sslmode=verify-ca" }},
+		{"f04_tls_required_rejects_prefer", func(c *postgres.Config) { c.DSN = "postgres://u:p@db.internal:5432/db?sslmode=prefer" }},
+		{"f04_tls_required_rejects_duplicate_sslmode", func(c *postgres.Config) {
+			c.DSN = "postgres://u:p@db.internal:5432/db?sslmode=verify-full&sslmode=disable"
+		}},
+		{"f04_tls_required_rejects_missing_sslmode", func(c *postgres.Config) { c.DSN = "postgres://u:p@db.internal:5432/db" }},
 		{"both_tls_and_insecure", func(c *postgres.Config) { c.RequireTLS = true; c.AllowInsecureTestMode = true }},
 		{"insecure_without_flag", func(c *postgres.Config) { c.RequireTLS = false; c.AllowInsecureTestMode = false }},
 		{"zero_max_conns", func(c *postgres.Config) { c.MaxConns = 0 }},
@@ -60,11 +67,14 @@ func TestGrantRuntimeRoleSQLLeastPrivilege(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GrantRuntimeRoleSQL failed: %v", err)
 	}
-	// Least-privilege assertions: no DDL, no DELETE, no TRUNCATE, no UPDATE on immutable tables.
+	// Least-privilege assertions (F05-A): no DDL, no DELETE, no TRUNCATE, no UPDATE on
+	// publications or immutable tables, and no broad table-level UPDATE on jobs.
 	forbidden := []string{
 		"DELETE",
 		"TRUNCATE",
 		"GRANT CREATE",
+		"UPDATE ON eventworks.publications",
+		"UPDATE ON eventworks.jobs",
 		"UPDATE ON eventworks.results",
 		"UPDATE ON eventworks.job_history",
 		"UPDATE ON eventworks.idempotency_keys",

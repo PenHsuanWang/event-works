@@ -18,15 +18,29 @@ func TestDurableRuntimeConfigValidationAndRedaction(t *testing.T) {
 		t.Fatalf("PostgresConfig.String leaked DSN secret: %s", cfg.Postgres.String())
 	}
 
-	// Reject insecure DSN when RequireTLS is true.
-	badTLS := cfg
-	badTLS.Postgres.DSN = "postgres://ew_runtime:pass@127.0.0.1:5432/eventworks?sslmode=disable"
-	if err := badTLS.Validate(); err == nil {
-		t.Fatal("expected RequireTLS=true to reject sslmode=disable")
+	// F04: Governed connections (RequireTLS=true) MUST reject disable, require, verify-ca, and duplicate sslmode.
+	for _, tc := range []struct {
+		name string
+		dsn  string
+	}{
+		{"sslmode_disable", "postgres://ew_runtime:pass@127.0.0.1:5432/eventworks?sslmode=disable"},
+		{"sslmode_require", "postgres://ew_runtime:pass@db.example.internal:5432/eventworks?sslmode=require"},
+		{"sslmode_verify_ca", "postgres://ew_runtime:pass@db.example.internal:5432/eventworks?sslmode=verify-ca"},
+		{"sslmode_missing", "postgres://ew_runtime:pass@db.example.internal:5432/eventworks"},
+		{"sslmode_duplicate", "postgres://ew_runtime:pass@db.example.internal:5432/eventworks?sslmode=verify-full&sslmode=disable"},
+	} {
+		t.Run("f04_governed_rejects_"+tc.name, func(t *testing.T) {
+			badTLS := cfg
+			badTLS.Postgres.DSN = tc.dsn
+			if err := badTLS.Validate(); err == nil {
+				t.Fatalf("expected RequireTLS=true to reject %s", tc.name)
+			}
+		})
 	}
 
 	// Reject RequireTLS=false without explicit AllowInsecureTestMode.
-	noFlag := badTLS
+	noFlag := cfg
+	noFlag.Postgres.DSN = "postgres://ew_runtime:pass@127.0.0.1:5432/eventworks?sslmode=disable"
 	noFlag.Postgres.RequireTLS = false
 	if err := noFlag.Validate(); err == nil {
 		t.Fatal("expected RequireTLS=false without AllowInsecureTestMode to be rejected")

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PenHsuanWang/event-works/internal/adapter/inbound/authjwt"
@@ -38,6 +39,7 @@ type pgEnv struct {
 	migratorDSN string
 	runtimeDSN  string
 	runtimeRole string
+	expectedDB  string
 }
 
 func requireRealPostgres(t *testing.T) pgEnv {
@@ -51,7 +53,12 @@ func requireRealPostgres(t *testing.T) pgEnv {
 	if mig == "" || run == "" {
 		t.Skip("real PostgreSQL integration test requires EVENTWORKS_TEST_PG_MIGRATOR_DSN and EVENTWORKS_TEST_PG_RUNTIME_DSN")
 	}
-	return pgEnv{migratorDSN: mig, runtimeDSN: run, runtimeRole: role}
+	// F05-B: Refuse destructive test execution without explicit opt-in and disposable *_test DB identity.
+	dbName, err := validateDestructiveTestEnv(os.Getenv(destructiveOptInEnv), mig, run)
+	if err != nil {
+		t.Fatalf("F05-B destructive test safety gate blocked execution: %v", err)
+	}
+	return pgEnv{migratorDSN: mig, runtimeDSN: run, runtimeRole: role, expectedDB: dbName}
 }
 
 func testPGConfig(dsn string) postgres.Config {
@@ -81,6 +88,26 @@ func resetAndMigrate(t *testing.T, env pgEnv) (*pgxpool.Pool, *postgres.Store) {
 		t.Fatalf("open migrator pool: %v", err)
 	}
 	t.Cleanup(migPool.Close)
+
+	// F05-B: Verify live database identity AND explicit PostgreSQL isolation marker
+	// BEFORE executing any destructive DROP SCHEMA statement.
+	var actualDB string
+	var dbComment *string
+	if err := migPool.QueryRow(ctx, `
+		SELECT current_database(), shobj_description(oid, 'pg_database')
+		FROM pg_database
+		WHERE datname = current_database()`,
+	).Scan(&actualDB, &dbComment); err != nil {
+		t.Fatalf("F05-B verify disposable test database marker: %v", err)
+	}
+	if actualDB != env.expectedDB || dbComment == nil || *dbComment != disposableDBCommentTag {
+		gotComment := "<nil>"
+		if dbComment != nil {
+			gotComment = *dbComment
+		}
+		t.Fatalf("F05-B refused destructive reset: db=%q (want %q), comment=%q (want %q)",
+			actualDB, env.expectedDB, gotComment, disposableDBCommentTag)
+	}
 
 	if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
 		t.Fatalf("drop eventworks schema: %v", err)
@@ -272,7 +299,42 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		t.Fatalf("cleanup future version: %v", err)
 	}
 
-	// 5. Least-privilege ew_runtime checks (cannot DDL, DROP, DELETE, or UPDATE immutable tables).
+	// 5. F05-A: Least-privilege ew_runtime checks against LIVE rows verifying PostgreSQL
+	// specifically rejects with SQLSTATE 42501 (insufficient_privilege).
+	rev1 := makeTransformSnapshot(t, "default-transform", "1", 3, 120*time.Second)
+	if err := store.PutRevision(ctx, rev1); err != nil {
+		t.Fatalf("seed rev1 via runtime role: %v", err)
+	}
+	if err := store.SetActivation(ctx, application.PipelineActivation{
+		Pipeline: rev1.Pipeline, ActiveRevision: rev1.Revision, Enabled: true,
+	}); err != nil {
+		t.Fatalf("seed activation via runtime role: %v", err)
+	}
+	authz := makeTestAuthorizer(t)
+	compiler := schema.NewCompiler(schema.DefaultValidatorOptions())
+	admitSvc, _ := execution.NewAdmissionService(authz, store, store, compiler, execution.AdmissionLimits{
+		MaxActiveJobs: 100, MaxLogicalBytes: 512 << 20,
+	})
+	alice := makePrincipal(t, "alice", "submitter")
+	seedBody := []byte(`{"entity_id":"priv-01","value":10}`)
+	seedKey, _ := application.ParseIdempotencyKey("priv-seed-key")
+	seedCmd, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, seedKey, application.ComputeBodyFingerprint(seedBody), seedBody, nil, "")
+	seedOut, err := admitSvc.Admit(ctx, seedCmd)
+	if err != nil {
+		t.Fatalf("seed job for F05-A: %v", err)
+	}
+	regSeed, _ := application.NewProcessorRegistry([]application.ProcessorRegistration{{Key: rev1.Processor, Processor: transform.New()}})
+	wpSeed, _ := execution.NewWorkerPool(execution.WorkerPoolConfig{
+		WorkerOwner: "w-priv", WorkerSlots: 1, ClaimBatchSize: 1,
+		PollInterval: 20 * time.Millisecond, AttemptTimeout: 5 * time.Second,
+		LeaseDuration: 30 * time.Second, RenewalInterval: 5 * time.Second,
+		RetryBaseDelay: 10 * time.Millisecond, RetryMaxDelay: 50 * time.Millisecond,
+		MaxLogicalBytes: 512 << 20,
+	}, store, store, regSeed, compiler)
+	if n, err := wpSeed.ProcessOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("seed T4 for F05-A = (%d, %v)", n, err)
+	}
+
 	rtPool, err := postgres.OpenPool(ctx, testPGConfig(env.runtimeDSN))
 	if err != nil {
 		t.Fatalf("open runtime raw pool: %v", err)
@@ -287,17 +349,31 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		{"ddl_drop_table", `DROP TABLE eventworks.jobs`},
 		{"delete_jobs", `DELETE FROM eventworks.jobs`},
 		{"delete_history", `DELETE FROM eventworks.job_history`},
+		{"delete_publications", `DELETE FROM eventworks.publications`},
+		{"update_publications_topic", `UPDATE eventworks.publications SET topic = 'evil.topic'`},
+		{"update_publications_value_bytes", `UPDATE eventworks.publications SET value_bytes = '{}'::bytea`},
+		{"update_publications_partition_key", `UPDATE eventworks.publications SET partition_key = 'evil'::bytea`},
+		{"update_publications_state_ack", `UPDATE eventworks.publications SET state = 'ACKED'`},
+		{"update_jobs_immutable_owner", `UPDATE eventworks.jobs SET principal_subject = 'attacker'`},
+		{"update_jobs_immutable_input", `UPDATE eventworks.jobs SET input_bytes = '{}'::bytea`},
+		{"update_jobs_immutable_revision", `UPDATE eventworks.jobs SET pipeline_revision = '999'`},
+		{"update_jobs_immutable_id", `UPDATE eventworks.jobs SET id = 'hijacked'`},
+		{"update_jobs_immutable_correlation", `UPDATE eventworks.jobs SET correlation_id = 'hijacked'`},
 		{"update_immutable_results", `UPDATE eventworks.results SET data_bytes = '{}'::bytea`},
 		{"update_append_only_history", `UPDATE eventworks.job_history SET reason = 'tampered'`},
 		{"update_immutable_revisions", `UPDATE eventworks.pipeline_revisions SET topic = 'evil'`},
+		{"update_immutable_idempotency", `UPDATE eventworks.idempotency_keys SET job_id = 'hijacked'`},
 	}
 	for _, tc := range forbiddenSQL {
 		t.Run("runtime_forbidden_"+tc.name, func(t *testing.T) {
-			if _, err := rtPool.Exec(ctx, tc.sql); err == nil {
-				t.Fatalf("least-privilege runtime role was unexpectedly allowed to run %s", tc.name)
+			_, execErr := rtPool.Exec(ctx, tc.sql)
+			var pgErr *pgconn.PgError
+			if !errors.As(execErr, &pgErr) || pgErr.Code != "42501" {
+				t.Fatalf("least-privilege %s: err = %v, want PostgreSQL SQLSTATE 42501 (insufficient_privilege)", tc.name, execErr)
 			}
 		})
 	}
+	_ = seedOut
 
 	// 6. Statement timeout enforcement & unreachable DB redaction.
 	shortCfg := testPGConfig(env.runtimeDSN)

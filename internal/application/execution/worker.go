@@ -311,6 +311,15 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 	}
 	pInput, err := application.NewProcessInputContext(attemptCtx, claim.JobID, ref, claim.Payload, claim.Metadata)
 	if err != nil {
+		if leaseLost.Load() {
+			return application.ErrStaleLease
+		}
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return w.recordFailure(ctx, claim, true, "ATTEMPT_TIMEOUT", "attempt timed out during input preparation")
+		}
 		return w.recordFailure(ctx, claim, false, "INVALID_INPUT", "invalid stored job payload")
 	}
 
@@ -329,8 +338,13 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 		retryable, code, reason := classifyProcessingError(procErr)
 		return w.recordFailure(ctx, claim, retryable, code, reason)
 	}
+	// F01: Reject attempt if timeout or cooperative cancellation fired before/as processor returned.
+	if err := checkAttemptValid(ctx, attemptCtx, &leaseLost); err != nil {
+		return w.handleAttemptInterruption(ctx, claim, err)
+	}
 
-	// Step 6: Validate output size, pinned output JSON Schema, partition key, and canonical event envelope.
+	// Step 6: Validate output size, pinned output JSON Schema, partition key, and canonical event envelope
+	// strictly under attemptCtx, separating timeout/cancellation from permanent output defects (F01).
 	outBytes := res.Data()
 	if int64(len(outBytes)) > snap.MaxResultBytes {
 		return w.recordFailure(ctx, claim, false, "OUTPUT_TOO_LARGE", "processor output exceeds max_result_bytes")
@@ -340,10 +354,16 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 		return w.recordFailure(ctx, claim, false, "SCHEMA_COMPILE_ERROR", "failed to compile pinned output schema")
 	}
 	if err := validator.ValidatePayload(attemptCtx, snap.OutputSchemaID, outBytes); err != nil {
+		if interruptErr := classifyAttemptContextError(ctx, attemptCtx, &leaseLost, err); interruptErr != nil {
+			return w.handleAttemptInterruption(ctx, claim, interruptErr)
+		}
 		return w.recordFailure(ctx, claim, false, "OUTPUT_SCHEMA_VIOLATION", "processor output violated pinned output schema")
 	}
 	partKey, err := ExtractPartitionKey(attemptCtx, outBytes, snap.KeyField)
 	if err != nil {
+		if interruptErr := classifyAttemptContextError(ctx, attemptCtx, &leaseLost, err); interruptErr != nil {
+			return w.handleAttemptInterruption(ctx, claim, interruptErr)
+		}
 		return w.recordFailure(ctx, claim, false, "INVALID_PARTITION_KEY", "missing or invalid output partition key")
 	}
 	eventID, err := w.eventIDFn()
@@ -352,17 +372,21 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 	}
 	eventBytes, err := BuildCanonicalEventEnvelope(attemptCtx, eventID, snap, claim.JobID, claim.CorrelationID, outBytes, claim.DBNow)
 	if err != nil {
+		if interruptErr := classifyAttemptContextError(ctx, attemptCtx, &leaseLost, err); interruptErr != nil {
+			return w.handleAttemptInterruption(ctx, claim, interruptErr)
+		}
 		if errors.Is(err, application.ErrPayloadTooLarge) {
 			return w.recordFailure(ctx, claim, false, "EVENT_TOO_LARGE", "canonical event exceeds max_event_value_bytes")
 		}
 		return w.recordFailure(ctx, claim, false, "EVENT_BUILD_FAILED", "failed to construct canonical event envelope")
 	}
 
-	if leaseLost.Load() {
-		return application.ErrStaleLease
+	// F01: Explicit pre-T4 ownership, timeout, and cancellation gate — never persist an invalid attempt.
+	if err := checkAttemptValid(ctx, attemptCtx, &leaseLost); err != nil {
+		return w.handleAttemptInterruption(ctx, claim, err)
 	}
 
-	// Step 7: Atomic T4 commit (result + PENDING outbox + PUBLISH_PENDING + PROCESSED milestone + capacity).
+	// Step 7: Atomic T4 commit under attempt-bounded context (F01) with exact reconciliation (F06).
 	commit := application.ResultAndOutboxCommit{
 		JobID:                  claim.JobID,
 		LeaseOwner:             claim.LeaseOwner,
@@ -380,15 +404,69 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 		MaxLogicalBytes:        w.cfg.MaxLogicalBytes,
 	}
 
-	t4Err := w.store.CommitResultAndOutbox(ctx, commit)
+	t4Err := w.store.CommitResultAndOutbox(attemptCtx, commit)
 	if errors.Is(t4Err, application.ErrAmbiguousCommit) {
-		committed, recErr := w.store.ReconcileResultCommit(context.Background(), claim.JobID)
-		if recErr == nil && committed {
-			return nil
+		recCtx, recCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer recCancel()
+		rec, recErr := w.store.ReconcileResultCommit(recCtx, claim.JobID, eventID, outBytes)
+		if recErr != nil {
+			return t4Err
 		}
-		return t4Err
+		switch rec.Status {
+		case application.ResultReconcileConfirmedSameAttempt:
+			return nil
+		case application.ResultReconcileCommittedByOtherAttempt:
+			// Another valid attempt committed; never generate a replacement event or apply stale T5.
+			return application.ErrStaleLease
+		default:
+			// Unresolved ambiguous outcome: never apply stale T5 failure mutation.
+			return t4Err
+		}
 	}
 	return t4Err
+}
+
+func checkAttemptValid(parentCtx, attemptCtx context.Context, leaseLost *atomic.Bool) error {
+	if leaseLost.Load() {
+		return application.ErrStaleLease
+	}
+	if err := attemptCtx.Err(); err != nil {
+		if parentCtx.Err() != nil {
+			return parentCtx.Err()
+		}
+		return err
+	}
+	return nil
+}
+
+func classifyAttemptContextError(parentCtx, attemptCtx context.Context, leaseLost *atomic.Bool, opErr error) error {
+	if leaseLost.Load() {
+		return application.ErrStaleLease
+	}
+	if errors.Is(opErr, context.Canceled) && parentCtx.Err() != nil {
+		return parentCtx.Err()
+	}
+	if errors.Is(opErr, context.DeadlineExceeded) || errors.Is(attemptCtx.Err(), context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	if errors.Is(opErr, context.Canceled) && attemptCtx.Err() != nil {
+		return attemptCtx.Err()
+	}
+	return nil
+}
+
+func (w *WorkerPool) handleAttemptInterruption(parentCtx context.Context, claim application.JobClaim, err error) error {
+	if errors.Is(err, application.ErrStaleLease) {
+		return application.ErrStaleLease
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return w.recordFailure(parentCtx, claim, true, "ATTEMPT_TIMEOUT", "attempt deadline exceeded before T4 commit")
+	}
+	if parentCtx.Err() != nil {
+		// Cooperative shutdown: never classify as permanent failure.
+		return parentCtx.Err()
+	}
+	return err
 }
 
 func (w *WorkerPool) recordFailure(ctx context.Context, claim application.JobClaim, retryable bool, code, reason string) error {

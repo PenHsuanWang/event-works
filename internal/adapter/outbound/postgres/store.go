@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -58,15 +59,29 @@ func (c Config) Validate() error {
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
 		return fmt.Errorf("postgres DSN must be a valid postgres:// URI: %w", application.ErrInvalidConfig)
 	}
-	sslMode := strings.ToLower(strings.TrimSpace(u.Query().Get("sslmode")))
+	sslVals := u.Query()["sslmode"]
+	if len(sslVals) > 1 {
+		return fmt.Errorf("postgres DSN contains ambiguous duplicate sslmode parameters: %w", application.ErrInvalidConfig)
+	}
+	sslMode := ""
+	if len(sslVals) == 1 {
+		sslMode = strings.ToLower(strings.TrimSpace(sslVals[0]))
+	}
 	if c.RequireTLS {
-		switch sslMode {
-		case "require", "verify-ca", "verify-full":
-		default:
-			return fmt.Errorf("postgres RequireTLS demands sslmode=require|verify-ca|verify-full: %w", application.ErrInvalidConfig)
+		// F04: Governed connections require full certificate and hostname verification.
+		if sslMode != "verify-full" {
+			return fmt.Errorf("postgres RequireTLS demands sslmode=verify-full: %w", application.ErrInvalidConfig)
 		}
 	} else if !c.AllowInsecureTestMode {
 		return fmt.Errorf("postgres insecure mode requires explicit AllowInsecureTestMode: %w", application.ErrInvalidConfig)
+	}
+	// F04: Validate the actual parsed pgx connection & fallback TLS configuration.
+	poolCfg, err := pgxpool.ParseConfig(c.DSN)
+	if err != nil {
+		return fmt.Errorf("parse postgres connection configuration: %w", application.ErrInvalidConfig)
+	}
+	if err := validateParsedPgxTLS(poolCfg, c.RequireTLS); err != nil {
+		return err
 	}
 	if c.MaxConns < 1 || c.MaxConns > 100 {
 		return fmt.Errorf("postgres MaxConns out of bounds: %w", application.ErrInvalidConfig)
@@ -116,6 +131,7 @@ type Store struct {
 	opTimeout             time.Duration
 	expectedSchemaVersion int
 	hooks                 *FaultHooks
+	capacityDrifted       atomic.Bool
 }
 
 // OpenPool validates cfg and opens a bounded pgxpool.Pool without asserting
@@ -128,6 +144,9 @@ func OpenPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	if err != nil {
 		// Never echo raw DSN containing credentials in error messages.
 		return nil, fmt.Errorf("parse postgres connection configuration: %w", application.ErrInvalidConfig)
+	}
+	if err := validateParsedPgxTLS(poolCfg, cfg.RequireTLS); err != nil {
+		return nil, err
 	}
 	poolCfg.MaxConns = cfg.MaxConns
 	poolCfg.MinConns = cfg.MinConns
@@ -175,7 +194,20 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
+	// F03: Bounded startup reconciliation gate — fail closed if persisted capacity
+	// accounting does not match authoritative stored BYTEA rows at startup.
+	if _, err := s.ReconcileCapacity(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+// CapacityDrifted reports whether this Store instance currently holds a fail-closed
+// drift latch from a failed ReconcileCapacity check. Clearing the latch requires
+// authorized out-of-band repair followed by a passing ReconcileCapacity call.
+func (s *Store) CapacityDrifted() bool {
+	return s != nil && s.capacityDrifted.Load()
 }
 
 // SetFaultHooks installs optional test-only fault injection hooks.
@@ -217,7 +249,9 @@ func (s *Store) runInTx(ctx context.Context, fn func(ctx context.Context, tx pgx
 		}
 		err = fn(opCtx, tx)
 		if err != nil {
-			_ = tx.Rollback(context.Background())
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), time.Second)
+			_ = tx.Rollback(rbCtx)
+			rbCancel()
 			cancel()
 			if isRetryablePgError(err) && attempt+1 < maxTxRetries {
 				lastErr = err
@@ -231,13 +265,40 @@ func (s *Store) runInTx(ctx context.Context, fn func(ctx context.Context, tx pgx
 				lastErr = err
 				continue
 			}
-			// Commit error may have ambiguous outcome on the server; classify explicitly.
+			// Section 11: Distinguish confirmed server rollback (*pgconn.PgError) from
+			// genuinely uncertain transport/timeout commit outcomes.
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				return mapPgError(err)
+			}
 			return fmt.Errorf("commit transaction (%s): %w", sanitizePgError(err), application.ErrAmbiguousCommit)
 		}
 		cancel()
 		return nil
 	}
 	return mapPgError(lastErr)
+}
+
+func validateParsedPgxTLS(poolCfg *pgxpool.Config, requireTLS bool) error {
+	if poolCfg == nil || poolCfg.ConnConfig == nil {
+		return fmt.Errorf("parsed pgx config is nil: %w", application.ErrInvalidConfig)
+	}
+	if !requireTLS {
+		return nil
+	}
+	if poolCfg.ConnConfig.TLSConfig == nil ||
+		poolCfg.ConnConfig.TLSConfig.InsecureSkipVerify ||
+		strings.TrimSpace(poolCfg.ConnConfig.TLSConfig.ServerName) == "" {
+		return fmt.Errorf("parsed pgx primary TLS config does not enforce verify-full certificate and hostname checks: %w", application.ErrInvalidConfig)
+	}
+	for i, fb := range poolCfg.ConnConfig.Fallbacks {
+		if fb == nil || fb.TLSConfig == nil ||
+			fb.TLSConfig.InsecureSkipVerify ||
+			strings.TrimSpace(fb.TLSConfig.ServerName) == "" {
+			return fmt.Errorf("parsed pgx fallback[%d] TLS config weakens verify-full trust policy: %w", i, application.ErrInvalidConfig)
+		}
+	}
+	return nil
 }
 
 func isRetryablePgError(err error) bool {
@@ -279,6 +340,7 @@ func mapPgError(err error) error {
 		errors.Is(err, application.ErrUnauthenticated) ||
 		errors.Is(err, application.ErrIdempotencyConflict) ||
 		errors.Is(err, application.ErrInvalidState) ||
+		errors.Is(err, application.ErrPayloadTooLarge) ||
 		errors.Is(err, application.ErrCapacityExceeded) ||
 		errors.Is(err, application.ErrPipelineDisabled) ||
 		errors.Is(err, application.ErrRevisionConflict) ||

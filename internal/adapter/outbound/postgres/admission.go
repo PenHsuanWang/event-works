@@ -135,6 +135,10 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 	var raceWinner bool
 
 	err = s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// Section 11: Reset attempt-local results on every retry attempt.
+		result = application.AdmitJobResult{}
+		raceWinner = false
+
 		// Global Lock #1: serialize capacity guard before any job/idempotency writes.
 		var activeJobs, actualBytes, reservedBytes int64
 		if err := tx.QueryRow(ctx, `
@@ -146,7 +150,8 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 			return err
 		}
 
-		// Recheck scoped idempotency inside the serialized transaction.
+		// Recheck scoped idempotency inside the serialized transaction so existing
+		// authorized replays remain resolvable even when new admission is paused (F03).
 		existing, found, err := lookupIdempotencyQuery(ctx, tx, req.Scope)
 		if err != nil {
 			return err
@@ -154,6 +159,11 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 		if found {
 			result = application.AdmitJobResult{Created: false, Record: existing}
 			return nil
+		}
+
+		// F03: Fail-closed admission gate when capacity drift has been detected.
+		if s.capacityDrifted.Load() {
+			return application.ErrCapacityDrift
 		}
 
 		// Global Lock #2: verify pipeline remains enabled at the validated revision & digest.
