@@ -1,6 +1,6 @@
 # EW-PR03 — REST API & Contract
 
-Status: planned candidate, not implemented. Use latest intended master only after prerequisites/owner decisions. Branch `feature/ew-pr03-rest-api`. No permission to push, merge, tag or deploy inferred from this packet.
+Status: implemented candidate on `feature/ew-pr03-rest-api` based on verified merged EW-PR02 master `23311be5ecabea284d3250af2af3ac7fc9015e90` (PR #6 merged, PR CI `49165979449` & master CI `49166156340` passed). Owner approved Decisions D, E, F, and G plus `golang-jwt/jwt/v5@v5.4.0` and `santhosh-tekuri/jsonschema/v6@v6.0.3` and recorded a non-production Q-F01 development exception. Live business routes remain off (`POST /api/v1/jobs` returns 404); ready for independent code review. No PR/merge/tag implied by this packet.
 
 ## Preconditions
 PR02 accepted; D-02/03/04 reviewed. Verify current git status and base; preserve local/ignored files. Read root AGENTS and task router; record blockers before changing code.

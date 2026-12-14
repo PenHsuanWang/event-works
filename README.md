@@ -33,9 +33,9 @@ The table is a navigation summary, not release certification. Implemented means 
 | Go HTTP runtime, health/readiness, environment bind address, JSON logs, signal handling and HTTP shutdown | Implemented | PR01 |
 | Make build/test tooling, basic GitHub Actions CI, documentation checker | Available | PR01 / DOC01 |
 | Non-root Docker image definition and loopback-only Compose | Configured; runtime qualification pending | PR01 |
-| Domain invariants, versioned processor registry, reference pass-through and transform | Implemented (PR02 candidate; pure Go, not wired to HTTP) | PR02 |
-| Architecture import/conformance tests | Implemented for core/processors (PR02); extend for adapters in PR03–05 | PR02–05 |
-| Authenticated REST, authorization, strict JSON and schema validation | Planned | PR03–04 |
+| Domain invariants, versioned processor registry, reference pass-through and transform | Implemented (merged PR #6; pure Go, not wired to HTTP) | PR02 |
+| Architecture import/conformance tests | Implemented for core, processors, and PR03 adapters; extend for DB/Kafka in PR04–05 | PR02–05 |
+| Authenticated REST, authorization, strict JSON and schema validation | Implemented in isolation (PR03 candidate; live route OFF, `POST /api/v1/jobs` 404) | PR03–04 |
 | Durable job admission, scoped idempotency, PostgreSQL, worker leases/fencing and processing retries | Planned | PR04 |
 | Atomic result/outbox storage | Planned; proposed sequencing | PR04 |
 | Kafka producer, immutable event, ACK receipt, publication retry and recovery | Planned | PR05 |
@@ -257,15 +257,18 @@ Current major paths (not an exhaustive tree):
 
 ```text
 cmd/eventworks/main.go             Process entry, signals, exit
-internal/bootstrap/                HTTP lifecycle / composition & registry tests
-internal/config/config.go          Typed environment config
-internal/adapter/inbound/httpapi/  Health and readiness handler/tests
+internal/bootstrap/                HTTP lifecycle / composition, registry & PR03 tests
+internal/config/                   Typed environment config & PR03 admission/JWT limits
+internal/adapter/inbound/httpapi/  Health/readiness router & isolated PR03 admission handler
+internal/adapter/inbound/authjwt/  JWT Bearer verifier & bounded HTTPS JWKS adapter
+internal/adapter/outbound/schema/  Local-only JSON Schema Draft 2020-12 adapter
 internal/domain/                   Pure identities, errors, job/publication state machine
-internal/application/              Processor port, JSON object contract, immutable registry
+internal/application/              Processor/auth/authz/schema/admission ports & registry
 internal/processor/passthrough/    Reference pass-through processor and tests
 internal/processor/transform/      Reference transform processor and tests
 internal/archtest/                 Executable ADR-009 dependency conformance tests
-api/openapi.yaml                   Active HTTP contract
+schemas/                           Approved synthetic reference JSON Schemas (Draft 2020-12)
+api/openapi.yaml                   Active HTTP contract (health only)
 tools/doccheck/                    Documentation checker/tests
 docs/                              Canonical engineering knowledge
 .github/workflows/                 Basic CI and manual qualification

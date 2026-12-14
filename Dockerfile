@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM golang:1.27.5-bookworm AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -o /out/eventworks ./cmd/eventworks
