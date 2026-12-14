@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_baseline": "468765600d78b201a5f1255ce44cd0810fd6e51c",
-  "note": "EW-PR04 candidate on feature/ew-pr04-durable-runtime based on merged EW-PR03 master 468765600d78b201a5f1255ce44cd0810fd6e51c. Closes R01/R02 and adds reviewed PostgreSQL migrations, PostgreSQL 16+ outbound adapter, immutable pipeline snapshots, durable T1-T5/T9 services, canonical event builder, and bounded worker pool. Live HTTP runtime remains health-only (POST /api/v1/jobs returns 404); production workers and Kafka relay remain disabled/deferred to PR05.",
+  "source_baseline": "1987892eb2379bdb5bc178951dacb28183470bcf",
+  "note": "EW-PR05 candidate on feature/ew-pr05-kafka-outbox based on merged EW-PR04 master 1987892eb2379bdb5bc178951dacb28183470bcf. Adds producer-only franz-go v1.22.4 Kafka outbound adapter, PostgreSQL migration 0003 and T6-T9 publication lifecycle with column-scoped grants, bounded publication relay pool and authorized publication requeue service, strict JSON EVENTWORKS_CONFIG_FILE and default-off EVENTWORKS_BUSINESS_ENABLED activation, minimal GET /api/v1/jobs/{id}, updated api/openapi.yaml, and real PostgreSQL 16.13 + Apache Kafka 3.9.0 Q-05A-D and SIGKILL qualification tests. Default Foundation runtime remains health-only (POST/GET /api/v1/jobs* return 404).",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -23,12 +23,14 @@
       "id": "CMP-BOOT",
       "status": "implemented",
       "actual_paths": [
-        "internal/bootstrap/server.go"
+        "internal/bootstrap/server.go",
+        "internal/bootstrap/business.go"
       ],
       "test_paths": [
         "internal/bootstrap/server_test.go",
         "internal/bootstrap/processor_registry_test.go",
-        "internal/bootstrap/admission_composition_test.go"
+        "internal/bootstrap/admission_composition_test.go",
+        "internal/bootstrap/pr05_e2e_integration_test.go"
       ],
       "symbols": [
         "Run",
@@ -36,7 +38,10 @@
         "TestShutdown",
         "TestBootstrapProcessorCompositionAndExtension",
         "TestBootstrapProcessorPortSubstitution",
-        "TestBootstrapPR03CompositionReplayAndSchemaEvolution"
+        "TestBootstrapPR03CompositionReplayAndSchemaEvolution",
+        "TestPR05RealKafkaQ05AAndQ05B",
+        "TestPR05RealSubprocessKillACKBeforeT7",
+        "TestPR05FullEndToEndHTTPAndDefaultOffActivation"
       ],
       "target_paths": [],
       "contract": "docs/agent/code-navigation.md",
@@ -50,12 +55,16 @@
       "actual_paths": [
         "internal/config/config.go",
         "internal/config/rest.go",
-        "internal/config/runtime.go"
+        "internal/config/runtime.go",
+        "internal/config/kafka.go",
+        "internal/config/strictjson.go",
+        "internal/config/business.go"
       ],
       "test_paths": [
         "internal/config/config_test.go",
         "internal/config/rest_test.go",
-        "internal/config/runtime_test.go"
+        "internal/config/runtime_test.go",
+        "internal/config/business_test.go"
       ],
       "symbols": [
         "Config",
@@ -67,6 +76,11 @@
         "DefaultPostgresConfig",
         "DurableRuntimeConfig",
         "DefaultDurableRuntimeConfig",
+        "KafkaConfig",
+        "DefaultKafkaConfig",
+        "BusinessConfig",
+        "LoadBusinessConfigFile",
+        "ParseBusinessConfigJSON",
         "TestLoad"
       ],
       "target_paths": [],
@@ -82,6 +96,7 @@
         "internal/adapter/inbound/httpapi/router.go",
         "internal/adapter/inbound/httpapi/dto.go",
         "internal/adapter/inbound/httpapi/admission.go",
+        "internal/adapter/inbound/httpapi/query.go",
         "internal/adapter/inbound/authjwt/jwks.go",
         "internal/adapter/inbound/authjwt/verifier.go",
         "internal/adapter/outbound/schema/validator.go",
@@ -93,15 +108,19 @@
       "test_paths": [
         "internal/adapter/inbound/httpapi/router_test.go",
         "internal/adapter/inbound/httpapi/admission_test.go",
+        "internal/adapter/inbound/httpapi/query_test.go",
         "internal/adapter/inbound/authjwt/verifier_test.go",
         "internal/adapter/outbound/schema/validator_test.go"
       ],
       "symbols": [
         "New",
+        "NewWithBusiness",
         "NewAdmissionHandler",
+        "NewJobQueryHandler",
         "ParseAdmissionEnvelope",
         "authjwt.NewVerifier",
         "authjwt.NewStaticKeySet",
+        "authjwt.NewStaticKeySetFromJWKSJSON",
         "authjwt.NewJWKSKeySet",
         "schema.NewValidator",
         "schema.NewValidatorWithOptions",
@@ -198,7 +217,8 @@
         "internal/application/schema.go",
         "internal/application/admission.go",
         "internal/application/pipeline.go",
-        "internal/application/execution_ports.go"
+        "internal/application/execution_ports.go",
+        "internal/application/publication_ports.go"
       ],
       "test_paths": [
         "internal/application/application_test.go",
@@ -233,7 +253,11 @@
         "AdmissionMode",
         "CanonicalJobStatusURL",
         "AdmissionPort",
-        "JobQueryPort"
+        "JobQueryPort",
+        "EventPublisher",
+        "PublicationRecord",
+        "PublishReceipt",
+        "PublicationStore"
       ],
       "target_paths": [],
       "contract": "docs/architecture/component-design.md",
@@ -302,18 +326,21 @@
       "actual_paths": [
         "migrations/0001_initial.sql",
         "migrations/0002_capacity_integrity_gate.sql",
+        "migrations/0003_publication_runtime.sql",
         "migrations/embed.go",
         "internal/adapter/outbound/postgres/store.go",
         "internal/adapter/outbound/postgres/migrate.go",
         "internal/adapter/outbound/postgres/pipeline.go",
         "internal/adapter/outbound/postgres/admission.go",
-        "internal/adapter/outbound/postgres/execution.go"
+        "internal/adapter/outbound/postgres/execution.go",
+        "internal/adapter/outbound/postgres/publication.go"
       ],
       "test_paths": [
         "internal/adapter/outbound/postgres/config_test.go",
         "internal/adapter/outbound/postgres/destructive_guard_test.go",
         "internal/adapter/outbound/postgres/integration_test.go",
-        "internal/adapter/outbound/postgres/fix_integration_test.go"
+        "internal/adapter/outbound/postgres/fix_integration_test.go",
+        "internal/adapter/outbound/postgres/publication_integration_test.go"
       ],
       "symbols": [
         "Store",
@@ -329,6 +356,13 @@
         "RecordProcessingFailure",
         "ReapExpiredAndExhausted",
         "RequeueProcessing",
+        "ClaimPublications",
+        "RenewPublicationLease",
+        "CommitPublicationReceipt",
+        "ReconcilePublicationReceipt",
+        "RecordPublicationFailure",
+        "ReapExpiredAndExhaustedPublications",
+        "RequeuePublication",
         "ReconcileCapacity"
       ],
       "target_paths": [],
@@ -341,13 +375,23 @@
     },
     {
       "id": "CMP-KAFKA",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/adapter/outbound/kafka"
+      "status": "implemented",
+      "actual_paths": [
+        "internal/adapter/outbound/kafka/config.go",
+        "internal/adapter/outbound/kafka/errors.go",
+        "internal/adapter/outbound/kafka/producer.go"
       ],
+      "test_paths": [
+        "internal/adapter/outbound/kafka/producer_test.go"
+      ],
+      "symbols": [
+        "Config",
+        "Producer",
+        "NewProducer",
+        "Publish",
+        "Close"
+      ],
+      "target_paths": [],
       "contract": "docs/contracts/event.md",
       "requirements": [
         "R-05",
@@ -356,13 +400,24 @@
     },
     {
       "id": "CMP-RELAY",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/application/publication"
+      "status": "implemented",
+      "actual_paths": [
+        "internal/application/publication/retry.go",
+        "internal/application/publication/relay.go",
+        "internal/application/publication/requeue.go"
       ],
+      "test_paths": [
+        "internal/application/publication/relay_test.go"
+      ],
+      "symbols": [
+        "ComputeBackoff",
+        "RelayPoolConfig",
+        "RelayPool",
+        "NewRelayPool",
+        "RequeueService",
+        "NewRequeueService"
+      ],
+      "target_paths": [],
       "contract": "docs/architecture/reliability.md",
       "requirements": [
         "R-05",
