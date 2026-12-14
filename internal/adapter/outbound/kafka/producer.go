@@ -43,6 +43,7 @@ func NewProducer(cfg Config) (*Producer, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	reqTimeout := max(cfg.DeliveryTimeout, time.Second)
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ClientID(cfg.ClientID),
@@ -50,14 +51,14 @@ func NewProducer(cfg Config) (*Producer, error) {
 		kgo.ProducerBatchMaxBytes(int32(cfg.MaxProducerBatchBytes)),
 		kgo.MaxBufferedRecords(cfg.MaxBufferedRecords),
 		kgo.MaxBufferedBytes(cfg.MaxBufferedBytes),
-		kgo.RecordDeliveryTimeout(cfg.DeliveryTimeout),
-		kgo.ProduceRequestTimeout(cfg.DeliveryTimeout),
+		kgo.RecordDeliveryTimeout(reqTimeout),
+		kgo.ProduceRequestTimeout(reqTimeout),
 		kgo.RecordRetries(cfg.RequestRetries),
 		// Decision N: Approved bounded cancellation while keeping idempotent producer enabled.
 		kgo.AllowIdempotentProduceCancellation(),
-		// Keep metadata requests bounded to delivery timeout so broker outages fail promptly.
-		kgo.RequestTimeoutOverhead(cfg.DeliveryTimeout),
-		kgo.DialTimeout(min(cfg.DeliveryTimeout, 5*time.Second)),
+		// Keep metadata requests bounded so broker outages fail promptly.
+		kgo.RequestTimeoutOverhead(reqTimeout),
+		kgo.DialTimeout(min(reqTimeout, 5*time.Second)),
 	}
 	// Note: kgo.AllowAutoTopicCreation() is intentionally NEVER enabled (Decision M).
 

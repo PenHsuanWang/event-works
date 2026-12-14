@@ -214,7 +214,7 @@ func makeTestAuthorizer(t *testing.T) *application.PolicyAuthorizer {
 				AllowedPipelines: []domain.PipelineID{pipe},
 			},
 			"operator": {
-				Capabilities:      []application.Capability{application.CapReadAllJobs, application.CapRetryProcessing},
+				Capabilities:      []application.Capability{application.CapReadAllJobs, application.CapRetryProcessing, application.CapRetryPublication},
 				AllowAllPipelines: true,
 			},
 		},
@@ -272,7 +272,7 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		t.Fatalf("concurrent Migrate failed: %v", e)
 	}
 
-	// 3. Test-only failed migration rollback (0003_bad.sql creates a table then fails).
+	// 3. Test-only failed migration rollback (0004_bad.sql creates a table then fails).
 	m1Raw, err := migrations.FS.ReadFile("0001_initial.sql")
 	if err != nil {
 		t.Fatalf("read 0001_initial.sql: %v", err)
@@ -281,16 +281,21 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read 0002_capacity_integrity_gate.sql: %v", err)
 	}
+	m3Raw, err := migrations.FS.ReadFile("0003_publication_runtime.sql")
+	if err != nil {
+		t.Fatalf("read 0003_publication_runtime.sql: %v", err)
+	}
 	badFS := fstest.MapFS{
 		"0001_initial.sql":                 &fstest.MapFile{Data: m1Raw},
 		"0002_capacity_integrity_gate.sql": &fstest.MapFile{Data: m2Raw},
-		"0003_bad.sql": &fstest.MapFile{Data: []byte(`
+		"0003_publication_runtime.sql":     &fstest.MapFile{Data: m3Raw},
+		"0004_bad.sql": &fstest.MapFile{Data: []byte(`
 			CREATE TABLE eventworks.should_rollback (id INT PRIMARY KEY);
 			SELECT 1 / 0;
 		`)},
 	}
 	if _, err := postgres.Migrate(ctx, migPool, badFS); err == nil {
-		t.Fatal("expected failing migration 0003_bad.sql to fail")
+		t.Fatal("expected failing migration 0004_bad.sql to fail")
 	}
 	var rolledBackTableExists bool
 	if err := migPool.QueryRow(ctx, `SELECT to_regclass('eventworks.should_rollback') IS NOT NULL`).Scan(&rolledBackTableExists); err != nil {
@@ -304,28 +309,125 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		t.Fatalf("schema_migrations version after rollback = (%d, %v), want (%d, nil)", maxVer, err, postgres.CurrentSchemaVersion)
 	}
 
-	// 3b. Real upgrade evidence: apply ONLY 0001_initial.sql, verify version=1, then upgrade to 0002!
-	t.Run("upgrade_0001_to_0002_preserves_checksum_and_rows", func(t *testing.T) {
+	// 3b. Real upgrade evidence: apply 0001+0002 (PR04 v2), populate real synthetic rows
+	// (pipeline revision, job, idempotency key, result, pending publication, history, capacity),
+	// then upgrade cleanly to v3 preserving all data and 0001/0002 checksums!
+	t.Run("upgrade_populated_v2_to_v3_preserves_rows_and_checksums", func(t *testing.T) {
 		if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
 			t.Fatalf("drop for upgrade test: %v", err)
 		}
-		v1OnlyFS := fstest.MapFS{"0001_initial.sql": &fstest.MapFile{Data: m1Raw}}
-		v1, err := postgres.Migrate(ctx, migPool, v1OnlyFS)
-		if err != nil || v1 != 1 {
-			t.Fatalf("v1-only Migrate = (%d, %v), want (1, nil)", v1, err)
+		v2OnlyFS := fstest.MapFS{
+			"0001_initial.sql":                 &fstest.MapFile{Data: m1Raw},
+			"0002_capacity_integrity_gate.sql": &fstest.MapFile{Data: m2Raw},
 		}
-		// Upgrade cleanly from v1 -> v2 with full canonical migrations.FS (preserving 0001 checksum!).
-		v2, err := postgres.Migrate(ctx, migPool, migrations.FS)
-		if err != nil || v2 != postgres.CurrentSchemaVersion {
-			t.Fatalf("upgrade 1->2 Migrate = (%d, %v), want (%d, nil)", v2, err, postgres.CurrentSchemaVersion)
+		v2, err := postgres.Migrate(ctx, migPool, v2OnlyFS)
+		if err != nil || v2 != 2 {
+			t.Fatalf("v2-only Migrate = (%d, %v), want (2, nil)", v2, err)
 		}
-		var blocked bool
-		if err := migPool.QueryRow(ctx, `SELECT integrity_blocked FROM eventworks.capacity WHERE id = 1`).Scan(&blocked); err != nil || blocked {
-			t.Fatalf("upgraded capacity integrity_blocked = (%t, %v), want (false, nil)", blocked, err)
+		var sum1Before, sum2Before string
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=1`).Scan(&sum1Before)
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=2`).Scan(&sum2Before)
+
+		// Populate synthetic PR04 v2 dataset before upgrading to v3.
+		if _, err := migPool.Exec(ctx, `
+			INSERT INTO eventworks.pipeline_revisions (
+				pipeline_id, revision, digest, processor_id, processor_version,
+				input_schema_id, input_schema_digest, input_schema_bytes,
+				output_schema_id, output_schema_digest, output_schema_bytes,
+				additional_schemas, event_type, event_schema_version, event_source,
+				topic, key_field, max_processing_attempts, processing_deadline_seconds,
+				max_publication_attempts, publication_deadline_seconds, max_result_bytes, max_event_value_bytes
+			) VALUES (
+				'upg-pipe', '1', repeat('a', 64), 'transform', '1.0.0',
+				'in-v1', repeat('b', 64), '{"type":"object"}'::bytea,
+				'out-v1', repeat('c', 64), '{"type":"object"}'::bytea,
+				'{}'::jsonb, 'eventworks.job.processed', '1.0', 'event-works',
+				'eventworks.test.processed.v1', 'entity_id', 3, 120, 5, 600, 131072, 262144
+			);
+			INSERT INTO eventworks.pipeline_activations (pipeline_id, active_revision, enabled)
+			VALUES ('upg-pipe', '1', TRUE);
+			INSERT INTO eventworks.jobs (
+				id, principal_issuer, principal_subject, pipeline_id, pipeline_revision,
+				input_bytes, metadata, correlation_id, status,
+				process_attempt_total, process_generation, process_generation_attempt, max_attempts,
+				processing_deadline, next_at, input_bytes_len, reserved_bytes, committed_bytes
+			) VALUES (
+				'job_upgrade_0001', 'https://idp.test', 'alice', 'upg-pipe', '1',
+				'{"entity_id":"u1","value":42}'::bytea, '{}'::jsonb, 'corr-upg-1', 'PUBLISH_PENDING',
+				1, 1, 1, 3,
+				now() + interval '120 seconds', now(),
+				octet_length('{"entity_id":"u1","value":42}'::bytea), 0,
+				octet_length('{"entity_id":"u1","processed_value":42}'::bytea) + octet_length('{"event_id":"evt_upgrade_0001"}'::bytea)
+			);
+			INSERT INTO eventworks.idempotency_keys (
+				principal_issuer, principal_subject, pipeline_id, idempotency_key, body_sha256, job_id
+			) VALUES (
+				'https://idp.test', 'alice', 'upg-pipe', 'upg-key-1', decode(repeat('d', 64), 'hex'), 'job_upgrade_0001'
+			);
+			INSERT INTO eventworks.results (job_id, data_bytes, output_schema_digest, processor_id, processor_version)
+			VALUES ('job_upgrade_0001', '{"entity_id":"u1","processed_value":42}'::bytea, repeat('c', 64), 'transform', '1.0.0');
+			INSERT INTO eventworks.publications (
+				event_id, job_id, topic, partition_key, value_bytes, headers,
+				state, attempt_total, generation, generation_attempt, max_attempts, deadline, next_at
+			) VALUES (
+				'evt_upgrade_0001', 'job_upgrade_0001', 'eventworks.test.processed.v1', 'u1'::bytea,
+				'{"event_id":"evt_upgrade_0001"}'::bytea, '{"event_id":"evt_upgrade_0001"}'::jsonb,
+				'PENDING', 0, 1, 0, 5, now() + interval '600 seconds', now()
+			);
+			UPDATE eventworks.capacity SET
+				active_jobs = 1,
+				actual_logical_bytes = octet_length('{"entity_id":"u1","value":42}'::bytea) + octet_length('{"entity_id":"u1","processed_value":42}'::bytea) + octet_length('{"event_id":"evt_upgrade_0001"}'::bytea),
+				reserved_logical_bytes = 0
+			WHERE id = 1;
+		`); err != nil {
+			t.Fatalf("seed populated v2 rows: %v", err)
 		}
+
+		// Upgrade cleanly from v2 -> v3 with full canonical migrations.FS.
+		v3, err := postgres.Migrate(ctx, migPool, migrations.FS)
+		if err != nil || v3 != postgres.CurrentSchemaVersion {
+			t.Fatalf("upgrade 2->3 Migrate = (%d, %v), want (%d, nil)", v3, err, postgres.CurrentSchemaVersion)
+		}
+		var sum1After, sum2After string
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=1`).Scan(&sum1After)
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=2`).Scan(&sum2After)
+		if sum1Before != sum1After || sum2Before != sum2After {
+			t.Fatalf("upgrade mutated historical migration checksums")
+		}
+		var evtID string
+		var failRetryable *bool
+		if err := migPool.QueryRow(ctx, `SELECT event_id, failure_retryable FROM eventworks.publications WHERE job_id='job_upgrade_0001'`).Scan(&evtID, &failRetryable); err != nil {
+			t.Fatalf("verify preserved publication row after v2->v3: %v", err)
+		}
+		if evtID != "evt_upgrade_0001" || failRetryable != nil {
+			t.Fatalf("unexpected upgraded publication row: evtID=%q failRetryable=%v", evtID, failRetryable)
+		}
+		var idxExists bool
+		if err := migPool.QueryRow(ctx, `SELECT to_regclass('eventworks.idx_publications_sending_lease') IS NOT NULL`).Scan(&idxExists); err != nil || !idxExists {
+			t.Fatalf("expected idx_publications_sending_lease index after v3 upgrade")
+		}
+
+		// Re-grant runtime role and confirm ReconcileCapacity passes on the upgraded populated dataset!
 		grantSQL, _ := postgres.GrantRuntimeRoleSQL(env.runtimeRole)
 		if _, err := migPool.Exec(ctx, grantSQL); err != nil {
 			t.Fatalf("reapply runtime grants after upgrade test: %v", err)
+		}
+		upgStore, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN))
+		if err != nil {
+			t.Fatalf("open runtime store on upgraded v3 db: %v", err)
+		}
+		defer upgStore.Close()
+		if rep, err := upgStore.ReconcileCapacity(ctx); err != nil || !rep.Consistent {
+			t.Fatalf("ReconcileCapacity on upgraded v2->v3 dataset = (%+v, %v)", rep, err)
+		}
+
+		// Clean back to empty v3 for remaining test steps.
+		_, _ = migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`)
+		if _, err := postgres.Migrate(ctx, migPool, migrations.FS); err != nil {
+			t.Fatalf("re-migrate fresh v3: %v", err)
+		}
+		if _, err := migPool.Exec(ctx, grantSQL); err != nil {
+			t.Fatalf("re-grant runtime role: %v", err)
 		}
 	})
 
@@ -394,10 +496,13 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		{"delete_jobs", `DELETE FROM eventworks.jobs`},
 		{"delete_history", `DELETE FROM eventworks.job_history`},
 		{"delete_publications", `DELETE FROM eventworks.publications`},
+		{"update_publications_event_id", `UPDATE eventworks.publications SET event_id = 'evt_hijacked'`},
+		{"update_publications_job_id", `UPDATE eventworks.publications SET job_id = 'job_hijacked'`},
 		{"update_publications_topic", `UPDATE eventworks.publications SET topic = 'evil.topic'`},
 		{"update_publications_value_bytes", `UPDATE eventworks.publications SET value_bytes = '{}'::bytea`},
 		{"update_publications_partition_key", `UPDATE eventworks.publications SET partition_key = 'evil'::bytea`},
-		{"update_publications_state_ack", `UPDATE eventworks.publications SET state = 'ACKED'`},
+		{"update_publications_headers", `UPDATE eventworks.publications SET headers = '{}'::jsonb`},
+		{"update_publications_created_at", `UPDATE eventworks.publications SET created_at = now()`},
 		{"update_jobs_immutable_owner", `UPDATE eventworks.jobs SET principal_subject = 'attacker'`},
 		{"update_jobs_immutable_input", `UPDATE eventworks.jobs SET input_bytes = '{}'::bytea`},
 		{"update_jobs_immutable_revision", `UPDATE eventworks.jobs SET pipeline_revision = '999'`},
