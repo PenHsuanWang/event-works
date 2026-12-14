@@ -425,6 +425,7 @@ func TestRepositoryArchitectureConformance(t *testing.T) {
 		modulePath + "/internal/domain",
 		modulePath + "/internal/application",
 		modulePath + "/internal/application/execution",
+		modulePath + "/internal/application/publication",
 		modulePath + "/internal/processor/passthrough",
 		modulePath + "/internal/processor/transform",
 		modulePath + "/internal/adapter/inbound/httpapi",

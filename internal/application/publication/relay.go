@@ -1,0 +1,351 @@
+package publication
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/PenHsuanWang/event-works/internal/application"
+)
+
+const defaultPostACKCommitTimeout = 2 * time.Second
+
+// RelayPoolConfig defines bounded concurrency, lease renewal, reaper, retry,
+// and post-ACK commit timeout parameters for the publication relay pool.
+type RelayPoolConfig struct {
+	RelayOwner      string
+	RelaySlots      int
+	ClaimBatchSize  int
+	PollInterval    time.Duration
+	DeliveryTimeout time.Duration
+	LeaseDuration   time.Duration
+	RenewalInterval time.Duration
+	ReapInterval    time.Duration
+	ReapBatchSize   int
+	RetryBaseDelay  time.Duration
+	RetryMaxDelay   time.Duration
+	CommitTimeout   time.Duration
+	RandUnit        func() float64
+}
+
+// Validate enforces bounded concurrency and cross-field timing safety invariants.
+func (c RelayPoolConfig) Validate() error {
+	if len(c.RelayOwner) == 0 || len(c.RelayOwner) > 128 || strings.TrimSpace(c.RelayOwner) != c.RelayOwner {
+		return fmt.Errorf("RelayOwner must be 1..128 trimmed characters: %w", application.ErrInvalidConfig)
+	}
+	if c.RelaySlots < 1 || c.RelaySlots > 64 {
+		return fmt.Errorf("RelaySlots must be 1..64: %w", application.ErrInvalidConfig)
+	}
+	if c.ClaimBatchSize < 1 || c.ClaimBatchSize > c.RelaySlots {
+		return fmt.Errorf("ClaimBatchSize must be 1..RelaySlots: %w", application.ErrInvalidConfig)
+	}
+	if c.PollInterval < 10*time.Millisecond {
+		return fmt.Errorf("PollInterval must be >= 10ms: %w", application.ErrInvalidConfig)
+	}
+	if c.DeliveryTimeout < 50*time.Millisecond {
+		return fmt.Errorf("DeliveryTimeout must be >= 50ms: %w", application.ErrInvalidConfig)
+	}
+	if c.RenewalInterval < 20*time.Millisecond {
+		return fmt.Errorf("RenewalInterval must be >= 20ms: %w", application.ErrInvalidConfig)
+	}
+	if c.LeaseDuration < 3*c.RenewalInterval {
+		return fmt.Errorf("LeaseDuration must be >= 3x RenewalInterval: %w", application.ErrInvalidConfig)
+	}
+	if c.ReapInterval > 0 && c.ReapBatchSize < 1 {
+		return fmt.Errorf("ReapBatchSize must be >= 1 when ReapInterval > 0: %w", application.ErrInvalidConfig)
+	}
+	if c.RetryBaseDelay < 0 || c.RetryMaxDelay < c.RetryBaseDelay {
+		return fmt.Errorf("RetryMaxDelay must be >= RetryBaseDelay >= 0: %w", application.ErrInvalidConfig)
+	}
+	if c.CommitTimeout < 0 || (c.CommitTimeout > 0 && c.CommitTimeout < 50*time.Millisecond) {
+		return fmt.Errorf("CommitTimeout must be 0 or >= 50ms: %w", application.ErrInvalidConfig)
+	}
+	return nil
+}
+
+// RelayPool runs a fixed-slot bounded outbox publication relay loop and optional
+// bounded publication reaper backed strictly by consumer-owned application ports.
+type RelayPool struct {
+	cfg           RelayPoolConfig
+	store         application.PublicationStore
+	publisher     application.EventPublisher
+	commitTimeout time.Duration
+	randUnit      func() float64
+	slots         chan struct{}
+}
+
+// NewRelayPool validates configuration and dependencies and returns a RelayPool.
+func NewRelayPool(
+	cfg RelayPoolConfig,
+	store application.PublicationStore,
+	publisher application.EventPublisher,
+) (*RelayPool, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if store == nil || publisher == nil {
+		return nil, fmt.Errorf("RelayPool requires non-nil store and publisher: %w", application.ErrInvalidConfig)
+	}
+	commitTimeout := cfg.CommitTimeout
+	if commitTimeout == 0 {
+		commitTimeout = defaultPostACKCommitTimeout
+	}
+	randUnit := cfg.RandUnit
+	if randUnit == nil {
+		randUnit = cryptoRandUnit
+	}
+	return &RelayPool{
+		cfg:           cfg,
+		store:         store,
+		publisher:     publisher,
+		commitTimeout: commitTimeout,
+		randUnit:      randUnit,
+		slots:         make(chan struct{}, cfg.RelaySlots),
+	}, nil
+}
+
+// Run polls for eligible outbox publications and runs bounded expiration reaping
+// until ctx is canceled, then stops claiming immediately and waits for all active
+// relay slots and their lease-renewal goroutines to finish cleanly.
+func (r *RelayPool) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var wg sync.WaitGroup
+
+	if r.cfg.ReapInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(r.cfg.ReapInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					_, _ = r.store.ReapExpiredAndExhaustedPublications(ctx, r.cfg.ReapBatchSize)
+				}
+			}
+		}()
+	}
+
+	pollTicker := time.NewTicker(r.cfg.PollInterval)
+	defer pollTicker.Stop()
+
+	claimAndDispatch := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		free := cap(r.slots) - len(r.slots)
+		if free <= 0 {
+			return
+		}
+		batch := min(free, r.cfg.ClaimBatchSize)
+		claims, err := r.store.ClaimPublications(ctx, r.cfg.RelayOwner, batch, r.cfg.LeaseDuration)
+		if err != nil || len(claims) == 0 {
+			return
+		}
+		for _, claim := range claims {
+			r.slots <- struct{}{}
+			wg.Add(1)
+			c := claim
+			go func() {
+				defer func() {
+					<-r.slots
+					wg.Done()
+				}()
+				_ = r.ProcessClaim(ctx, c)
+			}()
+		}
+	}
+
+	// Run one immediate poll cycle on startup before waiting on ticker.
+	claimAndDispatch()
+
+	for {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return nil
+		case <-pollTicker.C:
+			claimAndDispatch()
+		}
+	}
+}
+
+// ProcessOnce performs a single bounded claim-and-publish cycle synchronously,
+// returning the number of claimed publications processed.
+func (r *RelayPool) ProcessOnce(ctx context.Context) (int, error) {
+	claims, err := r.store.ClaimPublications(ctx, r.cfg.RelayOwner, r.cfg.ClaimBatchSize, r.cfg.LeaseDuration)
+	if err != nil {
+		return 0, err
+	}
+	for _, claim := range claims {
+		if err := r.ProcessClaim(ctx, claim); err != nil {
+			return len(claims), err
+		}
+	}
+	return len(claims), nil
+}
+
+// ProcessClaim publishes one claimed immutable outbox record under cooperative
+// lease renewal, bounded attempt timeout, and fenced T7/T8 persistence.
+//
+// Invariants enforced:
+//   - No external Kafka I/O ever occurs while holding a SQL transaction or lock.
+//   - A relay slot is never released until EventPublisher.Publish returns and
+//     the lease-renewal goroutine has joined.
+//   - Confirmed broker ACK receipts are committed atomically via T7 under a
+//     bounded post-ACK commit budget; ambiguous T7 commits are reconciled by
+//     exact (event_id, topic, partition, offset) and NEVER trigger a stale T8
+//     failure write or immediate resend on the same claim.
+//   - Lost leases and cooperative shutdown cancellations do NOT emit stale T7
+//     or permanent T8 writes.
+func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.PublicationClaim) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Step 1: Enforce DB-authoritative publication deadline before attempting publish.
+	remaining := claim.Deadline.Sub(claim.DBNow)
+	if remaining <= 0 {
+		return r.recordFailure(ctx, claim, true, "PUBLICATION_DEADLINE_EXHAUSTED", "publication deadline already elapsed")
+	}
+	attemptDur := min(r.cfg.DeliveryTimeout, remaining)
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptDur)
+	defer cancelAttempt()
+
+	// Step 2: Start one bounded lease-renewal goroutine strictly joined before returning.
+	var leaseLost atomic.Bool
+	renewCtx, stopRenew := context.WithCancel(context.Background())
+	var renewWG sync.WaitGroup
+	renewWG.Add(1)
+	go func() {
+		defer renewWG.Done()
+		ticker := time.NewTicker(r.cfg.RenewalInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				_, rErr := r.store.RenewPublicationLease(
+					renewCtx,
+					claim.Record.EventID(),
+					claim.Record.JobID(),
+					claim.LeaseOwner,
+					claim.LeaseFence,
+					r.cfg.LeaseDuration,
+				)
+				if errors.Is(rErr, application.ErrStaleLease) {
+					leaseLost.Store(true)
+					cancelAttempt()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		stopRenew()
+		renewWG.Wait()
+	}()
+
+	// Step 3: Publish exact immutable event to external broker outside any DB lock.
+	receipt, pubErr := r.publisher.Publish(attemptCtx, claim.Record)
+	if pubErr != nil {
+		if leaseLost.Load() {
+			return application.ErrStaleLease
+		}
+		// Clean shutdown interruption: leave SENDING lease to expire and be recovered
+		// safely without falsely recording a permanent failure or burning an extra write.
+		if errors.Is(pubErr, context.Canceled) && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var pErr *application.PublishError
+		if errors.As(pubErr, &pErr) && errors.Is(pErr.Cause, context.Canceled) && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		retryable, code, reason := application.ClassifyPublishError(pubErr)
+		return r.recordFailure(ctx, claim, retryable, code, reason)
+	}
+
+	// Step 4: Validate confirmed broker receipt invariants before attempting T7.
+	if err := receipt.Validate(); err != nil {
+		return r.recordFailure(ctx, claim, false, "INVALID_BROKER_RECEIPT", "broker returned invalid acknowledgement receipt")
+	}
+	if receipt.Topic != claim.Record.Topic() {
+		return r.recordFailure(ctx, claim, false, "RECEIPT_TOPIC_MISMATCH", "broker receipt topic mismatch")
+	}
+	if leaseLost.Load() {
+		return application.ErrStaleLease
+	}
+
+	// Step 5: Commit atomic T7 (ACKED + COMPLETED + history + active slot release).
+	// Use a bounded post-ACK context detached from shutdown cancellation so a broker
+	// ACK received right before shutdown has a bounded window to persist durably.
+	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), r.commitTimeout)
+	defer cancelCommit()
+
+	commitErr := r.store.CommitPublicationReceipt(commitCtx, application.PublicationReceiptCommit{
+		EventID:    claim.Record.EventID(),
+		JobID:      claim.Record.JobID(),
+		LeaseOwner: claim.LeaseOwner,
+		LeaseFence: claim.LeaseFence,
+		Receipt:    receipt,
+	})
+	if commitErr == nil {
+		return nil
+	}
+	if errors.Is(commitErr, application.ErrStaleLease) {
+		return application.ErrStaleLease
+	}
+
+	// Step 6: Ambiguous or transport-interrupted T7 commit — reconcile by exact
+	// (event_id, topic, partition, offset). NEVER apply a stale T8 failure write
+	// after an unresolved T7 and NEVER resend immediately on the same claim.
+	if errors.Is(commitErr, application.ErrAmbiguousCommit) ||
+		errors.Is(commitErr, application.ErrDependencyUnavailable) ||
+		errors.Is(commitErr, context.DeadlineExceeded) ||
+		errors.Is(commitErr, context.Canceled) {
+		recCtx, cancelRec := context.WithTimeout(context.WithoutCancel(ctx), r.commitTimeout)
+		defer cancelRec()
+		rec, recErr := r.store.ReconcilePublicationReceipt(recCtx, claim.Record.JobID(), claim.Record.EventID(), receipt)
+		if recErr == nil && (rec.Status == application.PublicationReconcileConfirmedSameReceipt ||
+			rec.Status == application.PublicationReconcileCommittedByOtherReceipt) {
+			return nil
+		}
+		return application.ErrAmbiguousCommit
+	}
+	return commitErr
+}
+
+func (r *RelayPool) recordFailure(
+	ctx context.Context,
+	claim application.PublicationClaim,
+	retryable bool,
+	code, reason string,
+) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	backoff := time.Duration(0)
+	if retryable {
+		backoff = ComputeBackoff(r.cfg.RetryBaseDelay, r.cfg.RetryMaxDelay, claim.GenerationAttempt, r.randUnit())
+	}
+	_, err := r.store.RecordPublicationFailure(ctx, application.PublicationFailureCommit{
+		EventID:     claim.Record.EventID(),
+		JobID:       claim.Record.JobID(),
+		LeaseOwner:  claim.LeaseOwner,
+		LeaseFence:  claim.LeaseFence,
+		Retryable:   retryable,
+		FailureCode: code,
+		Backoff:     backoff,
+		Reason:      reason,
+	})
+	return err
+}
