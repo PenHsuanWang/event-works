@@ -270,3 +270,14 @@ func TestAdmissionCommandImmutableOwnership(t *testing.T) {
 		t.Fatal("caller mutation leaked into AdmissionCommand")
 	}
 }
+
+func TestCanonicalJobStatusURLDotSegmentsRejected(t *testing.T) {
+	if u, err := application.CanonicalJobStatusURL("demo-job.01"); err != nil || u != "/api/v1/jobs/demo-job.01" {
+		t.Fatalf("valid dotted JobID = (%q, %v), want /api/v1/jobs/demo-job.01", u, err)
+	}
+	for _, bad := range []domain.JobID{"", ".", "..", "bad/slash"} {
+		if u, err := application.CanonicalJobStatusURL(bad); err == nil {
+			t.Fatalf("CanonicalJobStatusURL(%q) unexpectedly succeeded with %q", bad, u)
+		}
+	}
+}

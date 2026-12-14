@@ -168,6 +168,7 @@ func TestTransportAndEnvelopeValidationBoundaries(t *testing.T) {
 				JobID:     "job-01",
 				Status:    domain.JobStateAccepted,
 				StatusURL: "/api/v1/jobs/job-01",
+				Pipeline:  cmd.Pipeline(),
 			},
 		}, nil
 	})
@@ -520,6 +521,147 @@ func TestHTTPResponseContractHardeningAndReplayOnlyDefense(t *testing.T) {
 						Status:    domain.JobStateAccepted,
 						StatusURL: "https://evil.example/redirect",
 						Pipeline:  cmd.Pipeline(),
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_dot_job_id_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     ".",
+						Status:    domain.JobStateAccepted,
+						StatusURL: "/api/v1/jobs/.",
+						Pipeline:  cmd.Pipeline(),
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_double_dot_job_id_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     "..",
+						Status:    domain.JobStateAccepted,
+						StatusURL: "/api/v1/jobs/..",
+						Pipeline:  cmd.Pipeline(),
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_missing_snapshot_pipeline_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, _ application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     "job-01",
+						Status:    domain.JobStateAccepted,
+						StatusURL: "/api/v1/jobs/job-01",
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_created_outcome_non_accepted_status_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     "job-01",
+						Status:    domain.JobStateCompleted,
+						StatusURL: "/api/v1/jobs/job-01",
+						Pipeline:  cmd.Pipeline(),
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_created_outcome_nonzero_attempts_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:              "job-01",
+						Status:             domain.JobStateAccepted,
+						StatusURL:          "/api/v1/jobs/job-01",
+						Pipeline:           cmd.Pipeline(),
+						ProcessingAttempts: 1,
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_invalid_optional_revision_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     "job-01",
+						Status:    domain.JobStateAccepted,
+						StatusURL: "/api/v1/jobs/job-01",
+						Pipeline:  cmd.Pipeline(),
+						Revision:  "bad/rev",
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_invalid_optional_correlation_id_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:         "job-01",
+						Status:        domain.JobStateAccepted,
+						StatusURL:     "/api/v1/jobs/job-01",
+						Pipeline:      cmd.Pipeline(),
+						CorrelationID: "bad space",
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "f11_updated_before_created_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				t1 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusReplayed,
+					Job: application.JobSnapshot{
+						JobID:     "job-01",
+						Status:    domain.JobStateCompleted,
+						StatusURL: "/api/v1/jobs/job-01",
+						Pipeline:  cmd.Pipeline(),
+						CreatedAt: t1,
+						UpdatedAt: t1.Add(-time.Second),
 					},
 				}, nil
 			},

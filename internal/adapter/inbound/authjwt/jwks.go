@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -333,8 +334,41 @@ func validateResolvedEntry(entry KeyEntry, alg string) (crypto.PublicKey, error)
 	return entry.Key, nil
 }
 
-type jwksDocument struct {
-	Keys []jwkRaw `json:"keys"`
+// canonicalJWKSecurityFields lists RFC 7517/7518 lowercase security-relevant
+// JWK parameter names whose case-variant aliases must be rejected before struct
+// decoding to avoid Go's case-insensitive JSON field matching ambiguity.
+var canonicalJWKSecurityFields = map[string]struct{}{
+	"kty":     {},
+	"use":     {},
+	"key_ops": {},
+	"kid":     {},
+	"alg":     {},
+	"n":       {},
+	"e":       {},
+	"crv":     {},
+	"x":       {},
+	"y":       {},
+	"d":       {},
+	"p":       {},
+	"q":       {},
+	"dp":      {},
+	"dq":      {},
+	"qi":      {},
+	"oth":     {},
+	"k":       {},
+}
+
+// forbiddenPrivateJWKFields lists RFC 7518 private/symmetric key parameters that
+// must never appear in a public JWKS document.
+var forbiddenPrivateJWKFields = map[string]struct{}{
+	"d":   {},
+	"p":   {},
+	"q":   {},
+	"dp":  {},
+	"dq":  {},
+	"qi":  {},
+	"oth": {},
+	"k":   {},
 }
 
 type jwkRaw struct {
@@ -350,29 +384,56 @@ type jwkRaw struct {
 	Crv string `json:"crv"`
 	X   string `json:"x"`
 	Y   string `json:"y"`
-	// Private key fields (must NEVER appear in a public JWKS)
-	D  string `json:"d"`
-	P  string `json:"p"`
-	Q  string `json:"q"`
-	DP string `json:"dp"`
-	DQ string `json:"dq"`
-	QI string `json:"qi"`
 }
 
 func parseJWKS(raw []byte) (map[string]KeyEntry, error) {
 	if err := application.ValidateJSONObject(context.Background(), raw); err != nil {
 		return nil, errors.New("invalid jwks json object")
 	}
-	var doc jwksDocument
-	if err := json.Unmarshal(raw, &doc); err != nil {
+
+	// Enforce exact lowercase "keys" root field; reject case-variant aliases (e.g. "KEYS").
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, err
 	}
-	if len(doc.Keys) == 0 {
+	for k := range root {
+		if strings.EqualFold(k, "keys") && k != "keys" {
+			return nil, errors.New("ambiguous case-variant keys field in jwks")
+		}
+	}
+	rawKeys, ok := root["keys"]
+	if !ok {
+		return nil, errors.New("missing keys array in jwks")
+	}
+	var rawKeyItems []json.RawMessage
+	if err := json.Unmarshal(rawKeys, &rawKeyItems); err != nil {
+		return nil, err
+	}
+	if len(rawKeyItems) == 0 {
 		return nil, errors.New("empty jwks key set")
 	}
-	out := make(map[string]KeyEntry, len(doc.Keys))
-	seenKids := make(map[string]struct{}, len(doc.Keys))
-	for _, k := range doc.Keys {
+
+	out := make(map[string]KeyEntry, len(rawKeyItems))
+	seenKids := make(map[string]struct{}, len(rawKeyItems))
+	for _, item := range rawKeyItems {
+		var rawFields map[string]json.RawMessage
+		if err := json.Unmarshal(item, &rawFields); err != nil {
+			return nil, errors.New("invalid jwk object")
+		}
+		for field := range rawFields {
+			lower := strings.ToLower(field)
+			if _, isCanonical := canonicalJWKSecurityFields[lower]; isCanonical && field != lower {
+				return nil, fmt.Errorf("ambiguous case-variant jwk field %q", field)
+			}
+			if _, isForbidden := forbiddenPrivateJWKFields[lower]; isForbidden {
+				return nil, fmt.Errorf("private or symmetric jwk parameter %q is forbidden in public jwks", field)
+			}
+		}
+
+		var k jwkRaw
+		if err := json.Unmarshal(item, &k); err != nil {
+			return nil, errors.New("failed to decode jwk object")
+		}
 		if k.Kid == "" {
 			continue
 		}
@@ -381,20 +442,17 @@ func parseJWKS(raw []byte) (map[string]KeyEntry, error) {
 		}
 		seenKids[k.Kid] = struct{}{}
 
-		// Reject any private key material in a public JWKS document.
-		if k.D != "" || k.P != "" || k.Q != "" || k.DP != "" || k.DQ != "" || k.QI != "" {
-			return nil, errors.New("private key parameter forbidden in public jwks")
-		}
 		if k.Use != "" && k.Use != "sig" {
 			continue
 		}
 		if len(k.KeyOps) > 0 {
+			// Public signing-key profile: key_ops may contain only "verify".
 			if !slices.Contains(k.KeyOps, "verify") {
 				continue
 			}
 			for _, op := range k.KeyOps {
-				if op == "sign" || op == "decrypt" || op == "unwrapKey" {
-					return nil, errors.New("unsafe private key_ops in public jwks")
+				if op != "verify" {
+					return nil, fmt.Errorf("non-verify key_ops %q forbidden in public signing jwks", op)
 				}
 			}
 		}

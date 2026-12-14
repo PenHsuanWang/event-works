@@ -190,9 +190,14 @@ func (m AdmissionMode) AllowsCreate() bool {
 }
 
 // CanonicalJobStatusURL builds the canonical relative status path for a validated JobID.
+// Dot-only path segments ("." and "..") are explicitly rejected so HTTP path
+// normalization can never redirect a job Location to a different resource.
 func CanonicalJobStatusURL(jobID domain.JobID) (string, error) {
 	if err := jobID.Validate(); err != nil {
 		return "", err
+	}
+	if jobID == "." || jobID == ".." {
+		return "", fmt.Errorf("job id %q is not a canonical HTTP path segment: %w", jobID, ErrInvalidInput)
 	}
 	return "/api/v1/jobs/" + jobID.String(), nil
 }

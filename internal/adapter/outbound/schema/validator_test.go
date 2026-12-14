@@ -157,6 +157,10 @@ func TestLocalIndirectDynamicRefsAndPolicyRejections(t *testing.T) {
 		{"unsupported_draft04_dialect", `{"$schema":"http://json-schema.org/draft-04/schema#","type":"object"}`},
 		{"unsupported_custom_dialect", `{"$schema":"https://custom.example/dialect","type":"object"}`},
 		{"non_local_id_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://evil.example/base.json","type":"object"}`},
+		{"f10_embedded_draft07_dialect_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"sub":{"$id":"urn:eventworks:schema:sub7","$schema":"http://json-schema.org/draft-07/schema#","type":"string"}},"type":"object","properties":{"a":{"$ref":"urn:eventworks:schema:sub7"}}}`},
+		{"f10_embedded_non_local_id_in_defs_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"sub":{"$id":"https://evil.example/sub.json","type":"string"}},"type":"object","properties":{"a":{"$ref":"https://evil.example/sub.json"}}}`},
+		{"f10_embedded_non_local_id_in_property_subschema_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"$id":"https://evil.example/prop.json","type":"string"}}}`},
+		{"f10_embedded_draft04_in_allOf_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","allOf":[{"$schema":"http://json-schema.org/draft-04/schema#","type":"object"}]}`},
 		{"invalid_schema_type", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"not-a-json-type"}`},
 	}
 	for _, tc := range forbiddenSchemas {
@@ -166,6 +170,38 @@ func TestLocalIndirectDynamicRefsAndPolicyRejections(t *testing.T) {
 			}
 		})
 	}
+
+	// F10 positive: embedded resource using approved Draft 2020-12 & local urn:eventworks:schema: $id
+	// AND ordinary business-data properties literally named "$schema" and "$id" MUST be accepted!
+	t.Run("f10_embedded_draft2020_and_business_props_named_dollar_schema_or_id", func(t *testing.T) {
+		doc := []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"$defs": {
+				"embeddedLocal": {
+					"$id": "urn:eventworks:schema:embedded-v1",
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"type": "string",
+					"minLength": 1
+				}
+			},
+			"type": "object",
+			"required": ["$schema", "$id", "ref_val"],
+			"properties": {
+				"$schema": { "type": "string" },
+				"$id": { "type": "string" },
+				"ref_val": { "$ref": "urn:eventworks:schema:embedded-v1" },
+				"meta": { "const": { "$schema": "http://not-a-schema-keyword", "$id": "https://business-data.example" } }
+			}
+		}`)
+		val, err := schema.NewValidator(map[string][]byte{"biz": doc})
+		if err != nil {
+			t.Fatalf("valid embedded Draft 2020-12 + business $schema/$id props failed: %v", err)
+		}
+		payload := json.RawMessage(`{"$schema":"user-value","$id":"user-id","ref_val":"hello","meta":{"$schema":"http://not-a-schema-keyword","$id":"https://business-data.example"}}`)
+		if err := val.ValidatePayload(context.Background(), "biz", payload); err != nil {
+			t.Fatalf("business payload with $schema/$id fields failed: %v", err)
+		}
+	})
 }
 
 type cancelAfterPollsCtx struct {

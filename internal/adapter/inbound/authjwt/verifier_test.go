@@ -362,6 +362,68 @@ func TestJWKSRedirectTrustBoundaryAndMalformedDocs(t *testing.T) {
 				return string(b)
 			}(),
 		},
+		{
+			name: "f09_case_variant_keys_root_alias_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}, "KEYS": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "f09_case_variant_kid_alias_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				j["KID"] = "other-k"
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "f09_case_variant_alg_alias_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				j["ALG"] = "RS512"
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "f09_case_variant_private_D_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				j["D"] = "UPPERCASE_PRIVATE_D"
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "f09_private_oth_array_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				j["oth"] = []map[string]string{{"r": "x", "d": "y", "t": "z"}}
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "f09_symmetric_k_param_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				j["k"] = "SYMMETRIC_SECRET"
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "f09_non_verify_key_ops_encrypt_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				j["key_ops"] = []string{"verify", "encrypt"}
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
 	}
 	for _, tc := range badDocs {
 		t.Run(tc.name, func(t *testing.T) {
@@ -381,11 +443,41 @@ func TestJWKSRedirectTrustBoundaryAndMalformedDocs(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewJWKSKeySet: %v", err)
 			}
-			if _, err := ks.ResolveKey(context.Background(), "dup-k", "RS256"); !errors.Is(err, application.ErrUnauthenticated) {
+			if _, err := ks.ResolveKey(context.Background(), "alias-k", "RS256"); !errors.Is(err, application.ErrUnauthenticated) {
 				t.Fatalf("%s: err = %v, want ErrUnauthenticated", tc.name, err)
 			}
 		})
 	}
+
+	// F09 positive: canonical JWK with legitimate non-ambiguous extension fields (e.g. x5t, x5t#S256, key_ops=["verify"]) succeeds.
+	t.Run("f09_canonical_jwk_with_extension_fields_accepted", func(t *testing.T) {
+		j := rsaToJWK("ext-k", &k1.PublicKey)
+		j["key_ops"] = []string{"verify"}
+		j["x5t"] = "demo-thumbprint"
+		j["x5t#S256"] = "demo-sha256-thumbprint"
+		j["custom_ext"] = "allowed"
+		body, _ := json.Marshal(map[string]any{"keys": []any{j}})
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		}))
+		defer srv.Close()
+
+		ks, err := authjwt.NewJWKSKeySet(authjwt.JWKSConfig{
+			Endpoint:           srv.URL + "/.well-known/jwks.json",
+			Timeout:            2 * time.Second,
+			CacheTTL:           5 * time.Minute,
+			MinRefreshInterval: 5 * time.Second,
+			MaxResponseBytes:   65536,
+		}, srv.Client())
+		if err != nil {
+			t.Fatalf("NewJWKSKeySet: %v", err)
+		}
+		if _, err := ks.ResolveKey(context.Background(), "ext-k", "RS256"); err != nil {
+			t.Fatalf("canonical JWK with extension fields failed: %v", err)
+		}
+	})
 }
 
 func TestJWKSRefreshCoordinationCooldownCancellationAndExpiry(t *testing.T) {

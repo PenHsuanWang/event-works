@@ -6,6 +6,11 @@
 // before decoding, before schema validation, and after schema validation. The
 // underlying synchronous jsonschema.Schema.Validate call cannot be forcibly
 // preempted; bounded payload size and nesting depth constrain evaluation work.
+// Resource/performance note: Bounded JSON byte size and container nesting depth
+// mitigate trivial parser/memory abuse, but do not constitute proof of a hard CPU
+// or memory upper bound for arbitrary complex schemas or extreme-number operations
+// (e.g., pathological regex/combinator or big-number evaluation). Complex-schema
+// and extreme-number performance qualification belongs to PR07.
 package schema
 
 import (
@@ -167,28 +172,97 @@ func NewValidatorWithOptions(definitions map[string][]byte, opts ValidatorOption
 }
 
 // validateSchemaHeaderPolicy enforces explicit Draft 2020-12 dialect and forbids
-// remote/external $id declarations in trusted local schemas.
+// remote/external $id declarations across the root schema AND all embedded
+// subschema resources, without rejecting ordinary business-data property names
+// literally named "$schema" or "$id" under "properties", "const", "enum", etc.
 func validateSchemaHeaderPolicy(raw []byte) error {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
 		return err
 	}
-	if rawDialect, ok := top["$schema"]; ok {
-		var dialect string
-		if err := json.Unmarshal(rawDialect, &dialect); err != nil {
+	return validateSubschemaPolicy(doc)
+}
+
+var singleSubschemaKeywords = []string{
+	"not", "if", "then", "else", "contains", "propertyNames",
+	"additionalProperties", "items", "unevaluatedItems", "unevaluatedProperties",
+	"contentSchema",
+}
+
+var arraySubschemaKeywords = []string{
+	"allOf", "anyOf", "oneOf", "prefixItems",
+}
+
+var mapSubschemaKeywords = []string{
+	"$defs", "definitions", "properties", "patternProperties", "dependentSchemas",
+}
+
+func validateSubschemaPolicy(node any) error {
+	obj, ok := node.(map[string]any)
+	if !ok {
+		// Boolean schemas (true/false) carry no dialect or $id.
+		return nil
+	}
+
+	if rawDialect, exists := obj["$schema"]; exists {
+		dialect, ok := rawDialect.(string)
+		if !ok {
 			return fmt.Errorf("$schema must be a string")
 		}
 		if dialect != draft202012URI && dialect != draft202012URIHash {
 			return fmt.Errorf("unsupported schema dialect %q (only Draft 2020-12 is permitted)", dialect)
 		}
 	}
-	if rawID, ok := top["$id"]; ok {
-		var idURI string
-		if err := json.Unmarshal(rawID, &idURI); err != nil {
+	if rawID, exists := obj["$id"]; exists {
+		idURI, ok := rawID.(string)
+		if !ok {
 			return fmt.Errorf("$id must be a string")
 		}
 		if !strings.HasPrefix(idURI, localSchemaPrefix) {
 			return fmt.Errorf("non-local schema $id %q is forbidden", idURI)
+		}
+	}
+
+	for _, kw := range singleSubschemaKeywords {
+		if child, exists := obj[kw]; exists {
+			if err := validateSubschemaPolicy(child); err != nil {
+				return err
+			}
+		}
+	}
+	for _, kw := range arraySubschemaKeywords {
+		if rawArr, exists := obj[kw]; exists {
+			if arr, ok := rawArr.([]any); ok {
+				for _, elem := range arr {
+					if err := validateSubschemaPolicy(elem); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	for _, kw := range mapSubschemaKeywords {
+		if rawMap, exists := obj[kw]; exists {
+			// Inspect map VALUES (subschemas), never map KEYS (which under "properties"
+			// are ordinary business-data field names that may legitimately be "$schema" or "$id").
+			if subMap, ok := rawMap.(map[string]any); ok {
+				for _, val := range subMap {
+					if err := validateSubschemaPolicy(val); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if rawDeps, exists := obj["dependencies"]; exists {
+		if depMap, ok := rawDeps.(map[string]any); ok {
+			for _, val := range depMap {
+				if _, isObj := val.(map[string]any); isObj {
+					if err := validateSubschemaPolicy(val); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
 	return nil

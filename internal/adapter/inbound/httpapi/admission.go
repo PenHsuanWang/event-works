@@ -225,7 +225,7 @@ func (h *admissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	canonicalURL, err := validateJobSnapshot(outcome.Job, env.Pipeline)
+	canonicalURL, err := validateJobSnapshot(outcome.Status, outcome.Job, env.Pipeline)
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "INTERNAL_ERROR", "invalid admission response snapshot", corrID)
 		return
@@ -239,10 +239,11 @@ func (h *admissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(jobResponseFromSnapshot(outcome.Job))
 }
 
-// validateJobSnapshot enforces F06 response invariants: valid JobID and JobState,
-// canonical relative StatusURL, pipeline consistency, non-negative attempt counts,
-// and safe bounded FailureCode.
-func validateJobSnapshot(snap application.JobSnapshot, requestedPipeline domain.PipelineID) (string, error) {
+// validateJobSnapshot enforces F06/F11 response invariants: valid canonical JobID
+// (rejecting "."/".." segments) and JobState, canonical relative StatusURL,
+// required matching pipeline identity, Created-outcome snapshot semantics,
+// non-negative attempt counts, and validated optional revision/correlation/timestamps/failure_code.
+func validateJobSnapshot(outcomeStatus application.AdmissionStatus, snap application.JobSnapshot, requestedPipeline domain.PipelineID) (string, error) {
 	canonicalURL, err := application.CanonicalJobStatusURL(snap.JobID)
 	if err != nil {
 		return "", err
@@ -253,14 +254,40 @@ func validateJobSnapshot(snap application.JobSnapshot, requestedPipeline domain.
 	if snap.StatusURL != "" && snap.StatusURL != canonicalURL {
 		return "", fmt.Errorf("non-canonical status_url")
 	}
-	if !snap.Pipeline.IsZero() && snap.Pipeline != requestedPipeline {
-		return "", fmt.Errorf("snapshot pipeline mismatch")
+	if snap.Pipeline.IsZero() || snap.Pipeline != requestedPipeline {
+		return "", fmt.Errorf("snapshot pipeline missing or mismatched")
 	}
 	if snap.ProcessingAttempts < 0 || snap.PublicationAttempts < 0 {
 		return "", fmt.Errorf("negative attempt count")
 	}
-	if snap.FailureCode != nil && !isSafeFailureCode(*snap.FailureCode) {
-		return "", fmt.Errorf("unsafe failure_code")
+	if outcomeStatus == application.AdmissionStatusCreated {
+		if snap.Status != domain.JobStateAccepted {
+			return "", fmt.Errorf("created outcome must have ACCEPTED status")
+		}
+		if snap.ProcessingAttempts != 0 || snap.PublicationAttempts != 0 || snap.FailureCode != nil {
+			return "", fmt.Errorf("created outcome must not carry attempts or failure_code")
+		}
+	}
+	if !snap.Revision.IsZero() {
+		if err := snap.Revision.Validate(); err != nil {
+			return "", fmt.Errorf("invalid snapshot revision")
+		}
+	}
+	if !snap.CorrelationID.IsZero() {
+		if err := snap.CorrelationID.Validate(); err != nil {
+			return "", fmt.Errorf("invalid snapshot correlation_id")
+		}
+	}
+	if !snap.CreatedAt.IsZero() && !snap.UpdatedAt.IsZero() && snap.UpdatedAt.Before(snap.CreatedAt) {
+		return "", fmt.Errorf("snapshot updated_at precedes created_at")
+	}
+	if snap.FailureCode != nil {
+		if !isSafeFailureCode(*snap.FailureCode) {
+			return "", fmt.Errorf("unsafe failure_code")
+		}
+		if snap.Status == domain.JobStateAccepted || snap.Status == domain.JobStateCompleted {
+			return "", fmt.Errorf("failure_code not allowed for status %s", snap.Status)
+		}
 	}
 	return canonicalURL, nil
 }
