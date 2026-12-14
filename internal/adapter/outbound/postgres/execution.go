@@ -562,7 +562,8 @@ func (s *Store) ReconcileResultCommit(
 		FROM eventworks.jobs j
 		JOIN eventworks.results r ON r.job_id = j.id
 		JOIN eventworks.publications p ON p.job_id = j.id
-		WHERE j.id = $1`,
+		WHERE j.id = $1
+		  AND j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING', 'PUBLISH_FAILED', 'COMPLETED')`,
 		jobID.String(),
 	).Scan(&status, &storedRes, &storedEvID)
 	if err != nil {
@@ -970,19 +971,19 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		// Section 11: Reset attempt-local result on every retry.
 		out = application.JobSnapshot{}
-		// F03: Fail-closed requeue gate when capacity drift is latched.
-		if s.capacityDrifted.Load() {
-			return application.ErrCapacityDrift
-		}
-		// Global Lock #1: capacity row FIRST.
+		// Global Lock #1: capacity row FIRST, reading shared durable integrity gate (F09).
 		var capActive, capActual, capReserved int64
+		var integrityBlocked bool
 		if err := tx.QueryRow(ctx, `
-			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes, integrity_blocked
 			FROM eventworks.capacity
 			WHERE id = 1
 			FOR UPDATE`,
-		).Scan(&capActive, &capActual, &capReserved); err != nil {
+		).Scan(&capActive, &capActual, &capReserved, &integrityBlocked); err != nil {
 			return err
+		}
+		if integrityBlocked {
+			return application.ErrCapacityDrift
 		}
 
 		// Global Lock #3: lock job row.
@@ -1107,41 +1108,67 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 	return out, nil
 }
 
-// GetCapacity returns the persisted singleton logical capacity counters.
+// GetCapacity returns the persisted singleton logical capacity counters and
+// the shared durable integrity gate state (F09).
 func (s *Store) GetCapacity(ctx context.Context) (application.CapacitySnapshot, error) {
 	opCtx, cancel := s.withOpTimeout(ctx)
 	defer cancel()
 
 	var snap application.CapacitySnapshot
 	err := s.pool.QueryRow(opCtx, `
-		SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes, updated_at
+		SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes,
+		       integrity_blocked, integrity_blocked_at, integrity_checked_at, updated_at
 		FROM eventworks.capacity
 		WHERE id = 1`,
-	).Scan(&snap.ActiveJobs, &snap.ActualLogicalBytes, &snap.ReservedLogicalBytes, &snap.UpdatedAt)
+	).Scan(
+		&snap.ActiveJobs,
+		&snap.ActualLogicalBytes,
+		&snap.ReservedLogicalBytes,
+		&snap.IntegrityBlocked,
+		&snap.IntegrityBlockedAt,
+		&snap.IntegrityCheckedAt,
+		&snap.UpdatedAt,
+	)
 	if err != nil {
 		return application.CapacitySnapshot{}, mapPgError(err)
 	}
+	if snap.IntegrityBlockedAt != nil {
+		t := snap.IntegrityBlockedAt.UTC()
+		snap.IntegrityBlockedAt = &t
+	}
+	snap.IntegrityCheckedAt = snap.IntegrityCheckedAt.UTC()
 	snap.UpdatedAt = snap.UpdatedAt.UTC()
 	return snap, nil
 }
 
 // ReconcileCapacity acquires Global Lock #1 (capacity id=1 FOR UPDATE) so it
 // observes a 100% consistent snapshot across concurrent capacity mutations,
-// recomputes active slots and actual/reserved logical bytes directly from
-// authoritative stored BYTEA columns (jobs.input_bytes, results.data_bytes,
-// publications.value_bytes), and verifies per-job accounting columns (F03).
+// recomputes active slots, authoritative stored BYTEA totals (jobs.input_bytes,
+// results.data_bytes, publications.value_bytes), AND independent expected
+// reservations derived from each job's immutable pipeline_revisions snapshot
+// and lifecycle state, while verifying required/prohibited result & publication
+// artifact presence invariants (F09/F10).
 //
-// On any discrepancy it latches capacityDrifted=true (blocking new admission
-// and requeue while preserving authorized duplicate replay) and returns
-// ErrCapacityDrift without silently repairing counters. After authorized
-// out-of-band operator repair, a subsequent passing ReconcileCapacity clears the latch.
+// Shared durable integrity gate semantics (F09):
+//   - On any discrepancy, while STILL holding the capacity lock, it durably
+//     commits integrity_blocked=TRUE without modifying accounting counters, then
+//     returns ErrCapacityDrift. All Store instances and restarted processes see
+//     the blocked state immediately; T1 new admissions and T9 requeues fail
+//     closed with ErrCapacityDrift while authorized historical replays (200) and
+//     conflicts (409) remain resolvable, and already-admitted T4/T5/reaper drain
+//     operations may proceed without stalling active leases.
+//   - If ReconcileCapacity itself cannot complete (DB error/timeout), it fails
+//     without clearing any existing integrity_blocked state.
+//   - Only after authorized out-of-band repair and a subsequent passing
+//     ReconcileCapacity does the transaction commit integrity_blocked=FALSE.
 func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDriftReport, error) {
 	var report application.CapacityDriftReport
 	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		report = application.CapacityDriftReport{}
 		// Global Lock #1: serialize against all T1/T4/T5/Reaper/T9 capacity mutations.
 		if err := tx.QueryRow(ctx, `
-			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes, updated_at
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes,
+			       integrity_blocked, integrity_blocked_at, integrity_checked_at, updated_at
 			FROM eventworks.capacity
 			WHERE id = 1
 			FOR UPDATE`,
@@ -1149,35 +1176,61 @@ func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDrif
 			&report.Persisted.ActiveJobs,
 			&report.Persisted.ActualLogicalBytes,
 			&report.Persisted.ReservedLogicalBytes,
+			&report.Persisted.IntegrityBlocked,
+			&report.Persisted.IntegrityBlockedAt,
+			&report.Persisted.IntegrityCheckedAt,
 			&report.Persisted.UpdatedAt,
 		); err != nil {
 			return err
 		}
+		if report.Persisted.IntegrityBlockedAt != nil {
+			t := report.Persisted.IntegrityBlockedAt.UTC()
+			report.Persisted.IntegrityBlockedAt = &t
+		}
+		report.Persisted.IntegrityCheckedAt = report.Persisted.IntegrityCheckedAt.UTC()
 		report.Persisted.UpdatedAt = report.Persisted.UpdatedAt.UTC()
 
 		var (
-			activeCount    int64
-			inputBytesSum  int64
-			resultBytesSum int64
-			pubBytesSum    int64
-			reservedSum    int64
-			perJobMismatch int64
-			dbNow          time.Time
+			activeCount         int64
+			inputBytesSum       int64
+			resultBytesSum      int64
+			pubBytesSum         int64
+			expectedReservedSum int64
+			perJobMismatch      int64
+			dbNow               time.Time
 		)
+		// F10: Recompute expected reservations independently from immutable pipeline_revisions
+		// + lifecycle state, and verify result/publication artifact presence invariants.
 		if err := tx.QueryRow(ctx, `
 			SELECT
 				COUNT(*) FILTER (WHERE j.status NOT IN ('PROCESSING_FAILED', 'PUBLISH_FAILED', 'COMPLETED')),
 				COALESCE(SUM(octet_length(j.input_bytes)), 0),
 				COALESCE(SUM(COALESCE(octet_length(r.data_bytes), 0)), 0),
 				COALESCE(SUM(COALESCE(octet_length(p.value_bytes), 0)), 0),
-				COALESCE(SUM(j.reserved_bytes), 0),
+				COALESCE(SUM(
+					CASE
+						WHEN j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')
+							THEN pr.max_result_bytes + pr.max_event_value_bytes
+						ELSE 0
+					END
+				), 0),
 				COUNT(*) FILTER (
 					WHERE j.input_bytes_len <> octet_length(j.input_bytes)
 					   OR j.committed_bytes <> (COALESCE(octet_length(r.data_bytes), 0) + COALESCE(octet_length(p.value_bytes), 0))
-					   OR (j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING', 'PUBLISH_FAILED', 'COMPLETED', 'PROCESSING_FAILED') AND j.reserved_bytes <> 0)
+					   OR j.reserved_bytes <> (
+							CASE
+								WHEN j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')
+									THEN pr.max_result_bytes + pr.max_event_value_bytes
+								ELSE 0
+							END
+					   )
+					   OR (j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING', 'PROCESSING_FAILED') AND (r.job_id IS NOT NULL OR p.job_id IS NOT NULL))
+					   OR (j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING', 'PUBLISH_FAILED', 'COMPLETED') AND (r.job_id IS NULL OR p.job_id IS NULL))
 				),
 				clock_timestamp()
 			FROM eventworks.jobs j
+			JOIN eventworks.pipeline_revisions pr
+			  ON pr.pipeline_id = j.pipeline_id AND pr.revision = j.pipeline_revision
 			LEFT JOIN eventworks.results r ON r.job_id = j.id
 			LEFT JOIN eventworks.publications p ON p.job_id = j.id`,
 		).Scan(
@@ -1185,7 +1238,7 @@ func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDrif
 			&inputBytesSum,
 			&resultBytesSum,
 			&pubBytesSum,
-			&reservedSum,
+			&expectedReservedSum,
 			&perJobMismatch,
 			&dbNow,
 		); err != nil {
@@ -1204,7 +1257,7 @@ func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDrif
 		report.Recomputed = application.CapacitySnapshot{
 			ActiveJobs:           activeCount,
 			ActualLogicalBytes:   actualTotal,
-			ReservedLogicalBytes: reservedSum,
+			ReservedLogicalBytes: expectedReservedSum,
 			UpdatedAt:            dbNow.UTC(),
 		}
 		report.PerJobMismatchCount = perJobMismatch
@@ -1212,16 +1265,53 @@ func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDrif
 			report.Persisted.ActiveJobs == report.Recomputed.ActiveJobs &&
 			report.Persisted.ActualLogicalBytes == report.Recomputed.ActualLogicalBytes &&
 			report.Persisted.ReservedLogicalBytes == report.Recomputed.ReservedLogicalBytes
+
+		// F09: Persist the shared integrity gate state INSIDE the capacity lock before commit.
+		// Never silently repair accounting counters; return nil from runInTx so the
+		// integrity_blocked=TRUE flag actually commits durably across all instances!
+		if !report.Consistent {
+			var blockedAt, checkedAt time.Time
+			if err := tx.QueryRow(ctx, `
+				UPDATE eventworks.capacity
+				   SET integrity_blocked = TRUE,
+				       integrity_blocked_at = COALESCE(integrity_blocked_at, clock_timestamp()),
+				       integrity_checked_at = clock_timestamp(),
+				       updated_at = clock_timestamp()
+				 WHERE id = 1
+				 RETURNING integrity_blocked_at, integrity_checked_at`,
+			).Scan(&blockedAt, &checkedAt); err != nil {
+				return err
+			}
+			bUTC := blockedAt.UTC()
+			report.Persisted.IntegrityBlocked = true
+			report.Persisted.IntegrityBlockedAt = &bUTC
+			report.Persisted.IntegrityCheckedAt = checkedAt.UTC()
+			return nil
+		}
+
+		var checkedAt time.Time
+		if err := tx.QueryRow(ctx, `
+			UPDATE eventworks.capacity
+			   SET integrity_blocked = FALSE,
+			       integrity_blocked_at = NULL,
+			       integrity_checked_at = clock_timestamp(),
+			       updated_at = clock_timestamp()
+			 WHERE id = 1
+			 RETURNING integrity_checked_at`,
+		).Scan(&checkedAt); err != nil {
+			return err
+		}
+		report.Persisted.IntegrityBlocked = false
+		report.Persisted.IntegrityBlockedAt = nil
+		report.Persisted.IntegrityCheckedAt = checkedAt.UTC()
 		return nil
 	})
 	if err != nil {
 		return application.CapacityDriftReport{}, err
 	}
 	if !report.Consistent {
-		s.capacityDrifted.Store(true)
 		return report, application.ErrCapacityDrift
 	}
-	s.capacityDrifted.Store(false)
 	return report, nil
 }
 

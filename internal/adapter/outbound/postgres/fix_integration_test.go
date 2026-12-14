@@ -391,8 +391,9 @@ func TestPostgresF03CapacityReconciliationAndFailClosedGate(t *testing.T) {
 	if !errors.Is(err, application.ErrCapacityDrift) || repJobDrift.Consistent || repJobDrift.PerJobMismatchCount != 1 {
 		t.Fatalf("per-job committed_bytes corruption = (%+v, %v), want ErrCapacityDrift mismatch=1", repJobDrift, err)
 	}
-	if !store.CapacityDrifted() {
-		t.Fatal("expected Store.CapacityDrifted() == true after drift detection")
+	capBlocked, err := store.GetCapacity(ctx)
+	if err != nil || !capBlocked.IntegrityBlocked || capBlocked.IntegrityBlockedAt == nil {
+		t.Fatalf("expected shared integrity_blocked=true after drift detection, got (%+v, %v)", capBlocked, err)
 	}
 
 	// 3. Fail-closed admission gate: NEW admission rejected with ErrCapacityDrift,
@@ -433,8 +434,9 @@ func TestPostgresF03CapacityReconciliationAndFailClosedGate(t *testing.T) {
 	if repClean, err := store.ReconcileCapacity(ctx); err != nil || !repClean.Consistent {
 		t.Fatalf("ReconcileCapacity after authorized repair = (%+v, %v)", repClean, err)
 	}
-	if store.CapacityDrifted() {
-		t.Fatal("expected drift latch cleared after passing ReconcileCapacity")
+	capUnblocked, err := store.GetCapacity(ctx)
+	if err != nil || capUnblocked.IntegrityBlocked || capUnblocked.IntegrityBlockedAt != nil {
+		t.Fatalf("expected shared integrity_blocked cleared after passing ReconcileCapacity, got (%+v, %v)", capUnblocked, err)
 	}
 	if outUnblocked, err := admitSvc.Admit(ctx, cmdNew); err != nil || outUnblocked.Status != application.AdmissionStatusCreated {
 		t.Fatalf("new admission after repair = (%+v, %v), want CREATED", outUnblocked, err)
@@ -608,5 +610,296 @@ func TestPostgresF07RenewalLockWait(t *testing.T) {
 	_ = lockTx2.Rollback(ctx)
 	if err := <-renewErrCh2; !errors.Is(err, application.ErrStaleLease) {
 		t.Fatalf("F07 RenewLease lock-wait crossing processing_deadline err = %v, want ErrStaleLease", err)
+	}
+}
+
+// =============================================================================
+// F09: Shared Durable Capacity Integrity Gate Across Store A, Store B, T9, Replay & Restart
+// =============================================================================
+func TestPostgresF09SharedDurableCapacityIntegrityGate(t *testing.T) {
+	env := requireRealPostgres(t)
+	ctx := context.Background()
+	migPool, storeA := resetAndMigrate(t, env)
+
+	// Open Store B against the exact same clean DB BEFORE any drift injection!
+	storeB, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN))
+	if err != nil {
+		t.Fatalf("open Store B: %v", err)
+	}
+	defer storeB.Close()
+
+	rev1 := makeTransformSnapshot(t, "default-transform", "1", 1, 120*time.Second)
+	_ = storeA.PutRevision(ctx, rev1)
+	_ = storeA.SetActivation(ctx, application.PipelineActivation{Pipeline: rev1.Pipeline, ActiveRevision: rev1.Revision, Enabled: true})
+
+	authz := makeTestAuthorizer(t)
+	compiler := schema.NewCompiler(schema.DefaultValidatorOptions())
+	limits := execution.AdmissionLimits{MaxActiveJobs: 100, MaxLogicalBytes: 512 << 20}
+	admitA, _ := execution.NewAdmissionService(authz, storeA, storeA, compiler, limits)
+	admitB, _ := execution.NewAdmissionService(authz, storeB, storeB, compiler, limits)
+	requeueB, _ := execution.NewRequeueService(authz, storeB, storeB, storeB, limits)
+
+	alice := makePrincipal(t, "alice", "submitter")
+	op := makePrincipal(t, "ops-1", "operator")
+	body := []byte(`{"entity_id":"f09","value":10}`)
+	fp := application.ComputeBodyFingerprint(body)
+
+	// Admit job 1 (kept ACCEPTED) and job 2 (failed into retryable PROCESSING_FAILED for T9 test).
+	k1, _ := application.ParseIdempotencyKey("f09-existing-1")
+	cmd1, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, k1, fp, body, nil, "")
+	out1, err := admitA.Admit(ctx, cmd1)
+	if err != nil || out1.Status != application.AdmissionStatusCreated {
+		t.Fatalf("admit job 1: (%+v, %v)", out1, err)
+	}
+	k2, _ := application.ParseIdempotencyKey("f09-failed-2")
+	cmd2, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, k2, fp, body, nil, "")
+	out2, err := admitB.Admit(ctx, cmd2)
+	if err != nil {
+		t.Fatalf("admit job 2: %v", err)
+	}
+	claims, _ := storeB.ClaimJobs(ctx, "w-f09", 2, 30*time.Second)
+	var failClaim application.JobClaim
+	for _, c := range claims {
+		if c.JobID == out2.Job.JobID {
+			failClaim = c
+		}
+	}
+	if _, err := storeB.RecordProcessingFailure(ctx, application.ProcessingFailureCommit{
+		JobID: failClaim.JobID, LeaseOwner: failClaim.LeaseOwner, LeaseFence: failClaim.LeaseFence,
+		Retryable: true, FailureCode: "PROCESSOR_TRANSIENT", Backoff: 0, Reason: "exhausted attempt 1",
+	}); err != nil {
+		t.Fatalf("fail job 2: %v", err)
+	}
+
+	// Capture clean capacity counters before drift injection.
+	cleanCap, err := storeA.GetCapacity(ctx)
+	if err != nil || cleanCap.IntegrityBlocked || cleanCap.ActiveJobs != 1 {
+		t.Fatalf("clean capacity = (%+v, %v), want active=1 unblocked", cleanCap, err)
+	}
+
+	// Inject controlled accounting drift (+5 active_jobs) via migrator.
+	if _, err := migPool.Exec(ctx, `UPDATE eventworks.capacity SET active_jobs = active_jobs + 5 WHERE id = 1`); err != nil {
+		t.Fatalf("inject drift: %v", err)
+	}
+
+	// Detect drift ONLY through Store A -> must durably commit integrity_blocked=TRUE WITHOUT repairing active_jobs!
+	repA, err := storeA.ReconcileCapacity(ctx)
+	if !errors.Is(err, application.ErrCapacityDrift) || repA.Consistent || !repA.Persisted.IntegrityBlocked {
+		t.Fatalf("Store A ReconcileCapacity = (%+v, %v), want ErrCapacityDrift + persisted integrity_blocked=true", repA, err)
+	}
+	// Assert actual DB row persisted integrity_blocked=TRUE and left corrupted active_jobs untouched!
+	var dbBlocked bool
+	var dbActive int64
+	if err := migPool.QueryRow(ctx, `SELECT integrity_blocked, active_jobs FROM eventworks.capacity WHERE id = 1`).Scan(&dbBlocked, &dbActive); err != nil {
+		t.Fatalf("inspect DB capacity: %v", err)
+	}
+	if !dbBlocked || dbActive != cleanCap.ActiveJobs+5 {
+		t.Fatalf("DB capacity = (blocked=%t, active=%d), want (true, %d) with zero silent repair", dbBlocked, dbActive, cleanCap.ActiveJobs+5)
+	}
+
+	// BOTH Store A and Store B (opened BEFORE drift!) MUST reject new admissions!
+	kNewA, _ := application.ParseIdempotencyKey("f09-blocked-a")
+	cmdNewA, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, kNewA, fp, body, nil, "")
+	if _, err := admitA.Admit(ctx, cmdNewA); !errors.Is(err, application.ErrCapacityDrift) {
+		t.Fatalf("Store A new admission err = %v, want ErrCapacityDrift", err)
+	}
+	kNewB, _ := application.ParseIdempotencyKey("f09-blocked-b")
+	cmdNewB, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, kNewB, fp, body, nil, "")
+	if _, err := admitB.Admit(ctx, cmdNewB); !errors.Is(err, application.ErrCapacityDrift) {
+		t.Fatalf("Store B (pre-opened!) new admission err = %v, want ErrCapacityDrift", err)
+	}
+
+	// T9 Requeue MUST fail closed while blocked!
+	if _, err := requeueB.RequeueProcessing(ctx, op, out2.Job.JobID, "blocked_requeue"); !errors.Is(err, application.ErrCapacityDrift) {
+		t.Fatalf("T9 RequeueProcessing while blocked err = %v, want ErrCapacityDrift", err)
+	}
+
+	// Authorized identical replay STILL succeeds on BOTH Store A and Store B!
+	if rA, err := admitA.Admit(ctx, cmd1); err != nil || rA.Status != application.AdmissionStatusReplayed || rA.Job.JobID != out1.Job.JobID {
+		t.Fatalf("Store A replay while blocked = (%+v, %v)", rA, err)
+	}
+	if rB, err := admitB.Admit(ctx, cmd1); err != nil || rB.Status != application.AdmissionStatusReplayed || rB.Job.JobID != out1.Job.JobID {
+		t.Fatalf("Store B replay while blocked = (%+v, %v)", rB, err)
+	}
+
+	// Conflicting replay preserves established 409 conflict semantics!
+	diffBody := []byte(`{"entity_id":"f09","value":999}`)
+	cmdConflict, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, k1, application.ComputeBodyFingerprint(diffBody), diffBody, nil, "")
+	if _, err := admitB.Admit(ctx, cmdConflict); !errors.Is(err, application.ErrIdempotencyConflict) {
+		t.Fatalf("Store B conflicting replay while blocked err = %v, want ErrIdempotencyConflict", err)
+	}
+
+	// Concurrent reconciliation + concurrent admissions cannot bypass the shared gate!
+	var wg sync.WaitGroup
+	bypassed := make(chan string, 10)
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		idx := i
+		go func() {
+			defer wg.Done()
+			ki, _ := application.ParseIdempotencyKey(fmt.Sprintf("f09-race-%02d", idx))
+			c, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, ki, fp, body, nil, "")
+			if out, e := admitB.Admit(ctx, c); !errors.Is(e, application.ErrCapacityDrift) {
+				bypassed <- fmt.Sprintf("admit %d returned (%+v, %v)", idx, out, e)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = storeA.ReconcileCapacity(ctx)
+		}()
+	}
+	wg.Wait()
+	close(bypassed)
+	for msg := range bypassed {
+		t.Fatalf("concurrent admission bypassed shared integrity gate: %s", msg)
+	}
+
+	// Process restart preserves fail-closed behavior (fresh NewStore refuses startup with ErrCapacityDrift).
+	if _, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN)); !errors.Is(err, application.ErrCapacityDrift) {
+		t.Fatalf("restarted NewStore while drifted err = %v, want ErrCapacityDrift", err)
+	}
+
+	// Verify still NO automatic counter repair and ZERO extra jobs admitted!
+	var jobCnt int
+	_ = migPool.QueryRow(ctx, `SELECT COUNT(*) FROM eventworks.jobs`).Scan(&jobCnt)
+	_ = migPool.QueryRow(ctx, `SELECT active_jobs FROM eventworks.capacity WHERE id = 1`).Scan(&dbActive)
+	if jobCnt != 2 || dbActive != cleanCap.ActiveJobs+5 {
+		t.Fatalf("state before repair: jobs=%d active=%d, want 2 and %d", jobCnt, dbActive, cleanCap.ActiveJobs+5)
+	}
+
+	// Authorized out-of-band repair + passing ReconcileCapacity clears the shared gate!
+	if _, err := migPool.Exec(ctx, `UPDATE eventworks.capacity SET active_jobs = $1 WHERE id = 1`, cleanCap.ActiveJobs); err != nil {
+		t.Fatalf("authorized repair: %v", err)
+	}
+	repClean, err := storeA.ReconcileCapacity(ctx)
+	if err != nil || !repClean.Consistent || repClean.Persisted.IntegrityBlocked {
+		t.Fatalf("ReconcileCapacity after repair = (%+v, %v)", repClean, err)
+	}
+
+	// BOTH Store A and Store B can now admit eligible new work cleanly!
+	if outA, err := admitA.Admit(ctx, cmdNewA); err != nil || outA.Status != application.AdmissionStatusCreated {
+		t.Fatalf("Store A admit after repair = (%+v, %v)", outA, err)
+	}
+	if outB, err := admitB.Admit(ctx, cmdNewB); err != nil || outB.Status != application.AdmissionStatusCreated {
+		t.Fatalf("Store B admit after repair = (%+v, %v)", outB, err)
+	}
+	if finalRep, err := storeB.ReconcileCapacity(ctx); err != nil || !finalRep.Consistent {
+		t.Fatalf("final ReconcileCapacity = (%+v, %v)", finalRep, err)
+	}
+}
+
+// =============================================================================
+// F10: Independent Reservation & Lifecycle Artifact Reconciliation + Section 5 T4 Reconcile State Check
+// =============================================================================
+func TestPostgresF10IndependentReservationAndArtifactReconciliation(t *testing.T) {
+	env := requireRealPostgres(t)
+	ctx := context.Background()
+	migPool, store := resetAndMigrate(t, env)
+
+	rev1 := makeTransformSnapshot(t, "default-transform", "1", 3, 120*time.Second)
+	_ = store.PutRevision(ctx, rev1)
+	_ = store.SetActivation(ctx, application.PipelineActivation{Pipeline: rev1.Pipeline, ActiveRevision: rev1.Revision, Enabled: true})
+
+	authz := makeTestAuthorizer(t)
+	compiler := schema.NewCompiler(schema.DefaultValidatorOptions())
+	admitSvc, _ := execution.NewAdmissionService(authz, store, store, compiler, execution.AdmissionLimits{
+		MaxActiveJobs: 100, MaxLogicalBytes: 512 << 20,
+	})
+	alice := makePrincipal(t, "alice", "submitter")
+	body := []byte(`{"entity_id":"f10","value":3}`)
+	fp := application.ComputeBodyFingerprint(body)
+
+	// Admit job 1 (ACCEPTED) and job 2 (run through T4 -> PUBLISH_PENDING).
+	k1, _ := application.ParseIdempotencyKey("f10-accepted")
+	cmd1, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, k1, fp, body, nil, "")
+	out1, _ := admitSvc.Admit(ctx, cmd1)
+
+	k2, _ := application.ParseIdempotencyKey("f10-published")
+	cmd2, _ := application.NewAdmissionCommand(alice, rev1.Pipeline, k2, fp, body, nil, "")
+	out2, _ := admitSvc.Admit(ctx, cmd2)
+
+	// Claim and complete job 2 via T4.
+	claims, _ := store.ClaimJobs(ctx, "w-f10", 2, 30*time.Second)
+	var c1, c2 application.JobClaim
+	for _, c := range claims {
+		if c.JobID == out1.Job.JobID {
+			c1 = c
+		} else if c.JobID == out2.Job.JobID {
+			c2 = c
+		}
+	}
+	ev2, _ := domain.ParseEventID("evt-f10-2")
+	res2 := json.RawMessage(`{"entity_id":"f10","processed_value":3}`)
+	if err := store.CommitResultAndOutbox(ctx, application.ResultAndOutboxCommit{
+		JobID: c2.JobID, LeaseOwner: c2.LeaseOwner, LeaseFence: c2.LeaseFence,
+		Processor: rev1.Processor, ResultBytes: res2, OutputSchemaDigest: rev1.OutputSchemaDigest,
+		EventID: ev2, Topic: rev1.Topic, PartitionKey: []byte("f10"),
+		EventValueBytes:        json.RawMessage(`{"ok":true}`),
+		MaxPublicationAttempts: rev1.MaxPublicationAttempts, PublicationDeadline: rev1.PublicationDeadline,
+	}); err != nil {
+		t.Fatalf("T4 job 2: %v", err)
+	}
+
+	// Baseline clean.
+	if rep, err := store.ReconcileCapacity(ctx); err != nil || !rep.Consistent {
+		t.Fatalf("baseline F10 reconcile = (%+v, %v)", rep, err)
+	}
+
+	// 1. Matching-but-incorrect reservation: lower BOTH jobs.reserved_bytes AND capacity.reserved_logical_bytes by 50!
+	// Independent check against pipeline_revisions (max_result_bytes + max_event_value_bytes) MUST catch it!
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.jobs SET reserved_bytes = reserved_bytes - 50 WHERE id = $1`, c1.JobID.String())
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.capacity SET reserved_logical_bytes = reserved_logical_bytes - 50 WHERE id = 1`)
+	repRes, err := store.ReconcileCapacity(ctx)
+	if !errors.Is(err, application.ErrCapacityDrift) || repRes.Consistent || repRes.PerJobMismatchCount != 1 {
+		t.Fatalf("F10 matching-but-incorrect reservation = (%+v, %v), want ErrCapacityDrift mismatch=1", repRes, err)
+	}
+	// Restore reservation and verify clean again.
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.jobs SET reserved_bytes = reserved_bytes + 50 WHERE id = $1`, c1.JobID.String())
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.capacity SET reserved_logical_bytes = reserved_logical_bytes + 50 WHERE id = 1`)
+	if rep, err := store.ReconcileCapacity(ctx); err != nil || !rep.Consistent {
+		t.Fatalf("restore after F10.1 = (%+v, %v)", rep, err)
+	}
+
+	// 2. Nonzero reservation on post-T4 PUBLISH_PENDING job (matching capacity row!) MUST be caught!
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.jobs SET reserved_bytes = 100 WHERE id = $1`, c2.JobID.String())
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.capacity SET reserved_logical_bytes = reserved_logical_bytes + 100 WHERE id = 1`)
+	if rep, err := store.ReconcileCapacity(ctx); !errors.Is(err, application.ErrCapacityDrift) || rep.PerJobMismatchCount != 1 {
+		t.Fatalf("F10 post-T4 nonzero reservation = (%+v, %v), want ErrCapacityDrift mismatch=1", rep, err)
+	}
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.jobs SET reserved_bytes = 0 WHERE id = $1`, c2.JobID.String())
+	_, _ = migPool.Exec(ctx, `UPDATE eventworks.capacity SET reserved_logical_bytes = reserved_logical_bytes - 100 WHERE id = 1`)
+	if _, err := store.ReconcileCapacity(ctx); err != nil {
+		t.Fatalf("restore after F10.2: %v", err)
+	}
+
+	// 3. Inappropriate committed artifact during PROCESSING + Section 5 ReconcileResultCommit state filter!
+	evBad, _ := domain.ParseEventID("evt-f10-corrupt")
+	_, _ = migPool.Exec(ctx, `
+		INSERT INTO eventworks.results (job_id, data_bytes, output_schema_digest, processor_id, processor_version)
+		VALUES ($1, $2, $3, 'transform', '1.0.0')`, c1.JobID.String(), []byte(res2), rev1.OutputSchemaDigest)
+	_, _ = migPool.Exec(ctx, `
+		INSERT INTO eventworks.publications (event_id, job_id, topic, partition_key, value_bytes, state, max_attempts, deadline, next_at)
+		VALUES ($1, $2, $3, 'f10'::bytea, '{"ok":true}'::bytea, 'PENDING', 3, clock_timestamp() + interval '120s', clock_timestamp())`,
+		evBad.String(), c1.JobID.String(), rev1.Topic)
+
+	// Section 5: ReconcileResultCommit MUST NOT treat a PROCESSING job with orphaned artifacts as committed!
+	recCorrupt, err := store.ReconcileResultCommit(ctx, c1.JobID, evBad, res2)
+	if err != nil || recCorrupt.Status != application.ResultReconcileUnresolved {
+		t.Fatalf("Section 5 ReconcileResultCommit on PROCESSING job = (%+v, %v), want UNRESOLVED", recCorrupt, err)
+	}
+	// F10: ReconcileCapacity MUST flag the inappropriate artifact on PROCESSING job!
+	if rep, err := store.ReconcileCapacity(ctx); !errors.Is(err, application.ErrCapacityDrift) || rep.PerJobMismatchCount < 1 {
+		t.Fatalf("F10 inappropriate artifact during PROCESSING = (%+v, %v), want ErrCapacityDrift", rep, err)
+	}
+	_, _ = migPool.Exec(ctx, `DELETE FROM eventworks.publications WHERE job_id = $1`, c1.JobID.String())
+	_, _ = migPool.Exec(ctx, `DELETE FROM eventworks.results WHERE job_id = $1`, c1.JobID.String())
+	if _, err := store.ReconcileCapacity(ctx); err != nil {
+		t.Fatalf("restore after F10.3: %v", err)
+	}
+
+	// 4. Missing required publication on PUBLISH_PENDING job MUST be caught!
+	_, _ = migPool.Exec(ctx, `DELETE FROM eventworks.publications WHERE job_id = $1`, c2.JobID.String())
+	if rep, err := store.ReconcileCapacity(ctx); !errors.Is(err, application.ErrCapacityDrift) || rep.PerJobMismatchCount < 1 {
+		t.Fatalf("F10 missing publication on PUBLISH_PENDING = (%+v, %v), want ErrCapacityDrift", rep, err)
 	}
 }

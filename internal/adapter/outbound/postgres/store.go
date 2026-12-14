@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -25,7 +24,7 @@ import (
 
 const (
 	// CurrentSchemaVersion is the expected eventworks.schema_migrations version for EW-PR04.
-	CurrentSchemaVersion = 1
+	CurrentSchemaVersion = 2
 
 	maxTxRetries = 3
 )
@@ -131,7 +130,6 @@ type Store struct {
 	opTimeout             time.Duration
 	expectedSchemaVersion int
 	hooks                 *FaultHooks
-	capacityDrifted       atomic.Bool
 }
 
 // OpenPool validates cfg and opens a bounded pgxpool.Pool without asserting
@@ -194,20 +192,14 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
-	// F03: Bounded startup reconciliation gate — fail closed if persisted capacity
-	// accounting does not match authoritative stored BYTEA rows at startup.
+	// F03/F09: Bounded startup reconciliation gate — fail closed if persisted capacity
+	// accounting does not match authoritative stored BYTEA/revision/artifact state.
+	// Any detected drift is durably persisted to eventworks.capacity.integrity_blocked.
 	if _, err := s.ReconcileCapacity(ctx); err != nil {
 		pool.Close()
 		return nil, err
 	}
 	return s, nil
-}
-
-// CapacityDrifted reports whether this Store instance currently holds a fail-closed
-// drift latch from a failed ReconcileCapacity check. Clearing the latch requires
-// authorized out-of-band repair followed by a passing ReconcileCapacity call.
-func (s *Store) CapacityDrifted() bool {
-	return s != nil && s.capacityDrifted.Load()
 }
 
 // SetFaultHooks installs optional test-only fault injection hooks.

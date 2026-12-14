@@ -39,7 +39,7 @@ type pgEnv struct {
 	migratorDSN string
 	runtimeDSN  string
 	runtimeRole string
-	expectedDB  string
+	target      validatedDestructiveTarget
 }
 
 func requireRealPostgres(t *testing.T) pgEnv {
@@ -53,12 +53,12 @@ func requireRealPostgres(t *testing.T) pgEnv {
 	if mig == "" || run == "" {
 		t.Skip("real PostgreSQL integration test requires EVENTWORKS_TEST_PG_MIGRATOR_DSN and EVENTWORKS_TEST_PG_RUNTIME_DSN")
 	}
-	// F05-B: Refuse destructive test execution without explicit opt-in and disposable *_test DB identity.
-	dbName, err := validateDestructiveTestEnv(os.Getenv(destructiveOptInEnv), mig, run)
+	// F05-B & F11: Validate effective parsed pgx connection identities, roles, and opt-in token.
+	target, err := validateDestructiveTestEnv(os.Getenv(destructiveOptInEnv), mig, run, role)
 	if err != nil {
-		t.Fatalf("F05-B destructive test safety gate blocked execution: %v", err)
+		t.Fatalf("F05-B/F11 destructive test safety gate blocked execution: %v", err)
 	}
-	return pgEnv{migratorDSN: mig, runtimeDSN: run, runtimeRole: role, expectedDB: dbName}
+	return pgEnv{migratorDSN: mig, runtimeDSN: run, runtimeRole: role, target: target}
 }
 
 func testPGConfig(dsn string) postgres.Config {
@@ -89,24 +89,38 @@ func resetAndMigrate(t *testing.T, env pgEnv) (*pgxpool.Pool, *postgres.Store) {
 	}
 	t.Cleanup(migPool.Close)
 
-	// F05-B: Verify live database identity AND explicit PostgreSQL isolation marker
-	// BEFORE executing any destructive DROP SCHEMA statement.
-	var actualDB string
-	var dbComment *string
-	if err := migPool.QueryRow(ctx, `
-		SELECT current_database(), shobj_description(oid, 'pg_database')
-		FROM pg_database
-		WHERE datname = current_database()`,
-	).Scan(&actualDB, &dbComment); err != nil {
-		t.Fatalf("F05-B verify disposable test database marker: %v", err)
-	}
-	if actualDB != env.expectedDB || dbComment == nil || *dbComment != disposableDBCommentTag {
-		gotComment := "<nil>"
-		if dbComment != nil {
-			gotComment = *dbComment
+	// F05-B & F11: Verify live database identity, effective port, distinct roles, AND
+	// PostgreSQL isolation marker on BOTH migrator and runtime connections BEFORE DROP SCHEMA.
+	verifyLiveConn := func(label string, pool *pgxpool.Pool, wantUser string) int {
+		var actualDB, actualUser string
+		var srvPort int
+		var dbComment *string
+		if err := pool.QueryRow(ctx, `
+			SELECT current_database(), current_user, COALESCE(inet_server_port(), 0), shobj_description(oid, 'pg_database')
+			FROM pg_database
+			WHERE datname = current_database()`,
+		).Scan(&actualDB, &actualUser, &srvPort, &dbComment); err != nil {
+			t.Fatalf("F11 verify live %s connection identity: %v", label, err)
 		}
-		t.Fatalf("F05-B refused destructive reset: db=%q (want %q), comment=%q (want %q)",
-			actualDB, env.expectedDB, gotComment, disposableDBCommentTag)
+		if actualDB != env.target.Database || actualUser != wantUser || dbComment == nil || *dbComment != disposableDBCommentTag {
+			gotComment := "<nil>"
+			if dbComment != nil {
+				gotComment = *dbComment
+			}
+			t.Fatalf("F11 refused destructive reset (%s): db=%q (want %q), user=%q (want %q), comment=%q (want %q)",
+				label, actualDB, env.target.Database, actualUser, wantUser, gotComment, disposableDBCommentTag)
+		}
+		return srvPort
+	}
+	migPort := verifyLiveConn("migrator", migPool, env.target.MigratorUser)
+	rtCheckPool, err := postgres.OpenPool(ctx, testPGConfig(env.runtimeDSN))
+	if err != nil {
+		t.Fatalf("F11 open runtime check pool: %v", err)
+	}
+	rtPort := verifyLiveConn("runtime", rtCheckPool, env.target.RuntimeUser)
+	rtCheckPool.Close()
+	if migPort != rtPort {
+		t.Fatalf("F11 refused destructive reset: live migrator port (%d) != runtime port (%d)", migPort, rtPort)
 	}
 
 	if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
@@ -229,10 +243,10 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 	ctx := context.Background()
 	migPool, store := resetAndMigrate(t, env)
 
-	// 1. Repeat invocation safety (idempotent).
+	// 1. Repeat invocation safety (idempotent at CurrentSchemaVersion=2).
 	ver, err := postgres.Migrate(ctx, migPool, migrations.FS)
-	if err != nil || ver != 1 {
-		t.Fatalf("repeat Migrate = (%d, %v), want (1, nil)", ver, err)
+	if err != nil || ver != postgres.CurrentSchemaVersion {
+		t.Fatalf("repeat Migrate = (%d, %v), want (%d, nil)", ver, err, postgres.CurrentSchemaVersion)
 	}
 
 	// 2. Concurrent migration mutual exclusion via PostgreSQL advisory lock.
@@ -247,7 +261,7 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 				errs <- mErr
 				return
 			}
-			if v != 1 {
+			if v != postgres.CurrentSchemaVersion {
 				errs <- fmt.Errorf("unexpected version %d", v)
 			}
 		}()
@@ -258,20 +272,25 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		t.Fatalf("concurrent Migrate failed: %v", e)
 	}
 
-	// 3. Test-only failed migration rollback (0002_bad.sql creates a table then fails).
+	// 3. Test-only failed migration rollback (0003_bad.sql creates a table then fails).
 	m1Raw, err := migrations.FS.ReadFile("0001_initial.sql")
 	if err != nil {
 		t.Fatalf("read 0001_initial.sql: %v", err)
 	}
+	m2Raw, err := migrations.FS.ReadFile("0002_capacity_integrity_gate.sql")
+	if err != nil {
+		t.Fatalf("read 0002_capacity_integrity_gate.sql: %v", err)
+	}
 	badFS := fstest.MapFS{
-		"0001_initial.sql": &fstest.MapFile{Data: m1Raw},
-		"0002_bad.sql": &fstest.MapFile{Data: []byte(`
+		"0001_initial.sql":                 &fstest.MapFile{Data: m1Raw},
+		"0002_capacity_integrity_gate.sql": &fstest.MapFile{Data: m2Raw},
+		"0003_bad.sql": &fstest.MapFile{Data: []byte(`
 			CREATE TABLE eventworks.should_rollback (id INT PRIMARY KEY);
 			SELECT 1 / 0;
 		`)},
 	}
 	if _, err := postgres.Migrate(ctx, migPool, badFS); err == nil {
-		t.Fatal("expected failing migration 0002_bad.sql to fail")
+		t.Fatal("expected failing migration 0003_bad.sql to fail")
 	}
 	var rolledBackTableExists bool
 	if err := migPool.QueryRow(ctx, `SELECT to_regclass('eventworks.should_rollback') IS NOT NULL`).Scan(&rolledBackTableExists); err != nil {
@@ -281,9 +300,34 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		t.Fatal("failed migration did NOT roll back CREATE TABLE")
 	}
 	var maxVer int
-	if err := migPool.QueryRow(ctx, `SELECT MAX(version) FROM eventworks.schema_migrations`).Scan(&maxVer); err != nil || maxVer != 1 {
-		t.Fatalf("schema_migrations version after rollback = (%d, %v), want (1, nil)", maxVer, err)
+	if err := migPool.QueryRow(ctx, `SELECT MAX(version) FROM eventworks.schema_migrations`).Scan(&maxVer); err != nil || maxVer != postgres.CurrentSchemaVersion {
+		t.Fatalf("schema_migrations version after rollback = (%d, %v), want (%d, nil)", maxVer, err, postgres.CurrentSchemaVersion)
 	}
+
+	// 3b. Real upgrade evidence: apply ONLY 0001_initial.sql, verify version=1, then upgrade to 0002!
+	t.Run("upgrade_0001_to_0002_preserves_checksum_and_rows", func(t *testing.T) {
+		if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
+			t.Fatalf("drop for upgrade test: %v", err)
+		}
+		v1OnlyFS := fstest.MapFS{"0001_initial.sql": &fstest.MapFile{Data: m1Raw}}
+		v1, err := postgres.Migrate(ctx, migPool, v1OnlyFS)
+		if err != nil || v1 != 1 {
+			t.Fatalf("v1-only Migrate = (%d, %v), want (1, nil)", v1, err)
+		}
+		// Upgrade cleanly from v1 -> v2 with full canonical migrations.FS (preserving 0001 checksum!).
+		v2, err := postgres.Migrate(ctx, migPool, migrations.FS)
+		if err != nil || v2 != postgres.CurrentSchemaVersion {
+			t.Fatalf("upgrade 1->2 Migrate = (%d, %v), want (%d, nil)", v2, err, postgres.CurrentSchemaVersion)
+		}
+		var blocked bool
+		if err := migPool.QueryRow(ctx, `SELECT integrity_blocked FROM eventworks.capacity WHERE id = 1`).Scan(&blocked); err != nil || blocked {
+			t.Fatalf("upgraded capacity integrity_blocked = (%t, %v), want (false, nil)", blocked, err)
+		}
+		grantSQL, _ := postgres.GrantRuntimeRoleSQL(env.runtimeRole)
+		if _, err := migPool.Exec(ctx, grantSQL); err != nil {
+			t.Fatalf("reapply runtime grants after upgrade test: %v", err)
+		}
+	})
 
 	// 4. Incompatible newer schema version fails closed (no destructive downgrade).
 	if _, err := migPool.Exec(ctx, `INSERT INTO eventworks.schema_migrations (version, name, checksum) VALUES (99, 'future', repeat('a', 64))`); err != nil {

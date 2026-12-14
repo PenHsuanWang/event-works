@@ -247,6 +247,18 @@ func (w *WorkerPool) ProcessOnce(ctx context.Context) (int, error) {
 // ProcessClaim executes one claimed job end-to-end under its pinned historical
 // pipeline revision, cooperative lease renewal, panic containment, output schema
 // validation, canonical event construction, and atomic T4/T5 persistence.
+//
+// Attempt timeout boundary:
+//   - Pinned pipeline revision lookup runs under the store's bounded operation
+//     timeout prior to starting the attempt timer.
+//   - AttemptTimeout (bounded by min(cfg.AttemptTimeout, remainingDBDeadline))
+//     governs input construction, synchronous processor invocation, output schema
+//     and partition-key validation, canonical event construction, pre-T4 checks,
+//     and the T4 commit attempt.
+//   - Cooperative cancellation is propagated via context.Context; arbitrary Go
+//     processors cannot be forcibly terminated, so a worker slot is never
+//     released or reused until the processor returns and the lease-renewal
+//     goroutine has joined.
 func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClaim) error {
 	if ctx == nil {
 		ctx = context.Background()

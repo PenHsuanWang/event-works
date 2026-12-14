@@ -164,11 +164,15 @@ type JobExecutionStore interface {
 	RequeueProcessing(ctx context.Context, req ProcessingRequeueRequest) (JobSnapshot, error)
 }
 
-// CapacitySnapshot reports the persisted singleton logical capacity counters.
+// CapacitySnapshot reports the persisted singleton logical capacity counters
+// and shared durable capacity integrity gate status (F09).
 type CapacitySnapshot struct {
 	ActiveJobs           int64
 	ActualLogicalBytes   int64
 	ReservedLogicalBytes int64
+	IntegrityBlocked     bool
+	IntegrityBlockedAt   *time.Time
+	IntegrityCheckedAt   time.Time
 	UpdatedAt            time.Time
 }
 

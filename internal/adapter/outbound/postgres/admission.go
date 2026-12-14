@@ -139,19 +139,20 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 		result = application.AdmitJobResult{}
 		raceWinner = false
 
-		// Global Lock #1: serialize capacity guard before any job/idempotency writes.
+		// Global Lock #1: serialize capacity guard and read shared durable integrity gate (F09).
 		var activeJobs, actualBytes, reservedBytes int64
+		var integrityBlocked bool
 		if err := tx.QueryRow(ctx, `
-			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes
+			SELECT active_jobs, actual_logical_bytes, reserved_logical_bytes, integrity_blocked
 			FROM eventworks.capacity
 			WHERE id = 1
 			FOR UPDATE`,
-		).Scan(&activeJobs, &actualBytes, &reservedBytes); err != nil {
+		).Scan(&activeJobs, &actualBytes, &reservedBytes, &integrityBlocked); err != nil {
 			return err
 		}
 
 		// Recheck scoped idempotency inside the serialized transaction so existing
-		// authorized replays remain resolvable even when new admission is paused (F03).
+		// authorized replays (200) and conflicts (409) remain resolvable while new admission is blocked (F09).
 		existing, found, err := lookupIdempotencyQuery(ctx, tx, req.Scope)
 		if err != nil {
 			return err
@@ -161,8 +162,8 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 			return nil
 		}
 
-		// F03: Fail-closed admission gate when capacity drift has been detected.
-		if s.capacityDrifted.Load() {
+		// F09: Shared database-owned fail-closed admission gate across all instances and restarts.
+		if integrityBlocked {
 			return application.ErrCapacityDrift
 		}
 
