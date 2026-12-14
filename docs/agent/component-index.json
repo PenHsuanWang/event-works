@@ -97,6 +97,8 @@
         "authjwt.NewStaticKeySet",
         "authjwt.NewJWKSKeySet",
         "schema.NewValidator",
+        "schema.NewValidatorWithOptions",
+        "schema.ValidatorOptions",
         "TestRoutes"
       ],
       "target_paths": [],
@@ -217,6 +219,9 @@
         "IdempotencyScope",
         "ComputeBodyFingerprint",
         "AdmissionCommand",
+        "NewAdmissionCommandWithMode",
+        "AdmissionMode",
+        "CanonicalJobStatusURL",
         "AdmissionPort",
         "JobQueryPort"
       ],

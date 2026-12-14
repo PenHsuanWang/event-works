@@ -32,11 +32,11 @@ func TestReferenceInputAndOutputSchemas(t *testing.T) {
 		t.Fatalf("NewValidator: %v", err)
 	}
 
-	// Valid transform input with large integer (>2^53), decimals, exponents, and additional business fields.
 	validInputs := []string{
 		`{"entity_id":"demo-01","value":92.5}`,
 		`{"entity_id":"demo-01","value":9007199254740993,"extra":{"nested":[1,2.5e-4]}}`,
 		`{"entity_id":"demo-01","value":-1.234567890123456789e12}`,
+		`{"entity_id":"demo-01","value":1e308}`,
 	}
 	for _, raw := range validInputs {
 		if err := v.ValidatePayload(context.Background(), "input-v1", json.RawMessage(raw)); err != nil {
@@ -44,12 +44,10 @@ func TestReferenceInputAndOutputSchemas(t *testing.T) {
 		}
 	}
 
-	// Valid transform output.
 	if err := v.ValidatePayload(context.Background(), "output-v1", json.RawMessage(`{"entity_id":"demo-01","processed_value":9007199254740993}`)); err != nil {
 		t.Fatalf("ValidatePayload(output-v1) unexpected error: %v", err)
 	}
 
-	// Invalid inputs must return ErrSchemaViolation and NEVER leak raw payload values in errors.
 	secretVal := "SENSITIVE_SECRET_VALUE_987654"
 	invalidInputs := []struct {
 		name string
@@ -78,15 +76,14 @@ func TestReferenceInputAndOutputSchemas(t *testing.T) {
 	}
 }
 
-func TestExactNumericFidelityAboveSafeInteger(t *testing.T) {
-	// Schema requiring const 9007199254740993: float64 rounding would turn 9007199254740993
-	// into 9007199254740992 and falsely accept 9007199254740992!
+func TestExactNumericFidelityAndDecimals(t *testing.T) {
 	exactSchema := []byte(`{
 		"$schema": "https://json-schema.org/draft/2020-12/schema",
 		"type": "object",
 		"required": ["n"],
 		"properties": {
-			"n": { "const": 9007199254740993 }
+			"n": { "const": 9007199254740993 },
+			"dec": { "type": "number", "multipleOf": 0.01, "minimum": -1e20, "maximum": 1e20 }
 		}
 	}`)
 	v, err := schema.NewValidator(map[string][]byte{"exact-int": exactSchema})
@@ -94,57 +91,148 @@ func TestExactNumericFidelityAboveSafeInteger(t *testing.T) {
 		t.Fatalf("NewValidator: %v", err)
 	}
 
-	if err := v.ValidatePayload(context.Background(), "exact-int", json.RawMessage(`{"n":9007199254740993}`)); err != nil {
-		t.Fatalf("exact 9007199254740993 rejected: %v", err)
+	if err := v.ValidatePayload(context.Background(), "exact-int", json.RawMessage(`{"n":9007199254740993,"dec":12.34}`)); err != nil {
+		t.Fatalf("exact 9007199254740993 + decimal rejected: %v", err)
 	}
 	if err := v.ValidatePayload(context.Background(), "exact-int", json.RawMessage(`{"n":9007199254740992}`)); !errors.Is(err, application.ErrSchemaViolation) {
 		t.Fatalf("9007199254740992 was not distinguished from 9007199254740993: err=%v", err)
 	}
+	if err := v.ValidatePayload(context.Background(), "exact-int", json.RawMessage(`{"n":9007199254740993,"dec":12.345}`)); !errors.Is(err, application.ErrSchemaViolation) {
+		t.Fatalf("non-multipleOf 0.01 decimal unexpectedly accepted: err=%v", err)
+	}
 }
 
-func TestLocalRefAllowedAndRemoteRefRejected(t *testing.T) {
-	// Local trusted $defs and registered urn:eventworks:schema:<id> ref succeed.
-	common := []byte(`{
+func TestLocalIndirectDynamicRefsAndPolicyRejections(t *testing.T) {
+	// Direct, indirect chained, and local $dynamicRef / $dynamicAnchor resolution.
+	leaf := []byte(`{
 		"$schema": "https://json-schema.org/draft/2020-12/schema",
 		"$defs": {
-			"entityId": { "type": "string", "minLength": 1, "maxLength": 64 }
+			"idStr": { "type": "string", "minLength": 1, "maxLength": 64 }
 		}
 	}`)
-	mainSchema := []byte(`{
+	mid := []byte(`{
 		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$defs": {
+			"entity": { "$ref": "urn:eventworks:schema:leaf#/$defs/idStr" }
+		}
+	}`)
+	dynBase := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$defs": {
+			"item": { "$dynamicAnchor": "item", "type": "string" }
+		},
 		"type": "object",
-		"required": ["entity_id"],
+		"required": ["entity_id", "tag"],
 		"properties": {
-			"entity_id": { "$ref": "urn:eventworks:schema:common#/$defs/entityId" }
+			"entity_id": { "$ref": "urn:eventworks:schema:mid#/$defs/entity" },
+			"tag": { "$dynamicRef": "#item" }
 		}
 	}`)
 	v, err := schema.NewValidator(map[string][]byte{
-		"common": common,
-		"main":   mainSchema,
+		"leaf":    leaf,
+		"mid":     mid,
+		"dynbase": dynBase,
 	})
 	if err != nil {
-		t.Fatalf("local registered ref failed: %v", err)
+		t.Fatalf("local/indirect/dynamic ref compile failed: %v", err)
 	}
-	if err := v.ValidatePayload(context.Background(), "main", json.RawMessage(`{"entity_id":"ok-1"}`)); err != nil {
-		t.Fatalf("local ref validation failed: %v", err)
+	if err := v.ValidatePayload(context.Background(), "dynbase", json.RawMessage(`{"entity_id":"ok-1","tag":"alpha"}`)); err != nil {
+		t.Fatalf("local/indirect/dynamic ref valid payload failed: %v", err)
+	}
+	if err := v.ValidatePayload(context.Background(), "dynbase", json.RawMessage(`{"entity_id":"ok-1","tag":123}`)); !errors.Is(err, application.ErrSchemaViolation) {
+		t.Fatalf("dynamic ref violation err = %v, want ErrSchemaViolation", err)
 	}
 
-	// Remote HTTP/HTTPS and file:// $ref MUST fail closed at compile time without network/FS access.
-	forbiddenRefs := []struct {
+	// External refs, external dynamicRef, unsupported dialects, non-local $id, and invalid schemas MUST fail closed.
+	forbiddenSchemas := []struct {
 		name string
 		raw  string
 	}{
 		{"https_ref", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"https://evil.example/schema.json"}`},
 		{"http_ref", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"http://127.0.0.1:9999/schema.json"}`},
 		{"file_ref", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"file:///etc/passwd"}`},
+		{"external_dynamic_ref", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$dynamicRef":"https://evil.example/dyn#meta"}`},
 		{"unregistered_local_ref", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"urn:eventworks:schema:does-not-exist"}`},
+		{"unsupported_draft07_dialect", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}`},
+		{"unsupported_draft04_dialect", `{"$schema":"http://json-schema.org/draft-04/schema#","type":"object"}`},
+		{"unsupported_custom_dialect", `{"$schema":"https://custom.example/dialect","type":"object"}`},
+		{"non_local_id_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://evil.example/base.json","type":"object"}`},
 		{"invalid_schema_type", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"not-a-json-type"}`},
 	}
-	for _, tc := range forbiddenRefs {
+	for _, tc := range forbiddenSchemas {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := schema.NewValidator(map[string][]byte{"bad": []byte(tc.raw)}); !errors.Is(err, application.ErrInvalidConfig) {
 				t.Fatalf("%s: err = %v, want ErrInvalidConfig", tc.name, err)
 			}
 		})
+	}
+}
+
+type cancelAfterPollsCtx struct {
+	context.Context
+	limit int
+	polls int
+}
+
+func (c *cancelAfterPollsCtx) Err() error {
+	c.polls++
+	if c.polls >= c.limit {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestSchemaResourceBoundsAndCancellationCheckpoints(t *testing.T) {
+	opts := schema.ValidatorOptions{
+		MaxSchemaResources: 1,
+		MaxSchemaBytes:     512,
+		MaxSchemaDepth:     8,
+		MaxPayloadBytes:    128,
+		MaxPayloadDepth:    4,
+	}
+
+	// Too many schema resources rejected.
+	if _, err := schema.NewValidatorWithOptions(map[string][]byte{
+		"s1": []byte(`{"type":"object"}`),
+		"s2": []byte(`{"type":"object"}`),
+	}, opts); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("exceeding MaxSchemaResources err = %v, want ErrInvalidConfig", err)
+	}
+
+	// Oversized schema document rejected.
+	bigSchema := []byte(`{"type":"object","description":"` + strings.Repeat("x", 600) + `"}`)
+	if _, err := schema.NewValidatorWithOptions(map[string][]byte{"big": bigSchema}, opts); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("exceeding MaxSchemaBytes err = %v, want ErrInvalidConfig", err)
+	}
+
+	// Direct adapter call enforces MaxPayloadBytes and MaxPayloadDepth.
+	v, err := schema.NewValidatorWithOptions(map[string][]byte{
+		"obj": []byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}`),
+	}, opts)
+	if err != nil {
+		t.Fatalf("NewValidatorWithOptions: %v", err)
+	}
+
+	overPayload := []byte(`{"a":"` + strings.Repeat("z", 130) + `"}`)
+	if err := v.ValidatePayload(context.Background(), "obj", overPayload); !errors.Is(err, application.ErrPayloadTooLarge) {
+		t.Fatalf("direct oversized payload err = %v, want ErrPayloadTooLarge", err)
+	}
+
+	deepPayload := []byte(`{"a":{"b":{"c":{"d":{"e":1}}}}}`) // depth 5 > MaxPayloadDepth 4
+	if err := v.ValidatePayload(context.Background(), "obj", deepPayload); !errors.Is(err, application.ErrInvalidInput) {
+		t.Fatalf("direct deep payload err = %v, want ErrInvalidInput", err)
+	}
+
+	// Pre-canceled and post-validation cooperative cancellation checkpoints.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := v.ValidatePayload(canceledCtx, "obj", []byte(`{"a":1}`)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled ValidatePayload err = %v, want context.Canceled", err)
+	}
+
+	// Deterministic post-validation cancellation checkpoint.
+	postCtx := &cancelAfterPollsCtx{Context: context.Background(), limit: 5}
+	if err := v.ValidatePayload(postCtx, "obj", []byte(`{"a":1}`)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("post-validation cancel checkpoint err = %v, want context.Canceled (polls=%d)", err, postCtx.polls)
 	}
 }

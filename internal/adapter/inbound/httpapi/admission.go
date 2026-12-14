@@ -14,6 +14,20 @@ import (
 	"time"
 
 	"github.com/PenHsuanWang/event-works/internal/application"
+	"github.com/PenHsuanWang/event-works/internal/domain"
+)
+
+const (
+	// Safe transport limit ceilings matching internal/config/rest.go to prevent
+	// integer overflow (MaxBodyBytes+1) and unbounded memory allocation.
+	maxAllowedBodyBytes       int64 = 10 << 20 // 10 MiB
+	maxAllowedJSONDepth       int   = 128
+	maxAllowedAuthHeaderBytes int   = 16384
+
+	maxHTTPFailureCodeLen   = 64
+	maxHTTPErrorMessageLen  = 256
+	maxSafeSchemaPointers   = 4
+	maxSafeSchemaPointerLen = 48
 )
 
 // AdmissionLimits defines module-local bounded transport settings for the HTTP
@@ -35,10 +49,10 @@ func DefaultAdmissionLimits() AdmissionLimits {
 	}
 }
 
-// Validate rejects zero, negative, or contradictory transport limits.
+// Validate rejects zero, negative, overflow-prone, excessive, or contradictory transport limits.
 func (l AdmissionLimits) Validate() error {
-	if l.MaxBodyBytes < 1 {
-		return fmt.Errorf("MaxBodyBytes must be >= 1")
+	if l.MaxBodyBytes < 1 || l.MaxBodyBytes > maxAllowedBodyBytes {
+		return fmt.Errorf("MaxBodyBytes must be between 1 and %d", maxAllowedBodyBytes)
 	}
 	if l.MaxPayloadBytes < 1 {
 		return fmt.Errorf("MaxPayloadBytes must be >= 1")
@@ -46,11 +60,11 @@ func (l AdmissionLimits) Validate() error {
 	if l.MaxPayloadBytes > l.MaxBodyBytes {
 		return fmt.Errorf("MaxPayloadBytes (%d) must not exceed MaxBodyBytes (%d)", l.MaxPayloadBytes, l.MaxBodyBytes)
 	}
-	if l.MaxJSONDepth < 2 {
-		return fmt.Errorf("MaxJSONDepth must be >= 2")
+	if l.MaxJSONDepth < 2 || l.MaxJSONDepth > maxAllowedJSONDepth {
+		return fmt.Errorf("MaxJSONDepth must be between 2 and %d", maxAllowedJSONDepth)
 	}
-	if l.MaxAuthHeaderBytes < 64 {
-		return fmt.Errorf("MaxAuthHeaderBytes must be >= 64")
+	if l.MaxAuthHeaderBytes < 64 || l.MaxAuthHeaderBytes > maxAllowedAuthHeaderBytes {
+		return fmt.Errorf("MaxAuthHeaderBytes must be between 64 and %d", maxAllowedAuthHeaderBytes)
 	}
 	return nil
 }
@@ -152,26 +166,27 @@ func (h *admissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		corrID = env.CorrelationID
 	}
 
-	// 5. Authorize pipeline submission or retained-resource replay before invoking admission.
+	// 5. Determine explicit authorization mode (SubmitAndReplay vs ReplayOnly).
+	mode := application.AdmissionModeSubmitAndReplay
 	if err := h.authorizer.AuthorizeSubmit(r.Context(), principal, env.Pipeline); err != nil {
 		if !errors.Is(err, application.ErrForbidden) {
 			writeMappedError(w, err, corrID)
 			return
 		}
-		// If caller cannot submit new jobs to this pipeline, allow entry to admission
-		// only if caller still holds replay entitlement for an existing own job; otherwise
-		// deny immediately without invoking admission.
+		// Replay entitlement is never create entitlement: allow entry ONLY in ReplayOnly
+		// mode if the principal retains read-own entitlement for a historical job.
 		ownRes := application.ResourceOwnership{Owner: principal.Key(), Pipeline: env.Pipeline}
 		if replayErr := h.authorizer.AuthorizeReplay(r.Context(), principal, ownRes); replayErr != nil {
 			writeMappedError(w, application.ErrForbidden, corrID)
 			return
 		}
+		mode = application.AdmissionModeReplayOnly
 	}
 
 	// 6. Compute exact raw-body SHA-256 fingerprint (no normalization or header inclusion).
 	fingerprint := application.ComputeBodyFingerprint(rawBody)
 
-	cmd, err := application.NewAdmissionCommand(
+	cmd, err := application.NewAdmissionCommandWithMode(
 		principal,
 		env.Pipeline,
 		idemKey,
@@ -179,16 +194,23 @@ func (h *admissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		env.Payload,
 		env.Metadata,
 		corrID,
+		mode,
 	)
 	if err != nil {
 		writeMappedError(w, err, corrID)
 		return
 	}
 
-	// 7. Invoke narrow application admission port and map classified outcomes.
+	// 7. Invoke narrow application admission port and validate/map classified outcomes.
 	outcome, err := h.admission.Admit(r.Context(), cmd)
 	if err != nil {
 		writeMappedError(w, err, corrID)
+		return
+	}
+
+	// Defense-in-depth (F04): a ReplayOnly request must NEVER yield a Created (202) response.
+	if mode == application.AdmissionModeReplayOnly && outcome.Status == application.AdmissionStatusCreated {
+		writeErrorJSON(w, http.StatusInternalServerError, "INTERNAL_ERROR", "invalid admission outcome for replay-only request", corrID)
 		return
 	}
 
@@ -203,16 +225,60 @@ func (h *admissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if outcome.Job.JobID.Validate() != nil || !outcome.Job.Status.IsValid() || outcome.Job.StatusURL == "" {
+	canonicalURL, err := validateJobSnapshot(outcome.Job, env.Pipeline)
+	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, "INTERNAL_ERROR", "invalid admission response snapshot", corrID)
 		return
 	}
+	outcome.Job.StatusURL = canonicalURL
 
-	w.Header().Set("Location", outcome.Job.StatusURL)
+	w.Header().Set("Location", canonicalURL)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(jobResponseFromSnapshot(outcome.Job))
+}
+
+// validateJobSnapshot enforces F06 response invariants: valid JobID and JobState,
+// canonical relative StatusURL, pipeline consistency, non-negative attempt counts,
+// and safe bounded FailureCode.
+func validateJobSnapshot(snap application.JobSnapshot, requestedPipeline domain.PipelineID) (string, error) {
+	canonicalURL, err := application.CanonicalJobStatusURL(snap.JobID)
+	if err != nil {
+		return "", err
+	}
+	if !snap.Status.IsValid() {
+		return "", fmt.Errorf("invalid job status")
+	}
+	if snap.StatusURL != "" && snap.StatusURL != canonicalURL {
+		return "", fmt.Errorf("non-canonical status_url")
+	}
+	if !snap.Pipeline.IsZero() && snap.Pipeline != requestedPipeline {
+		return "", fmt.Errorf("snapshot pipeline mismatch")
+	}
+	if snap.ProcessingAttempts < 0 || snap.PublicationAttempts < 0 {
+		return "", fmt.Errorf("negative attempt count")
+	}
+	if snap.FailureCode != nil && !isSafeFailureCode(*snap.FailureCode) {
+		return "", fmt.Errorf("unsafe failure_code")
+	}
+	return canonicalURL, nil
+}
+
+func isSafeFailureCode(code string) bool {
+	if len(code) == 0 || len(code) > maxHTTPFailureCodeLen {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		isAllowed := c == '_' || c == '-' || c == '.' || c == ':'
+		if !isAlpha && !isDigit && !isAllowed {
+			return false
+		}
+	}
+	return true
 }
 
 func extractBearerCredential(headers http.Header, maxBytes int) (string, error) {
@@ -299,10 +365,7 @@ func writeMappedError(w http.ResponseWriter, err error, corrID application.Corre
 
 	var schemaErr *application.SchemaValidationError
 	if errors.As(err, &schemaErr) {
-		msg := "payload failed schema validation"
-		if len(schemaErr.Pointers) > 0 {
-			msg = "payload failed schema validation at: " + strings.Join(schemaErr.Pointers, ", ")
-		}
+		msg := formatSanitizedSchemaMessage(schemaErr.Pointers)
 		writeErrorJSON(w, http.StatusUnprocessableEntity, "SCHEMA_VIOLATION", msg, corrID)
 		return
 	}
@@ -338,13 +401,69 @@ func writeMappedError(w http.ResponseWriter, err error, corrID application.Corre
 	}
 }
 
+// formatSanitizedSchemaMessage bounds pointer count and strips unsafe or potentially
+// attacker-crafted characters before emitting a 422 message.
+func formatSanitizedSchemaMessage(pointers []string) string {
+	const base = "payload failed schema validation"
+	if len(pointers) == 0 {
+		return base
+	}
+	var safe []string
+	for _, p := range pointers {
+		if len(safe) >= maxSafeSchemaPointers {
+			break
+		}
+		if isSafeSchemaPointer(p) {
+			safe = append(safe, p)
+		}
+	}
+	if len(safe) == 0 {
+		return base
+	}
+	msg := base + " at: " + strings.Join(safe, ", ")
+	if len(msg) > maxHTTPErrorMessageLen {
+		return base
+	}
+	return msg
+}
+
+func isSafeSchemaPointer(p string) bool {
+	if len(p) == 0 || len(p) > maxSafeSchemaPointerLen || p[0] != '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		isAllowed := c == '/' || c == '_' || c == '-' || c == '.'
+		if !isAlpha && !isDigit && !isAllowed {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeErrorMessage(msg string) string {
+	var b strings.Builder
+	b.Grow(min(len(msg), maxHTTPErrorMessageLen))
+	for i := 0; i < len(msg) && b.Len() < maxHTTPErrorMessageLen; i++ {
+		c := msg[i]
+		if c >= 0x20 && c <= 0x7e {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func writeErrorJSON(w http.ResponseWriter, status int, code, message string, corrID application.CorrelationID) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(ErrorResponse{
 		Code:          code,
-		Message:       message,
+		Message:       sanitizeErrorMessage(message),
 		CorrelationID: corrID.String(),
 	})
 }

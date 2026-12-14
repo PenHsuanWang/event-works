@@ -1,6 +1,11 @@
 // Package schema implements EventWorks' local-only JSON Schema Draft 2020-12
 // validation adapter, confining github.com/santhosh-tekuri/jsonschema/v6 inside
 // this owning outbound adapter boundary.
+//
+// Cancellation note: ValidatePayload checks context cancellation cooperatively
+// before decoding, before schema validation, and after schema validation. The
+// underlying synchronous jsonschema.Schema.Validate call cannot be forcibly
+// preempted; bounded payload size and nesting depth constrain evaluation work.
 package schema
 
 import (
@@ -19,10 +24,60 @@ import (
 
 const (
 	localSchemaPrefix   = "urn:eventworks:schema:"
+	draft202012URI      = "https://json-schema.org/draft/2020-12/schema"
+	draft202012URIHash  = "https://json-schema.org/draft/2020-12/schema#"
 	maxSanitizedPtrs    = 8
 	maxSanitizedPtrLen  = 128
 	maxSanitizedSummary = 256
+
+	// Development default resource bounds for local schema compilation and direct payload validation.
+	DefaultMaxSchemaResources = 64
+	DefaultMaxSchemaBytes     = 262144
+	DefaultMaxSchemaDepth     = 32
+	DefaultMaxPayloadBytes    = 131072
+	DefaultMaxPayloadDepth    = 32
 )
+
+// ValidatorOptions bounds trusted schema resource compilation and direct payload
+// validation so direct adapter callers cannot bypass PR03 resource protections.
+type ValidatorOptions struct {
+	MaxSchemaResources int
+	MaxSchemaBytes     int
+	MaxSchemaDepth     int
+	MaxPayloadBytes    int
+	MaxPayloadDepth    int
+}
+
+// DefaultValidatorOptions returns the reviewed PR03 development resource bounds.
+func DefaultValidatorOptions() ValidatorOptions {
+	return ValidatorOptions{
+		MaxSchemaResources: DefaultMaxSchemaResources,
+		MaxSchemaBytes:     DefaultMaxSchemaBytes,
+		MaxSchemaDepth:     DefaultMaxSchemaDepth,
+		MaxPayloadBytes:    DefaultMaxPayloadBytes,
+		MaxPayloadDepth:    DefaultMaxPayloadDepth,
+	}
+}
+
+// Validate rejects non-positive or excessive resource bounds.
+func (o ValidatorOptions) Validate() error {
+	if o.MaxSchemaResources < 1 || o.MaxSchemaResources > 1024 {
+		return fmt.Errorf("MaxSchemaResources must be between 1 and 1024")
+	}
+	if o.MaxSchemaBytes < 64 || o.MaxSchemaBytes > 4<<20 {
+		return fmt.Errorf("MaxSchemaBytes must be between 64 and 4MiB")
+	}
+	if o.MaxSchemaDepth < 2 || o.MaxSchemaDepth > 128 {
+		return fmt.Errorf("MaxSchemaDepth must be between 2 and 128")
+	}
+	if o.MaxPayloadBytes < 2 || o.MaxPayloadBytes > 10<<20 {
+		return fmt.Errorf("MaxPayloadBytes must be between 2 and 10MiB")
+	}
+	if o.MaxPayloadDepth < 1 || o.MaxPayloadDepth > 128 {
+		return fmt.Errorf("MaxPayloadDepth must be between 1 and 128")
+	}
+	return nil
+}
 
 // rejectAllURLLoader unconditionally blocks all external network, filesystem,
 // or unregistered URI lookups during schema compilation so attacker-controlled
@@ -36,16 +91,29 @@ func (rejectAllURLLoader) Load(url string) (any, error) {
 // Validator is an immutable, concurrency-safe implementation of application.SchemaValidator
 // compiled solely from trusted locally registered Draft 2020-12 schema documents.
 type Validator struct {
-	schemas map[string]*jsonschema.Schema
+	schemas         map[string]*jsonschema.Schema
+	maxPayloadBytes int
+	maxPayloadDepth int
 }
 
-// NewValidator compiles the given named schema definitions into an immutable Validator.
-// Every resource is validated as strict UTF-8 JSON before compilation, and all external
-// $ref / $dynamicRef fetches are disabled. Additional local supporting resources may be
-// referenced via "urn:eventworks:schema:<id>" if included in definitions.
+// NewValidator compiles trusted local Draft 2020-12 schemas using DefaultValidatorOptions.
 func NewValidator(definitions map[string][]byte) (*Validator, error) {
+	return NewValidatorWithOptions(definitions, DefaultValidatorOptions())
+}
+
+// NewValidatorWithOptions compiles the given named schema definitions into an immutable Validator.
+// Every resource is validated against Draft 2020-12 dialect, local-only $id policy,
+// strict UTF-8 JSON object syntax, and bounded size/depth. External $ref/$dynamicRef
+// resolution is unconditionally disabled.
+func NewValidatorWithOptions(definitions map[string][]byte, opts ValidatorOptions) (*Validator, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid schema validator options: %w: %v", application.ErrInvalidConfig, err)
+	}
 	if len(definitions) == 0 {
 		return nil, fmt.Errorf("schema definitions must not be empty: %w", application.ErrInvalidConfig)
+	}
+	if len(definitions) > opts.MaxSchemaResources {
+		return nil, fmt.Errorf("schema resource count %d exceeds maximum %d: %w", len(definitions), opts.MaxSchemaResources, application.ErrInvalidConfig)
 	}
 
 	compiler := jsonschema.NewCompiler()
@@ -63,8 +131,14 @@ func NewValidator(definitions map[string][]byte) (*Validator, error) {
 			return nil, fmt.Errorf("invalid schema id %q: %w", id, application.ErrInvalidConfig)
 		}
 		raw := definitions[id]
-		if err := application.ValidateJSONObject(context.Background(), raw); err != nil {
+		if len(raw) > opts.MaxSchemaBytes {
+			return nil, fmt.Errorf("schema %q size %d exceeds maximum %d: %w", id, len(raw), opts.MaxSchemaBytes, application.ErrInvalidConfig)
+		}
+		if err := application.ValidateJSONObjectBounded(context.Background(), raw, opts.MaxSchemaDepth); err != nil {
 			return nil, fmt.Errorf("schema %q invalid JSON object: %w", id, application.ErrInvalidConfig)
+		}
+		if err := validateSchemaHeaderPolicy(raw); err != nil {
+			return nil, fmt.Errorf("schema %q policy violation: %w: %v", id, application.ErrInvalidConfig, err)
 		}
 		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 		if err != nil {
@@ -85,11 +159,43 @@ func NewValidator(definitions map[string][]byte) (*Validator, error) {
 		compiled[id] = s
 	}
 
-	return &Validator{schemas: compiled}, nil
+	return &Validator{
+		schemas:         compiled,
+		maxPayloadBytes: opts.MaxPayloadBytes,
+		maxPayloadDepth: opts.MaxPayloadDepth,
+	}, nil
 }
 
-// ValidatePayload validates a JSON object payload against the compiled local schema
-// identified by schemaID. Numeric precision is preserved via json.Number decoding,
+// validateSchemaHeaderPolicy enforces explicit Draft 2020-12 dialect and forbids
+// remote/external $id declarations in trusted local schemas.
+func validateSchemaHeaderPolicy(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return err
+	}
+	if rawDialect, ok := top["$schema"]; ok {
+		var dialect string
+		if err := json.Unmarshal(rawDialect, &dialect); err != nil {
+			return fmt.Errorf("$schema must be a string")
+		}
+		if dialect != draft202012URI && dialect != draft202012URIHash {
+			return fmt.Errorf("unsupported schema dialect %q (only Draft 2020-12 is permitted)", dialect)
+		}
+	}
+	if rawID, ok := top["$id"]; ok {
+		var idURI string
+		if err := json.Unmarshal(rawID, &idURI); err != nil {
+			return fmt.Errorf("$id must be a string")
+		}
+		if !strings.HasPrefix(idURI, localSchemaPrefix) {
+			return fmt.Errorf("non-local schema $id %q is forbidden", idURI)
+		}
+	}
+	return nil
+}
+
+// ValidatePayload validates a bounded JSON object payload against the compiled local
+// schema identified by schemaID. Numeric precision is preserved via json.Number decoding,
 // and validation errors report only bounded safe JSON pointers (never raw payload values).
 func (v *Validator) ValidatePayload(ctx context.Context, schemaID string, payload json.RawMessage) error {
 	if ctx != nil {
@@ -104,7 +210,10 @@ func (v *Validator) ValidatePayload(ctx context.Context, schemaID string, payloa
 	if !ok {
 		return fmt.Errorf("unknown schema %q: %w", schemaID, application.ErrInvalidConfig)
 	}
-	if err := application.ValidateJSONObject(ctx, payload); err != nil {
+	if len(payload) > v.maxPayloadBytes {
+		return fmt.Errorf("payload size %d exceeds maximum %d: %w", len(payload), v.maxPayloadBytes, application.ErrPayloadTooLarge)
+	}
+	if err := application.ValidateJSONObjectBounded(ctx, payload, v.maxPayloadDepth); err != nil {
 		return err
 	}
 
@@ -120,8 +229,14 @@ func (v *Validator) ValidatePayload(ctx context.Context, schemaID string, payloa
 		}
 	}
 
-	if err := compiled.Validate(instance); err != nil {
-		return sanitizeValidationError(schemaID, err)
+	valErr := compiled.Validate(instance)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if valErr != nil {
+		return sanitizeValidationError(schemaID, valErr)
 	}
 	return nil
 }

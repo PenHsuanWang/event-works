@@ -476,6 +476,181 @@ func TestLiveFoundationRouterDoesNotExposeBusinessJobs(t *testing.T) {
 	}
 }
 
+func TestHTTPResponseContractHardeningAndReplayOnlyDefense(t *testing.T) {
+	validBody := `{"pipeline":"default-transform","payload":{"entity_id":"demo-01","value":92.5},"metadata":{"correlation_id":"corr-f06"}}`
+	unsafeFailureCode := "ERR\nINJECTED"
+	oversizedFailureCode := strings.Repeat("E", 65)
+
+	cases := []struct {
+		name           string
+		token          string
+		admitFn        func(context.Context, application.AdmissionCommand) (application.AdmissionOutcome, error)
+		wantStatus     int
+		wantCode       string
+		mustNotContain string
+	}{
+		{
+			name:  "replay_only_buggy_port_returning_created_rejected_500",
+			token: "tok-reader",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				if cmd.Mode() != application.AdmissionModeReplayOnly || cmd.AllowsCreate() {
+					t.Errorf("expected AdmissionModeReplayOnly, got %s", cmd.Mode())
+				}
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     "job-illegal-1",
+						Status:    domain.JobStateAccepted,
+						StatusURL: "/api/v1/jobs/job-illegal-1",
+						Pipeline:  cmd.Pipeline(),
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "non_canonical_external_location_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     "job-01",
+						Status:    domain.JobStateAccepted,
+						StatusURL: "https://evil.example/redirect",
+						Pipeline:  cmd.Pipeline(),
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "pipeline_mismatch_snapshot_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, _ application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:     "job-01",
+						Status:    domain.JobStateAccepted,
+						StatusURL: "/api/v1/jobs/job-01",
+						Pipeline:  "other-pipeline",
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "negative_attempt_count_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusCreated,
+					Job: application.JobSnapshot{
+						JobID:              "job-01",
+						Status:             domain.JobStateAccepted,
+						StatusURL:          "/api/v1/jobs/job-01",
+						Pipeline:           cmd.Pipeline(),
+						ProcessingAttempts: -1,
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "unsafe_failure_code_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusReplayed,
+					Job: application.JobSnapshot{
+						JobID:       "job-01",
+						Status:      domain.JobStateProcessingFailed,
+						StatusURL:   "/api/v1/jobs/job-01",
+						Pipeline:    cmd.Pipeline(),
+						FailureCode: &unsafeFailureCode,
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "oversized_failure_code_rejected_500",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, cmd application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{
+					Status: application.AdmissionStatusReplayed,
+					Job: application.JobSnapshot{
+						JobID:       "job-01",
+						Status:      domain.JobStateProcessingFailed,
+						StatusURL:   "/api/v1/jobs/job-01",
+						Pipeline:    cmd.Pipeline(),
+						FailureCode: &oversizedFailureCode,
+					},
+				}, nil
+			},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:  "attacker_crafted_schema_pointer_sanitized_not_reflected",
+			token: "tok-alice",
+			admitFn: func(_ context.Context, _ application.AdmissionCommand) (application.AdmissionOutcome, error) {
+				return application.AdmissionOutcome{}, &application.SchemaValidationError{
+					SchemaID: "input-v1",
+					Pointers: []string{
+						"/<script>SECRET_FIELD</script>",
+						"/" + strings.Repeat("a", 80),
+					},
+					Summary: "raw secret value",
+				}
+			},
+			wantStatus:     http.StatusUnprocessableEntity,
+			wantCode:       "SCHEMA_VIOLATION",
+			mustNotContain: "SECRET_FIELD",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := newTestAdmissionHarness(t, httpapi.DefaultAdmissionLimits(), tc.admitFn)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", strings.NewReader(validBody))
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", "idem-f06-1")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s: status = %d (%s), want %d", tc.name, rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			var er httpapi.ErrorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &er); err != nil {
+				t.Fatalf("%s: invalid error JSON: %v", tc.name, err)
+			}
+			if er.Code != tc.wantCode {
+				t.Fatalf("%s: code = %q, want %q", tc.name, er.Code, tc.wantCode)
+			}
+			if tc.mustNotContain != "" && strings.Contains(rec.Body.String(), tc.mustNotContain) {
+				t.Fatalf("%s: response reflected unsafe content %q: %s", tc.name, tc.mustNotContain, rec.Body.String())
+			}
+		})
+	}
+
+	// F08: Verify httpapi.AdmissionLimits rejects overflow / above-ceiling limits identically to config.
+	if err := (httpapi.AdmissionLimits{MaxBodyBytes: 1<<62 - 1, MaxPayloadBytes: 128, MaxJSONDepth: 32, MaxAuthHeaderBytes: 8192}).Validate(); err == nil {
+		t.Fatal("excessive MaxBodyBytes unexpectedly accepted")
+	}
+	if err := (httpapi.AdmissionLimits{MaxBodyBytes: 1024, MaxPayloadBytes: 128, MaxJSONDepth: 129, MaxAuthHeaderBytes: 8192}).Validate(); err == nil {
+		t.Fatal("excessive MaxJSONDepth unexpectedly accepted")
+	}
+}
+
 func FuzzParseAdmissionEnvelope(f *testing.F) {
 	f.Add([]byte(`{"pipeline":"default-transform","payload":{"entity_id":"demo-01","value":9007199254740993}}`))
 	f.Add([]byte(`{"pipeline":"default-transform","payload":{},"metadata":{"correlation_id":"c-1"}}`))

@@ -18,42 +18,16 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/PenHsuanWang/event-works/internal/application"
 )
 
-// JWKSConfig holds module-local bounded HTTPS JWKS resolver settings.
-// Bootstrap maps validated configuration values into this struct.
-type JWKSConfig struct {
-	Endpoint           string
-	Timeout            time.Duration
-	CacheTTL           time.Duration
-	MinRefreshInterval time.Duration
-	MaxResponseBytes   int64
-}
+const minJWKSRefreshInterval = 1 * time.Second
 
-// Validate enforces fail-closed HTTPS and bounded fetch/cache settings.
-func (c JWKSConfig) Validate() error {
-	u, err := url.Parse(c.Endpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("JWKSConfig.Endpoint must be a valid https URL")
-	}
-	if c.Timeout <= 0 || c.Timeout > 30*time.Second {
-		return fmt.Errorf("JWKSConfig.Timeout must be between 1ns and 30s")
-	}
-	if c.CacheTTL <= 0 || c.CacheTTL > 24*time.Hour {
-		return fmt.Errorf("JWKSConfig.CacheTTL must be between 1ns and 24h")
-	}
-	if c.MinRefreshInterval < 0 || c.MinRefreshInterval > c.CacheTTL {
-		return fmt.Errorf("JWKSConfig.MinRefreshInterval must be between 0 and CacheTTL")
-	}
-	if c.MaxResponseBytes < 1024 || c.MaxResponseBytes > 4<<20 {
-		return fmt.Errorf("JWKSConfig.MaxResponseBytes must be between 1024 and 4MiB")
-	}
-	return nil
-}
+var errJWKSRedirectForbidden = errors.New("jwks redirects are forbidden")
 
 // KeySet resolves trusted public verification keys by key identifier (kid) and
 // expected JWT signing algorithm.
@@ -110,9 +84,51 @@ func (s *StaticKeySet) ResolveKey(ctx context.Context, kid, alg string) (crypto.
 	return entry.Key, nil
 }
 
+// JWKSConfig holds module-local bounded HTTPS JWKS resolver settings.
+// Bootstrap maps validated configuration values into this struct.
+type JWKSConfig struct {
+	Endpoint           string
+	Timeout            time.Duration
+	CacheTTL           time.Duration
+	MinRefreshInterval time.Duration
+	MaxResponseBytes   int64
+}
+
+// Validate enforces fail-closed HTTPS, safe non-zero cooldown, and bounded fetch/cache settings.
+func (c JWKSConfig) Validate() error {
+	u, err := url.Parse(c.Endpoint)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("JWKSConfig.Endpoint must be a valid https URL")
+	}
+	if c.Timeout <= 0 || c.Timeout > 30*time.Second {
+		return fmt.Errorf("JWKSConfig.Timeout must be between 1ns and 30s")
+	}
+	if c.CacheTTL <= 0 || c.CacheTTL > 24*time.Hour {
+		return fmt.Errorf("JWKSConfig.CacheTTL must be between 1ns and 24h")
+	}
+	if c.MinRefreshInterval < minJWKSRefreshInterval || c.MinRefreshInterval > c.CacheTTL {
+		return fmt.Errorf("JWKSConfig.MinRefreshInterval must be between %s and CacheTTL", minJWKSRefreshInterval)
+	}
+	if c.MaxResponseBytes < 1024 || c.MaxResponseBytes > 4<<20 {
+		return fmt.Errorf("JWKSConfig.MaxResponseBytes must be between 1024 and 4MiB")
+	}
+	return nil
+}
+
+type jwksRefreshCall struct {
+	done chan struct{}
+	err  error
+}
+
 // JWKSKeySet fetches and caches trusted public keys from an approved HTTPS JWKS
-// endpoint with bounded timeout, bounded response size, TTL caching, and
-// rate-limited unknown-kid refresh. It fails closed on fetch or parse errors.
+// endpoint with:
+//   - fail-closed redirect rejection (no redirects followed),
+//   - verified TLS (InsecureSkipVerify rejected),
+//   - bounded request timeout and response size,
+//   - at most one active refresh (mutex never held across network I/O),
+//   - cancellable waiting callers,
+//   - separate lastSuccess vs lastAttempt cooldown tracking for both success and failure,
+//   - fail-closed expiry (no indefinite stale-key fallback).
 type JWKSKeySet struct {
 	endpoint           string
 	client             *http.Client
@@ -124,26 +140,41 @@ type JWKSKeySet struct {
 
 	mu          sync.Mutex
 	keys        map[string]KeyEntry
-	lastFetched time.Time
+	lastSuccess time.Time
+	lastAttempt time.Time
+	inflight    *jwksRefreshCall
 }
 
 // NewJWKSKeySet constructs a bounded HTTPS JWKS key resolver from validated config.
-// If httpClient is nil, a default TLS-verifying HTTP client with bounded timeout is used.
+// The caller's httpClient is shallow-copied (never mutated) and always wrapped with
+// a fail-closed redirect policy rejecting all HTTP redirects.
 func NewJWKSKeySet(cfg JWKSConfig, httpClient *http.Client) (*JWKSKeySet, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", application.ErrInvalidConfig, err)
 	}
-	client := httpClient
-	if client == nil {
-		client = &http.Client{Timeout: cfg.Timeout}
+
+	var clientCopy http.Client
+	if httpClient == nil {
+		clientCopy = http.Client{
+			Timeout: cfg.Timeout,
+		}
 	} else {
-		if tr, ok := client.Transport.(*http.Transport); ok && tr != nil && tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+		if tr, ok := httpClient.Transport.(*http.Transport); ok && tr != nil && tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
 			return nil, fmt.Errorf("insecure TLS skip verify is forbidden: %w", application.ErrInvalidConfig)
 		}
+		// Shallow-copy without mutating caller-owned *http.Client; enforce fail-closed redirect and timeout.
+		clientCopy = *httpClient
+		if clientCopy.Timeout <= 0 || clientCopy.Timeout > cfg.Timeout {
+			clientCopy.Timeout = cfg.Timeout
+		}
 	}
+	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errJWKSRedirectForbidden
+	}
+
 	return &JWKSKeySet{
 		endpoint:           cfg.Endpoint,
-		client:             client,
+		client:             &clientCopy,
 		timeout:            cfg.Timeout,
 		cacheTTL:           cfg.CacheTTL,
 		minRefreshInterval: cfg.MinRefreshInterval,
@@ -152,9 +183,20 @@ func NewJWKSKeySet(cfg JWKSConfig, httpClient *http.Client) (*JWKSKeySet, error)
 	}, nil
 }
 
-// ResolveKey returns a cached public key or performs a bounded, mutex-coalesced
-// refresh when cache is cold, expired, or an unknown kid arrives outside the
-// minimum refresh cooldown window.
+// WithClock overrides the clock used for cache TTL and refresh cooldown checks
+// (primarily for deterministic testing without sleeps).
+func (j *JWKSKeySet) WithClock(now func() time.Time) *JWKSKeySet {
+	if j == nil || now == nil {
+		return j
+	}
+	j.mu.Lock()
+	j.now = now
+	j.mu.Unlock()
+	return j
+}
+
+// ResolveKey returns a cached public key or joins/initiates a single bounded refresh
+// without holding the state mutex across network I/O. Waiting callers honor ctx cancellation.
 func (j *JWKSKeySet) ResolveKey(ctx context.Context, kid, alg string) (crypto.PublicKey, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -166,35 +208,122 @@ func (j *JWKSKeySet) ResolveKey(ctx context.Context, kid, alg string) (crypto.Pu
 	}
 
 	j.mu.Lock()
-	defer j.mu.Unlock()
-
 	now := j.now()
-	cacheFresh := !j.lastFetched.IsZero() && now.Sub(j.lastFetched) < j.cacheTTL
+	cacheFresh := !j.lastSuccess.IsZero() && now.Sub(j.lastSuccess) < j.cacheTTL
 
 	if cacheFresh {
 		if entry, ok := j.keys[kid]; ok {
-			if entry.Alg != "" && entry.Alg != alg {
-				return nil, fmt.Errorf("key algorithm mismatch: %w", application.ErrUnauthenticated)
-			}
-			if err := verifyKeyMatchesAlg(entry.Key, alg); err != nil {
-				return nil, err
-			}
-			return entry.Key, nil
+			j.mu.Unlock()
+			return validateResolvedEntry(entry, alg)
 		}
-		// Unknown kid: allow bounded rotation refresh only if cooldown elapsed.
-		if now.Sub(j.lastFetched) < j.minRefreshInterval {
+		// Unknown kid while cache is fresh: allow refresh only if cooldown elapsed or refresh already inflight.
+		if j.inflight == nil && !j.lastAttempt.IsZero() && now.Sub(j.lastAttempt) < j.minRefreshInterval {
+			j.mu.Unlock()
 			return nil, fmt.Errorf("unknown key id: %w", application.ErrUnauthenticated)
 		}
+	} else {
+		// Cache cold or expired: never serve stale expired keys; respect failure cooldown.
+		if j.inflight == nil && !j.lastAttempt.IsZero() && now.Sub(j.lastAttempt) < j.minRefreshInterval {
+			j.mu.Unlock()
+			return nil, fmt.Errorf("jwks refresh cooldown active: %w", application.ErrUnauthenticated)
+		}
 	}
 
-	if err := j.refreshLocked(ctx, now); err != nil {
-		return nil, err
+	call := j.inflight
+	if call == nil {
+		call = &jwksRefreshCall{done: make(chan struct{})}
+		j.inflight = call
+		j.lastAttempt = now
+		go j.runSingleRefresh(call)
+	}
+	j.mu.Unlock()
+
+	// Wait for the single bounded refresh without holding j.mu; honor caller context cancellation.
+	if ctx != nil {
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		<-call.done
 	}
 
+	if call.err != nil {
+		return nil, call.err
+	}
+
+	j.mu.Lock()
+	afterNow := j.now()
+	stillFresh := !j.lastSuccess.IsZero() && afterNow.Sub(j.lastSuccess) < j.cacheTTL
 	entry, ok := j.keys[kid]
-	if !ok {
+	j.mu.Unlock()
+
+	if !stillFresh || !ok {
 		return nil, fmt.Errorf("unknown key id: %w", application.ErrUnauthenticated)
 	}
+	return validateResolvedEntry(entry, alg)
+}
+
+func (j *JWKSKeySet) runSingleRefresh(call *jwksRefreshCall) {
+	defer close(call.done)
+
+	parsed, err := j.fetchAndParse()
+
+	j.mu.Lock()
+	completedAt := j.now()
+	j.lastAttempt = completedAt
+	if err == nil {
+		j.keys = parsed
+		j.lastSuccess = completedAt
+	}
+	call.err = err
+	j.inflight = nil
+	j.mu.Unlock()
+}
+
+func (j *JWKSKeySet) fetchAndParse() (map[string]KeyEntry, error) {
+	reqCtx, cancel := context.WithTimeout(context.Background(), j.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, j.endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("jwks request build failed: %w", application.ErrUnauthenticated)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := j.client.Do(req)
+	if err != nil {
+		if errors.Is(err, errJWKSRedirectForbidden) {
+			return nil, fmt.Errorf("jwks redirect rejected: %w", application.ErrUnauthenticated)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("jwks fetch timeout/canceled: %w", application.ErrUnauthenticated)
+		}
+		return nil, fmt.Errorf("jwks fetch failed: %w", application.ErrUnauthenticated)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("jwks fetch unexpected status: %w", application.ErrUnauthenticated)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, j.maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("jwks read failed: %w", application.ErrUnauthenticated)
+	}
+	if int64(len(raw)) > j.maxResponseBytes {
+		return nil, fmt.Errorf("jwks response exceeds max size: %w", application.ErrUnauthenticated)
+	}
+
+	parsed, err := parseJWKS(raw)
+	if err != nil {
+		return nil, fmt.Errorf("jwks parse failed: %w", application.ErrUnauthenticated)
+	}
+	return parsed, nil
+}
+
+func validateResolvedEntry(entry KeyEntry, alg string) (crypto.PublicKey, error) {
 	if entry.Alg != "" && entry.Alg != alg {
 		return nil, fmt.Errorf("key algorithm mismatch: %w", application.ErrUnauthenticated)
 	}
@@ -204,56 +333,16 @@ func (j *JWKSKeySet) ResolveKey(ctx context.Context, kid, alg string) (crypto.Pu
 	return entry.Key, nil
 }
 
-func (j *JWKSKeySet) refreshLocked(ctx context.Context, now time.Time) error {
-	reqCtx, cancel := context.WithTimeout(ctx, j.timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, j.endpoint, nil)
-	if err != nil {
-		return fmt.Errorf("jwks request build failed: %w", application.ErrUnauthenticated)
-	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := j.client.Do(req)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("jwks fetch timeout/canceled: %w", application.ErrUnauthenticated)
-		}
-		return fmt.Errorf("jwks fetch failed: %w", application.ErrUnauthenticated)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("jwks fetch unexpected status: %w", application.ErrUnauthenticated)
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, j.maxResponseBytes+1))
-	if err != nil {
-		return fmt.Errorf("jwks read failed: %w", application.ErrUnauthenticated)
-	}
-	if int64(len(raw)) > j.maxResponseBytes {
-		return fmt.Errorf("jwks response exceeds max size: %w", application.ErrUnauthenticated)
-	}
-
-	parsed, err := parseJWKS(raw)
-	if err != nil {
-		return fmt.Errorf("jwks parse failed: %w", application.ErrUnauthenticated)
-	}
-
-	j.keys = parsed
-	j.lastFetched = now
-	return nil
-}
-
 type jwksDocument struct {
 	Keys []jwkRaw `json:"keys"`
 }
 
 type jwkRaw struct {
-	Kty string `json:"kty"`
-	Use string `json:"use"`
-	Kid string `json:"kid"`
-	Alg string `json:"alg"`
+	Kty    string   `json:"kty"`
+	Use    string   `json:"use"`
+	KeyOps []string `json:"key_ops"`
+	Kid    string   `json:"kid"`
+	Alg    string   `json:"alg"`
 	// RSA public parameters
 	N string `json:"n"`
 	E string `json:"e"`
@@ -261,11 +350,18 @@ type jwkRaw struct {
 	Crv string `json:"crv"`
 	X   string `json:"x"`
 	Y   string `json:"y"`
+	// Private key fields (must NEVER appear in a public JWKS)
+	D  string `json:"d"`
+	P  string `json:"p"`
+	Q  string `json:"q"`
+	DP string `json:"dp"`
+	DQ string `json:"dq"`
+	QI string `json:"qi"`
 }
 
 func parseJWKS(raw []byte) (map[string]KeyEntry, error) {
-	if !json.Valid(raw) {
-		return nil, errors.New("invalid jwks json")
+	if err := application.ValidateJSONObject(context.Background(), raw); err != nil {
+		return nil, errors.New("invalid jwks json object")
 	}
 	var doc jwksDocument
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -275,16 +371,41 @@ func parseJWKS(raw []byte) (map[string]KeyEntry, error) {
 		return nil, errors.New("empty jwks key set")
 	}
 	out := make(map[string]KeyEntry, len(doc.Keys))
+	seenKids := make(map[string]struct{}, len(doc.Keys))
 	for _, k := range doc.Keys {
 		if k.Kid == "" {
 			continue
 		}
+		if _, dup := seenKids[k.Kid]; dup {
+			return nil, errors.New("duplicate kid in jwks document")
+		}
+		seenKids[k.Kid] = struct{}{}
+
+		// Reject any private key material in a public JWKS document.
+		if k.D != "" || k.P != "" || k.Q != "" || k.DP != "" || k.DQ != "" || k.QI != "" {
+			return nil, errors.New("private key parameter forbidden in public jwks")
+		}
 		if k.Use != "" && k.Use != "sig" {
 			continue
+		}
+		if len(k.KeyOps) > 0 {
+			if !slices.Contains(k.KeyOps, "verify") {
+				continue
+			}
+			for _, op := range k.KeyOps {
+				if op == "sign" || op == "decrypt" || op == "unwrapKey" {
+					return nil, errors.New("unsafe private key_ops in public jwks")
+				}
+			}
 		}
 		pub, err := parseJWKPublicKey(k)
 		if err != nil {
 			continue
+		}
+		if k.Alg != "" {
+			if err := verifyKeyMatchesAlg(pub, k.Alg); err != nil {
+				return nil, errors.New("jwk alg incompatible with key type")
+			}
 		}
 		out[k.Kid] = KeyEntry{Key: pub, Alg: k.Alg}
 	}

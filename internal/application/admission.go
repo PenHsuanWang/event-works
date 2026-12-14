@@ -164,6 +164,39 @@ func (s IdempotencyScope) Validate() error {
 	return err
 }
 
+// AdmissionMode explicitly communicates whether the caller is authorized to
+// create a new job or strictly limited to replaying an existing authorized job.
+// Replay entitlement is never create entitlement.
+type AdmissionMode string
+
+const (
+	// AdmissionModeSubmitAndReplay permits creating a new job (subject to active
+	// pipeline eligibility and current schema) or replaying an existing matching job.
+	AdmissionModeSubmitAndReplay AdmissionMode = "SUBMIT_AND_REPLAY"
+	// AdmissionModeReplayOnly strictly prohibits creating a new job; AdmissionPort
+	// may only return an existing authorized matching record (200) or conflict (409),
+	// and MUST return ErrForbidden if no matching authorized record exists.
+	AdmissionModeReplayOnly AdmissionMode = "REPLAY_ONLY"
+)
+
+// IsValid reports whether m is a recognized AdmissionMode.
+func (m AdmissionMode) IsValid() bool {
+	return m == AdmissionModeSubmitAndReplay || m == AdmissionModeReplayOnly
+}
+
+// AllowsCreate reports whether this mode permits creating a new job.
+func (m AdmissionMode) AllowsCreate() bool {
+	return m == AdmissionModeSubmitAndReplay
+}
+
+// CanonicalJobStatusURL builds the canonical relative status path for a validated JobID.
+func CanonicalJobStatusURL(jobID domain.JobID) (string, error) {
+	if err := jobID.Validate(); err != nil {
+		return "", err
+	}
+	return "/api/v1/jobs/" + jobID.String(), nil
+}
+
 // AdmissionCommand is the transport-independent command passed to AdmissionPort.Admit.
 // Mutable payload bytes and metadata maps are defensively copied on construction and access.
 type AdmissionCommand struct {
@@ -174,9 +207,12 @@ type AdmissionCommand struct {
 	payload       json.RawMessage
 	metadata      map[string]string
 	correlationID CorrelationID
+	mode          AdmissionMode
 }
 
-// NewAdmissionCommand validates and constructs an immutable AdmissionCommand.
+// NewAdmissionCommand validates and constructs an immutable AdmissionCommand
+// defaulting to AdmissionModeSubmitAndReplay. For replay-only requests, use
+// NewAdmissionCommandWithMode.
 func NewAdmissionCommand(
 	principal Principal,
 	pipeline domain.PipelineID,
@@ -186,6 +222,26 @@ func NewAdmissionCommand(
 	metadata map[string]string,
 	correlationID CorrelationID,
 ) (AdmissionCommand, error) {
+	return NewAdmissionCommandWithMode(
+		principal, pipeline, key, fingerprint, payload, metadata, correlationID, AdmissionModeSubmitAndReplay,
+	)
+}
+
+// NewAdmissionCommandWithMode validates and constructs an immutable AdmissionCommand
+// carrying an explicit AdmissionMode (SubmitAndReplay vs ReplayOnly).
+func NewAdmissionCommandWithMode(
+	principal Principal,
+	pipeline domain.PipelineID,
+	key IdempotencyKey,
+	fingerprint RequestFingerprint,
+	payload json.RawMessage,
+	metadata map[string]string,
+	correlationID CorrelationID,
+	mode AdmissionMode,
+) (AdmissionCommand, error) {
+	if !mode.IsValid() {
+		return AdmissionCommand{}, fmt.Errorf("invalid admission mode %q: %w", mode, ErrInvalidInput)
+	}
 	if err := principal.Validate(); err != nil {
 		return AdmissionCommand{}, err
 	}
@@ -215,8 +271,15 @@ func NewAdmissionCommand(
 		payload:       json.RawMessage(bytes.Clone(payload)),
 		metadata:      maps.Clone(metadata),
 		correlationID: correlationID,
+		mode:          mode,
 	}, nil
 }
+
+// Mode returns the explicit authorization mode for this admission command.
+func (c AdmissionCommand) Mode() AdmissionMode { return c.mode }
+
+// AllowsCreate reports whether this command is permitted to create a new job.
+func (c AdmissionCommand) AllowsCreate() bool { return c.mode.AllowsCreate() }
 
 // Principal returns the verified caller principal.
 func (c AdmissionCommand) Principal() Principal { return c.principal }
@@ -276,13 +339,16 @@ type AdmissionOutcome struct {
 }
 
 // AdmissionPort is the narrow consumer-owned application port for job admission.
-// Implementations must preserve replay-before-current-schema ordering:
-//  1. Resolve scoped idempotency key.
-//  2. If existing and matching fingerprint, enforce replay authorization and return
-//     AdmissionStatusReplayed without requiring the current new-admission schema.
-//  3. If existing and different fingerprint, return ErrIdempotencyConflict.
-//  4. For new jobs, validate payload against the current approved pipeline schema
-//     and persist atomically (implemented in PR04 PostgreSQL adapter).
+// Implementations must enforce:
+//  1. Resolve scoped idempotency key; evaluate current resource authorization BEFORE
+//     disclosing any existing record or idempotency conflict.
+//  2. If existing and authorized: matching fingerprint returns AdmissionStatusReplayed
+//     (without requiring current new-admission schema); mismatched fingerprint returns
+//     ErrIdempotencyConflict.
+//  3. If no existing record: MUST reject with ErrForbidden when !cmd.AllowsCreate()
+//     (AdmissionModeReplayOnly never creates a job).
+//  4. For new jobs: require current submit authorization, active pipeline eligibility,
+//     and current approved schema validation before atomic persistence (PR04).
 //  5. Never return AdmissionStatusCreated on an unconfirmed/ambiguous commit.
 type AdmissionPort interface {
 	Admit(ctx context.Context, cmd AdmissionCommand) (AdmissionOutcome, error)

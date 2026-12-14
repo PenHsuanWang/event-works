@@ -1,6 +1,6 @@
 # Security and data handling
 
-Status: PR03 isolated authentication (`internal/adapter/inbound/authjwt`), deny-by-default authorization (`internal/application/authz.go`), bounded strict JSON envelope (`internal/adapter/inbound/httpapi`), and local-only JSON Schema (`internal/adapter/outbound/schema`) implemented on `feature/ew-pr03-rest-api` under Decisions D–G. Live Foundation HTTP runtime remains loopback health-only without active business routes; do not expose it as a production endpoint. Actual identity provider, TLS/CA deployment, and retention policies remain environment decisions.
+Status: PR03 isolated authentication (`internal/adapter/inbound/authjwt` — mandatory explicit non-generic access-token `typ` policy e.g. `at+jwt`, duplicate JWT JSON rejection, fail-closed JWKS redirect rejection, single-inflight cancellable JWKS refresh with success/failure cooldown), deny-by-default authorization (`internal/application/authz.go`, explicit `AdmissionModeReplayOnly` invariant), bounded strict JSON envelope & canonical response validation (`internal/adapter/inbound/httpapi`), and local-only Draft 2020-12 JSON Schema with bounded resources (`internal/adapter/outbound/schema`) implemented on `feature/ew-pr03-rest-api` under Decisions D–G. Live Foundation HTTP runtime remains loopback health-only without active business routes; do not expose it as a production endpoint. Actual identity provider, TLS/CA deployment, and retention policies remain environment decisions.
 
 | Threat | Target control | Package |
 |---|---|---|

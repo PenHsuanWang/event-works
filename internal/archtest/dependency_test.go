@@ -160,6 +160,26 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 		}
 
 		for _, imp := range pkg.Imports {
+			// F07: Enforce concrete third-party library ownership across ALL internal production packages.
+			if hasPrefixOrEqual(imp, "github.com/golang-jwt/jwt/v5") &&
+				!hasPrefixOrEqual(importer, "internal/adapter/inbound/authjwt") {
+				violations = append(violations, violation{
+					Importer: importer,
+					Imported: imp,
+					Rule:     "Q-ARCH-03: github.com/golang-jwt/jwt/v5 may be imported only by internal/adapter/inbound/authjwt",
+				})
+				continue
+			}
+			if hasPrefixOrEqual(imp, "github.com/santhosh-tekuri/jsonschema/v6") &&
+				!hasPrefixOrEqual(importer, "internal/adapter/outbound/schema") {
+				violations = append(violations, violation{
+					Importer: importer,
+					Imported: imp,
+					Rule:     "Q-ARCH-03: github.com/santhosh-tekuri/jsonschema/v6 may be imported only by internal/adapter/outbound/schema",
+				})
+				continue
+			}
+
 			imported, impInternal := relPkg(imp)
 
 			switch {
@@ -441,11 +461,20 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 			Imports:    []string{"net/http", modulePath + "/internal/domain", modulePath + "/internal/application"},
 		},
 		{
+			ImportPath: modulePath + "/internal/adapter/inbound/authjwt",
+			Imports:    []string{"crypto/rsa", "github.com/golang-jwt/jwt/v5", modulePath + "/internal/application"},
+		},
+		{
+			ImportPath: modulePath + "/internal/adapter/outbound/schema",
+			Imports:    []string{"encoding/json", "github.com/santhosh-tekuri/jsonschema/v6", modulePath + "/internal/application"},
+		},
+		{
 			ImportPath: modulePath + "/internal/adapter/outbound/postgres",
 			Imports:    []string{"database/sql", "github.com/jackc/pgx/v5", modulePath + "/internal/domain", modulePath + "/internal/application"},
 		},
 		{
-			ImportPath: modulePath + "/internal/bootstrap",
+			ImportPath:   modulePath + "/internal/bootstrap",
+			XTestImports: []string{"github.com/golang-jwt/jwt/v5"},
 			Imports: []string{
 				"log/slog",
 				"net/http",
@@ -454,6 +483,8 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 				modulePath + "/internal/processor/passthrough",
 				modulePath + "/internal/processor/transform",
 				modulePath + "/internal/adapter/inbound/httpapi",
+				modulePath + "/internal/adapter/inbound/authjwt",
+				modulePath + "/internal/adapter/outbound/schema",
 			},
 		},
 		{
@@ -628,6 +659,39 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		{
 			name: "application_imports_jsonschema_library",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"github.com/santhosh-tekuri/jsonschema/v6"}},
+		},
+		// F07: Concrete library ownership negative fixtures across non-owning adapters/bootstrap/config/cmd.
+		{
+			name: "httpapi_imports_jwt_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{"github.com/golang-jwt/jwt/v5"}},
+		},
+		{
+			name: "httpapi_imports_jsonschema_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{"github.com/santhosh-tekuri/jsonschema/v6"}},
+		},
+		{
+			name: "schema_adapter_imports_jwt_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/schema", Imports: []string{"github.com/golang-jwt/jwt/v5"}},
+		},
+		{
+			name: "authjwt_adapter_imports_jsonschema_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/authjwt", Imports: []string{"github.com/santhosh-tekuri/jsonschema/v6"}},
+		},
+		{
+			name: "bootstrap_prod_imports_jwt_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/bootstrap", Imports: []string{"github.com/golang-jwt/jwt/v5"}},
+		},
+		{
+			name: "bootstrap_prod_imports_jsonschema_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/bootstrap", Imports: []string{"github.com/santhosh-tekuri/jsonschema/v6"}},
+		},
+		{
+			name: "postgres_adapter_imports_jwt_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{"github.com/golang-jwt/jwt/v5"}},
+		},
+		{
+			name: "config_imports_jwt_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/config", Imports: []string{"github.com/golang-jwt/jwt/v5"}},
 		},
 		{
 			name: "inbound_imports_processor",
