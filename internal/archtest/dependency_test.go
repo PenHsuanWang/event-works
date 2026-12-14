@@ -160,7 +160,7 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 		}
 
 		for _, imp := range pkg.Imports {
-			// F07: Enforce concrete third-party library ownership across ALL internal production packages.
+			// F07 + PR04: Enforce concrete third-party library ownership across ALL internal production packages.
 			if hasPrefixOrEqual(imp, "github.com/golang-jwt/jwt/v5") &&
 				!hasPrefixOrEqual(importer, "internal/adapter/inbound/authjwt") {
 				violations = append(violations, violation{
@@ -176,6 +176,15 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 					Importer: importer,
 					Imported: imp,
 					Rule:     "Q-ARCH-03: github.com/santhosh-tekuri/jsonschema/v6 may be imported only by internal/adapter/outbound/schema",
+				})
+				continue
+			}
+			if hasPrefixOrEqual(imp, "github.com/jackc/pgx/v5") &&
+				!hasPrefixOrEqual(importer, "internal/adapter/outbound/postgres") {
+				violations = append(violations, violation{
+					Importer: importer,
+					Imported: imp,
+					Rule:     "Q-ARCH-03: github.com/jackc/pgx/v5 may be imported only by internal/adapter/outbound/postgres",
 				})
 				continue
 			}
@@ -406,11 +415,13 @@ func TestRepositoryArchitectureConformance(t *testing.T) {
 	required := []string{
 		modulePath + "/internal/domain",
 		modulePath + "/internal/application",
+		modulePath + "/internal/application/execution",
 		modulePath + "/internal/processor/passthrough",
 		modulePath + "/internal/processor/transform",
 		modulePath + "/internal/adapter/inbound/httpapi",
 		modulePath + "/internal/adapter/inbound/authjwt",
 		modulePath + "/internal/adapter/outbound/schema",
+		modulePath + "/internal/adapter/outbound/postgres",
 		modulePath + "/internal/bootstrap",
 		modulePath + "/internal/config",
 		modulePath + "/cmd/eventworks",
@@ -470,7 +481,11 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		},
 		{
 			ImportPath: modulePath + "/internal/adapter/outbound/postgres",
-			Imports:    []string{"database/sql", "github.com/jackc/pgx/v5", modulePath + "/internal/domain", modulePath + "/internal/application"},
+			Imports:    []string{"context", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgxpool", modulePath + "/internal/domain", modulePath + "/internal/application"},
+		},
+		{
+			ImportPath: modulePath + "/internal/application/execution",
+			Imports:    []string{"context", "crypto/rand", "encoding/hex", "encoding/json", "errors", "fmt", "sync", "time", modulePath + "/internal/domain", modulePath + "/internal/application"},
 		},
 		{
 			ImportPath:   modulePath + "/internal/bootstrap",
@@ -688,6 +703,42 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		{
 			name: "postgres_adapter_imports_jwt_library",
 			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{"github.com/golang-jwt/jwt/v5"}},
+		},
+		{
+			name: "httpapi_imports_pgx_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{"github.com/jackc/pgx/v5/pgxpool"}},
+		},
+		{
+			name: "execution_imports_pgx_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/execution", Imports: []string{"github.com/jackc/pgx/v5"}},
+		},
+		{
+			name: "execution_imports_postgres_adapter",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/execution", Imports: []string{modulePath + "/internal/adapter/outbound/postgres"}},
+		},
+		{
+			name: "bootstrap_prod_imports_pgx_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/bootstrap", Imports: []string{"github.com/jackc/pgx/v5/pgxpool"}},
+		},
+		{
+			name: "schema_adapter_imports_pgx_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/schema", Imports: []string{"github.com/jackc/pgx/v5"}},
+		},
+		{
+			name: "processor_imports_pgx_library",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/processor/transform", Imports: []string{"github.com/jackc/pgx/v5"}},
+		},
+		{
+			name: "postgres_adapter_imports_sibling_schema",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{modulePath + "/internal/adapter/outbound/schema"}},
+		},
+		{
+			name: "postgres_adapter_imports_config",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{modulePath + "/internal/config"}},
+		},
+		{
+			name: "postgres_adapter_imports_execution",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{modulePath + "/internal/application/execution"}},
 		},
 		{
 			name: "config_imports_jwt_library",

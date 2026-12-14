@@ -161,6 +161,10 @@ func TestLocalIndirectDynamicRefsAndPolicyRejections(t *testing.T) {
 		{"f10_embedded_non_local_id_in_defs_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"sub":{"$id":"https://evil.example/sub.json","type":"string"}},"type":"object","properties":{"a":{"$ref":"https://evil.example/sub.json"}}}`},
 		{"f10_embedded_non_local_id_in_property_subschema_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"$id":"https://evil.example/prop.json","type":"string"}}}`},
 		{"f10_embedded_draft04_in_allOf_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","allOf":[{"$schema":"http://json-schema.org/draft-04/schema#","type":"object"}]}`},
+		{"r02_pointer_ref_to_unvisited_custom_key_draft07_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","x-hidden":{"sub":{"$schema":"http://json-schema.org/draft-07/schema#","type":"string"}},"type":"object","properties":{"a":{"$ref":"#/x-hidden/sub"}}}`},
+		{"r02_pointer_ref_to_unvisited_custom_key_non_local_id_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","x-hidden":{"sub":{"$id":"https://evil.example/hidden.json","type":"string"}},"type":"object","properties":{"a":{"$ref":"#/x-hidden/sub"}}}`},
+		{"r02_indirect_pointer_ref_chain_to_hidden_draft07_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","x-a":{"step1":{"$ref":"#/x-b/step2"}},"x-b":{"step2":{"$schema":"http://json-schema.org/draft-07/schema#","type":"number"}},"type":"object","properties":{"v":{"$ref":"#/x-a/step1"}}}`},
+		{"r02_dynamic_anchor_in_hidden_key_non_local_id_rejected", `{"$schema":"https://json-schema.org/draft/2020-12/schema","x-hidden":{"sub":{"$dynamicAnchor":"dynHidden","$id":"https://evil.example/dyn.json","type":"string"}},"type":"object","properties":{"a":{"$dynamicRef":"#dynHidden"}}}`},
 		{"invalid_schema_type", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"not-a-json-type"}`},
 	}
 	for _, tc := range forbiddenSchemas {
@@ -200,6 +204,184 @@ func TestLocalIndirectDynamicRefsAndPolicyRejections(t *testing.T) {
 		payload := json.RawMessage(`{"$schema":"user-value","$id":"user-id","ref_val":"hello","meta":{"$schema":"http://not-a-schema-keyword","$id":"https://business-data.example"}}`)
 		if err := val.ValidatePayload(context.Background(), "biz", payload); err != nil {
 			t.Fatalf("business payload with $schema/$id fields failed: %v", err)
+		}
+	})
+
+	// R02 positive & cross-document pointer tests:
+	t.Run("r02_valid_pointer_ref_under_custom_key_and_cyclic_ref", func(t *testing.T) {
+		doc := []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"x-custom": {
+				"node": {
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"type": "object",
+					"properties": {
+						"name": { "type": "string" },
+						"next": { "$ref": "#/x-custom/node" }
+					},
+					"required": ["name"]
+				}
+			},
+			"$ref": "#/x-custom/node"
+		}`)
+		val, err := schema.NewValidator(map[string][]byte{"tree": doc})
+		if err != nil {
+			t.Fatalf("valid Draft 2020-12 pointer ref + cyclic ref failed: %v", err)
+		}
+		if err := val.ValidatePayload(context.Background(), "tree", json.RawMessage(`{"name":"root","next":{"name":"child"}}`)); err != nil {
+			t.Fatalf("valid cyclic tree payload failed: %v", err)
+		}
+	})
+
+	t.Run("r02_cross_document_pointer_ref_to_hidden_draft07_rejected", func(t *testing.T) {
+		docs := map[string][]byte{
+			"lib": []byte(`{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"x-hidden": {
+					"sub": {
+						"$schema": "http://json-schema.org/draft-07/schema#",
+						"type": "string"
+					}
+				},
+				"type": "object"
+			}`),
+			"main": []byte(`{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"type": "object",
+				"properties": {
+					"v": { "$ref": "urn:eventworks:schema:lib#/x-hidden/sub" }
+				}
+			}`),
+		}
+		if _, err := schema.NewValidator(docs); !errors.Is(err, application.ErrInvalidConfig) {
+			t.Fatalf("cross-doc pointer ref to hidden Draft-07 err = %v, want ErrInvalidConfig", err)
+		}
+	})
+
+	// F08 negative & positive JSON Pointer / URI fragment / embedded $id base URI tests.
+	f08Negative := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "f08_slash_pointer_empty_key_draft07_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"": {
+					"$schema": "http://json-schema.org/draft-07/schema#",
+					"type": "string"
+				},
+				"type": "object",
+				"properties": { "v": { "$ref": "#/" } }
+			}`,
+		},
+		{
+			name: "f08_percent_encoded_slash_fragment_hidden_draft07_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"x hidden": {
+					"sub": {
+						"$schema": "http://json-schema.org/draft-07/schema#",
+						"type": "string"
+					}
+				},
+				"type": "object",
+				"properties": { "v": { "$ref": "#%2Fx%20hidden%2Fsub" } }
+			}`,
+		},
+		{
+			name: "f08_embedded_id_pointer_ref_to_hidden_draft07_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"$defs": {
+					"emb": {
+						"$id": "urn:eventworks:schema:emb-v1",
+						"$schema": "https://json-schema.org/draft/2020-12/schema",
+						"x-hidden": {
+							"bad": {
+								"$schema": "http://json-schema.org/draft-07/schema#",
+								"type": "string"
+							}
+						},
+						"type": "object",
+						"properties": { "v": { "$ref": "#/x-hidden/bad" } }
+					}
+				},
+				"type": "object",
+				"properties": { "e": { "$ref": "urn:eventworks:schema:emb-v1" } }
+			}`,
+		},
+		{
+			name: "f08_embedded_id_cross_ref_hidden_non_local_id_rejected",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"$defs": {
+					"emb": {
+						"$id": "urn:eventworks:schema:emb-v2",
+						"$schema": "https://json-schema.org/draft/2020-12/schema",
+						"x-hidden": {
+							"bad": {
+								"$id": "https://evil.example/emb.json",
+								"type": "string"
+							}
+						},
+						"type": "object"
+					}
+				},
+				"type": "object",
+				"properties": { "e": { "$ref": "urn:eventworks:schema:emb-v2#/x-hidden/bad" } }
+			}`,
+		},
+		{
+			name: "f08_unresolvable_pointer_fails_closed",
+			raw: `{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"type": "object",
+				"properties": { "v": { "$ref": "#/does/not/exist" } }
+			}`,
+		},
+	}
+	for _, tc := range f08Negative {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := schema.NewValidator(map[string][]byte{"bad": []byte(tc.raw)}); !errors.Is(err, application.ErrInvalidConfig) {
+				t.Fatalf("%s: err = %v, want ErrInvalidConfig", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("f08_valid_slash_pointer_percent_encoded_and_embedded_id_relative_ref", func(t *testing.T) {
+		doc := []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"": {
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"type": "string",
+				"minLength": 1
+			},
+			"$defs": {
+				"emb": {
+					"$id": "urn:eventworks:schema:emb-ok",
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"x local": {
+						"num": { "type": "number" }
+					},
+					"type": "object",
+					"required": ["n"],
+					"properties": { "n": { "$ref": "#/x%20local/num" } }
+				}
+			},
+			"type": "object",
+			"required": ["empty_key_ref", "emb_ref"],
+			"properties": {
+				"empty_key_ref": { "$ref": "#/" },
+				"emb_ref": { "$ref": "urn:eventworks:schema:emb-ok" }
+			}
+		}`)
+		val, err := schema.NewValidator(map[string][]byte{"ok": doc})
+		if err != nil {
+			t.Fatalf("valid F08 schema failed: %v", err)
+		}
+		if err := val.ValidatePayload(context.Background(), "ok", json.RawMessage(`{"empty_key_ref":"abc","emb_ref":{"n":42}}`)); err != nil {
+			t.Fatalf("valid F08 payload failed: %v", err)
 		}
 	})
 }

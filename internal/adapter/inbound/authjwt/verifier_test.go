@@ -424,6 +424,43 @@ func TestJWKSRedirectTrustBoundaryAndMalformedDocs(t *testing.T) {
 				return string(b)
 			}(),
 		},
+		{
+			name: "r01_unicode_long_s_use_sig_alias_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				delete(j, "use")
+				j["u\u017fe"] = "sig"
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "r01_unicode_long_s_key_ops_verify_alias_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				j["key_op\u017f"] = []string{"verify"}
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "r01_unicode_kelvin_kid_alias_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				delete(j, "kid")
+				j["\u212aid"] = "alias-k"
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}})
+				return string(b)
+			}(),
+		},
+		{
+			name: "r01_unicode_kelvin_keys_root_alias_rejected",
+			body: func() string {
+				j := rsaToJWK("alias-k", &k1.PublicKey)
+				b, _ := json.Marshal(map[string]any{"keys": []any{j}, "\u212aeys": []any{j}})
+				return string(b)
+			}(),
+		},
 	}
 	for _, tc := range badDocs {
 		t.Run(tc.name, func(t *testing.T) {

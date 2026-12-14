@@ -1,6 +1,6 @@
 # Job state, idempotency and persistence
 
-Status: pure domain job/publication state model accepted for EW-PR02 scope and implemented in `internal/domain/state.go` on `feature/ew-pr02-domain`. Database schema, PostgreSQL repositories, SQL fencing, and idempotency persistence remain proposed for PR04/05; no database currently. PostgreSQL app-owned schema, pgx candidate; sqlc/Goose subject to PR04 review. No access to external systems' internal DBs.
+Status: pure domain job/publication state model (EW-PR02, `internal/domain/state.go`) and PR04 PostgreSQL durable persistence/execution subset (Decisions H–L: `migrations/0001_initial.sql`, `internal/adapter/outbound/postgres`, `internal/application/execution`) accepted for PR04 scope and implemented on `feature/ew-pr04-durable-runtime` (verified against real PostgreSQL 16.13; live business routes/workers remain OFF). Publication relay, Kafka delivery receipts (`T6–T8`, `COMPLETED`/`ACKED`), and production retention remain proposed for PR05/07. No access to external systems' internal DBs.
 
 ## Conceptual entities
 | Entity | Key facts |

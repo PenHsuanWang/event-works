@@ -48,6 +48,14 @@ var (
 	ErrDependencyUnavailable = errors.New("application: dependency unavailable")
 	// ErrAmbiguousCommit indicates a durable admission commit outcome could not be confirmed; never return 202.
 	ErrAmbiguousCommit = errors.New("application: ambiguous commit outcome")
+	// ErrPipelineDisabled indicates the requested pipeline exists but is disabled for new submissions.
+	ErrPipelineDisabled = errors.New("application: pipeline disabled")
+	// ErrRevisionConflict indicates a pipeline revision already exists with a different content digest.
+	ErrRevisionConflict = errors.New("application: pipeline revision digest conflict")
+	// ErrStaleLease indicates a lease renewal or fenced state transition failed ownership, fence, or expiry validation.
+	ErrStaleLease = errors.New("application: stale or expired lease")
+	// ErrCapacityDrift indicates logical capacity counters do not match durable rows during reconciliation.
+	ErrCapacityDrift = errors.New("application: capacity reconciliation drift")
 )
 
 // SchemaValidationError carries sanitized, bounded schema failure metadata without

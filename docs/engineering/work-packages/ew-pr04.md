@@ -1,6 +1,6 @@
 # EW-PR04 — Durable Job Runtime & Atomic Outbox Storage
 
-Status: planned candidate, not implemented. Use latest intended master only after prerequisites/owner decisions. Branch `feature/ew-pr04-durable-runtime`. No permission to push, merge, tag or deploy inferred from this packet.
+Status: implemented candidate on `feature/ew-pr04-durable-runtime` (base `468765600d78b201a5f1255ce44cd0810fd6e51c`, PR04 Decisions H–L approved for PR04 scope; real PostgreSQL 16.13 Q-04A–E PASS; live business routes/workers OFF until PR05). No permission to merge, tag or deploy inferred from this packet.
 
 ## Preconditions
 PR03 accepted; D-01/05/06/09/11/12 reviewed; approved isolated PG available. Verify current git status and base; preserve local/ignored files. Read root AGENTS and task router; record blockers before changing code.
