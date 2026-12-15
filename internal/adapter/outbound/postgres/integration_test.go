@@ -272,7 +272,7 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		t.Fatalf("concurrent Migrate failed: %v", e)
 	}
 
-	// 3. Test-only failed migration rollback (0004_bad.sql creates a table then fails).
+	// 3. Test-only failed migration rollback (0005_bad.sql creates a table then fails).
 	m1Raw, err := migrations.FS.ReadFile("0001_initial.sql")
 	if err != nil {
 		t.Fatalf("read 0001_initial.sql: %v", err)
@@ -285,17 +285,22 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read 0003_publication_runtime.sql: %v", err)
 	}
+	m4Raw, err := migrations.FS.ReadFile("0004_config_set_fencing.sql")
+	if err != nil {
+		t.Fatalf("read 0004_config_set_fencing.sql: %v", err)
+	}
 	badFS := fstest.MapFS{
 		"0001_initial.sql":                 &fstest.MapFile{Data: m1Raw},
 		"0002_capacity_integrity_gate.sql": &fstest.MapFile{Data: m2Raw},
 		"0003_publication_runtime.sql":     &fstest.MapFile{Data: m3Raw},
-		"0004_bad.sql": &fstest.MapFile{Data: []byte(`
+		"0004_config_set_fencing.sql":      &fstest.MapFile{Data: m4Raw},
+		"0005_bad.sql": &fstest.MapFile{Data: []byte(`
 			CREATE TABLE eventworks.should_rollback (id INT PRIMARY KEY);
 			SELECT 1 / 0;
 		`)},
 	}
 	if _, err := postgres.Migrate(ctx, migPool, badFS); err == nil {
-		t.Fatal("expected failing migration 0004_bad.sql to fail")
+		t.Fatal("expected failing migration 0005_bad.sql to fail")
 	}
 	var rolledBackTableExists bool
 	if err := migPool.QueryRow(ctx, `SELECT to_regclass('eventworks.should_rollback') IS NOT NULL`).Scan(&rolledBackTableExists); err != nil {
@@ -309,10 +314,11 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		t.Fatalf("schema_migrations version after rollback = (%d, %v), want (%d, nil)", maxVer, err, postgres.CurrentSchemaVersion)
 	}
 
-	// 3b. Real upgrade evidence: apply 0001+0002 (PR04 v2), populate real synthetic rows
-	// (pipeline revision, job, idempotency key, result, pending publication, history, capacity),
-	// then upgrade cleanly to v3 preserving all data and 0001/0002 checksums!
-	t.Run("upgrade_populated_v2_to_v3_preserves_rows_and_checksums", func(t *testing.T) {
+	// 3b. Real populated upgrade evidence: v2 -> v3 -> v4 preserving all rows,
+	// preserving 0001/0002/0003 checksums verbatim, initializing config_activation_state
+	// at generation=0 without altering existing activations/jobs/capacity, and verifying
+	// column-scoped least-privilege grants on config_activation_state (Decision R / F09).
+	t.Run("upgrade_populated_v2_to_v3_to_v4_preserves_rows_checksums_and_privileges", func(t *testing.T) {
 		if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
 			t.Fatalf("drop for upgrade test: %v", err)
 		}
@@ -357,7 +363,7 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 				1, 1, 1, 3,
 				now() + interval '120 seconds', now(),
 				octet_length('{"entity_id":"u1","value":42}'::bytea), 0,
-				octet_length('{"entity_id":"u1","processed_value":42}'::bytea) + octet_length('{"event_id":"evt_upgrade_0001"}'::bytea)
+				octet_length('{"entity_id":"u1","processed_value":42}'::bytea) + octet_length('{"event_id":"evt_upgrade_0001","job_id":"job_upgrade_0001"}'::bytea)
 			);
 			INSERT INTO eventworks.idempotency_keys (
 				principal_issuer, principal_subject, pipeline_id, idempotency_key, body_sha256, job_id
@@ -371,60 +377,109 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 				state, attempt_total, generation, generation_attempt, max_attempts, deadline, next_at
 			) VALUES (
 				'evt_upgrade_0001', 'job_upgrade_0001', 'eventworks.test.processed.v1', 'u1'::bytea,
-				'{"event_id":"evt_upgrade_0001"}'::bytea, '{"event_id":"evt_upgrade_0001"}'::jsonb,
+				'{"event_id":"evt_upgrade_0001","job_id":"job_upgrade_0001"}'::bytea, '{"event_id":"evt_upgrade_0001"}'::jsonb,
 				'PENDING', 0, 1, 0, 5, now() + interval '600 seconds', now()
 			);
 			UPDATE eventworks.capacity SET
 				active_jobs = 1,
-				actual_logical_bytes = octet_length('{"entity_id":"u1","value":42}'::bytea) + octet_length('{"entity_id":"u1","processed_value":42}'::bytea) + octet_length('{"event_id":"evt_upgrade_0001"}'::bytea),
+				actual_logical_bytes = octet_length('{"entity_id":"u1","value":42}'::bytea) + octet_length('{"entity_id":"u1","processed_value":42}'::bytea) + octet_length('{"event_id":"evt_upgrade_0001","job_id":"job_upgrade_0001"}'::bytea),
 				reserved_logical_bytes = 0
 			WHERE id = 1;
 		`); err != nil {
 			t.Fatalf("seed populated v2 rows: %v", err)
 		}
 
-		// Upgrade cleanly from v2 -> v3 with full canonical migrations.FS.
-		v3, err := postgres.Migrate(ctx, migPool, migrations.FS)
-		if err != nil || v3 != postgres.CurrentSchemaVersion {
-			t.Fatalf("upgrade 2->3 Migrate = (%d, %v), want (%d, nil)", v3, err, postgres.CurrentSchemaVersion)
+		// Step A: Upgrade cleanly from v2 -> v3 first and capture v3 checksum!
+		v3OnlyFS := fstest.MapFS{
+			"0001_initial.sql":                 &fstest.MapFile{Data: m1Raw},
+			"0002_capacity_integrity_gate.sql": &fstest.MapFile{Data: m2Raw},
+			"0003_publication_runtime.sql":     &fstest.MapFile{Data: m3Raw},
 		}
-		var sum1After, sum2After string
+		v3, err := postgres.Migrate(ctx, migPool, v3OnlyFS)
+		if err != nil || v3 != 3 {
+			t.Fatalf("upgrade 2->3 Migrate = (%d, %v), want (3, nil)", v3, err)
+		}
+		var sum3Before string
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=3`).Scan(&sum3Before)
+
+		// Step B: Upgrade populated v3 -> v4 with full canonical migrations.FS!
+		v4, err := postgres.Migrate(ctx, migPool, migrations.FS)
+		if err != nil || v4 != postgres.CurrentSchemaVersion {
+			t.Fatalf("upgrade 3->4 Migrate = (%d, %v), want (%d, nil)", v4, err, postgres.CurrentSchemaVersion)
+		}
+		var sum1After, sum2After, sum3After string
 		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=1`).Scan(&sum1After)
 		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=2`).Scan(&sum2After)
-		if sum1Before != sum1After || sum2Before != sum2After {
-			t.Fatalf("upgrade mutated historical migration checksums")
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=3`).Scan(&sum3After)
+		if sum1Before != sum1After || sum2Before != sum2After || sum3Before != sum3After {
+			t.Fatalf("upgrade mutated historical migration checksums (0001-0003)")
 		}
+
+		// Verify existing populated rows untouched AND config_activation_state initialized at gen=0!
 		var evtID string
 		var failRetryable *bool
 		if err := migPool.QueryRow(ctx, `SELECT event_id, failure_retryable FROM eventworks.publications WHERE job_id='job_upgrade_0001'`).Scan(&evtID, &failRetryable); err != nil {
-			t.Fatalf("verify preserved publication row after v2->v3: %v", err)
+			t.Fatalf("verify preserved publication row after v3->v4: %v", err)
 		}
 		if evtID != "evt_upgrade_0001" || failRetryable != nil {
 			t.Fatalf("unexpected upgraded publication row: evtID=%q failRetryable=%v", evtID, failRetryable)
 		}
+		var actRev string
+		var actEnabled bool
+		if err := migPool.QueryRow(ctx, `SELECT active_revision, enabled FROM eventworks.pipeline_activations WHERE pipeline_id='upg-pipe'`).Scan(&actRev, &actEnabled); err != nil || actRev != "1" || !actEnabled {
+			t.Fatalf("migration 0004 altered existing pipeline_activations: rev=%q enabled=%t err=%v", actRev, actEnabled, err)
+		}
+		var initGen int64
+		var initDigest string
+		if err := migPool.QueryRow(ctx, `SELECT generation, config_digest FROM eventworks.config_activation_state WHERE id=1`).Scan(&initGen, &initDigest); err != nil {
+			t.Fatalf("read initial config_activation_state: %v", err)
+		}
+		if initGen != 0 || initDigest != strings.Repeat("0", 64) {
+			t.Fatalf("initial config_activation_state = (gen=%d, digest=%q), want (0, 64 zeros)", initGen, initDigest)
+		}
 		var idxExists bool
 		if err := migPool.QueryRow(ctx, `SELECT to_regclass('eventworks.idx_publications_sending_lease') IS NOT NULL`).Scan(&idxExists); err != nil || !idxExists {
-			t.Fatalf("expected idx_publications_sending_lease index after v3 upgrade")
+			t.Fatalf("expected idx_publications_sending_lease index after upgrade")
 		}
 
-		// Re-grant runtime role and confirm ReconcileCapacity passes on the upgraded populated dataset!
+		// Re-grant runtime role, confirm ReconcileCapacity passes, AND prove least-privilege
+		// SQLSTATE 42501 blocks INSERT, DELETE, and UPDATE id on config_activation_state!
 		grantSQL, _ := postgres.GrantRuntimeRoleSQL(env.runtimeRole)
 		if _, err := migPool.Exec(ctx, grantSQL); err != nil {
 			t.Fatalf("reapply runtime grants after upgrade test: %v", err)
 		}
 		upgStore, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN))
 		if err != nil {
-			t.Fatalf("open runtime store on upgraded v3 db: %v", err)
+			t.Fatalf("open runtime store on upgraded v4 db: %v", err)
 		}
 		defer upgStore.Close()
 		if rep, err := upgStore.ReconcileCapacity(ctx); err != nil || !rep.Consistent {
-			t.Fatalf("ReconcileCapacity on upgraded v2->v3 dataset = (%+v, %v)", rep, err)
+			t.Fatalf("ReconcileCapacity on upgraded v2->v3->v4 dataset = (%+v, %v)", rep, err)
+		}
+		rtPool, err := postgres.OpenPool(ctx, testPGConfig(env.runtimeDSN))
+		if err != nil {
+			t.Fatalf("open runtime pool for v4 privilege check: %v", err)
+		}
+		defer rtPool.Close()
+		for _, forbiddenSQL := range []string{
+			`INSERT INTO eventworks.config_activation_state (id, generation, config_digest) VALUES (2, 1, repeat('a', 64))`,
+			`DELETE FROM eventworks.config_activation_state WHERE id = 1`,
+			`UPDATE eventworks.config_activation_state SET id = 1 WHERE id = 1`,
+		} {
+			if _, pErr := rtPool.Exec(ctx, forbiddenSQL); pErr == nil {
+				t.Fatalf("runtime role must NOT be permitted to run: %s", forbiddenSQL)
+			} else {
+				var pgErr *pgconn.PgError
+				if !errors.As(pErr, &pgErr) || pgErr.Code != "42501" {
+					t.Fatalf("expected SQLSTATE 42501 for %q, got: %v", forbiddenSQL, pErr)
+				}
+			}
 		}
 
-		// Clean back to empty v3 for remaining test steps.
+		// Clean back to empty v4 for remaining test steps.
 		_, _ = migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`)
 		if _, err := postgres.Migrate(ctx, migPool, migrations.FS); err != nil {
-			t.Fatalf("re-migrate fresh v3: %v", err)
+			t.Fatalf("re-migrate fresh v4: %v", err)
 		}
 		if _, err := migPool.Exec(ctx, grantSQL); err != nil {
 			t.Fatalf("re-grant runtime role: %v", err)

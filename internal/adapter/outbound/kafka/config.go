@@ -6,6 +6,7 @@
 package kafka
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -82,6 +83,11 @@ type Config struct {
 	SASLMechanism SASLMechanism
 	SASLUsername  string
 	SASLPassword  string
+
+	// Dialer optionally overrides network dialing for every broker connection,
+	// including metadata-advertised broker addresses (used by isolated test
+	// harnesses to enforce loopback/allowlist network boundaries; nil in production).
+	Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // String redacts all credentials and key material so logs/errors never leak secrets.

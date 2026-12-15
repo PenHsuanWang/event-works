@@ -139,30 +139,56 @@ func (s *Store) SetActivation(ctx context.Context, act application.PipelineActiv
 	})
 }
 
+// GetConfigActivationState reads the persisted singleton configuration-set fence
+// row (eventworks.config_activation_state) for readiness and diagnostics (Decision R).
+func (s *Store) GetConfigActivationState(ctx context.Context) (application.ConfigActivationState, error) {
+	opCtx, cancel := s.withOpTimeout(ctx)
+	defer cancel()
+
+	var st application.ConfigActivationState
+	err := s.pool.QueryRow(opCtx, `
+		SELECT generation, config_digest, updated_at
+		FROM eventworks.config_activation_state
+		WHERE id = 1`,
+	).Scan(&st.Generation, &st.ConfigDigest, &st.UpdatedAt)
+	if err != nil {
+		return application.ConfigActivationState{}, mapPgError(err)
+	}
+	st.UpdatedAt = st.UpdatedAt.UTC()
+	return st, nil
+}
+
 // SyncPipelineActivations atomically registers all immutable pipeline revision
 // snapshots and publishes governed mutable activation pointers inside a single
-// PostgreSQL transaction (F01):
-//   - Validates every snapshot before touching the database.
-//   - Sorts entries deterministically by pipeline_id to prevent lock-order inversions.
-//   - Locks all existing pipeline_activations rows first (FOR UPDATE ORDER BY pipeline_id).
-//   - Inserts all immutable snapshots (rejecting digest conflicts with ErrRevisionConflict).
-//   - Refuses to silently revert an already-active pipeline to an older historical
-//     revision (target created_at < active created_at) unless AllowRevisionRollback is true.
-//   - Disables any previously enabled pipeline removed from req.Entries while retaining
-//     its historical immutable revisions and accepted jobs for authorized historical replay.
+// PostgreSQL transaction under Decision R / F09 configuration-set fencing:
+//   - Validates Generation in [1, MaxConfigGeneration] and computes canonical
+//     SHA-256 activation-set digest BEFORE touching the database.
+//   - Acquires singleton lock eventworks.config_activation_state (id=1) FOR UPDATE
+//     FIRST (global lock order: config_activation_state -> pipeline_activations),
+//     serializing competing startups including initial empty activation state.
+//   - Identical (Generation, digest) is verified and treated as an idempotent restart.
+//   - Same Generation with different digest or any Generation < active is rejected
+//     unconditionally with ErrRevisionConflict.
+//   - Higher Generation atomically registers all immutable snapshots (rejecting
+//     digest conflicts), enforces explicit AllowRevisionRollback when reverting an
+//     active pipeline to an older revision, publishes all configured activations,
+//     disables removed pipelines while preserving historical revisions/jobs, and
+//     updates eventworks.config_activation_state.
 func (s *Store) SyncPipelineActivations(ctx context.Context, req application.PipelineActivationSyncRequest) error {
+	if req.Generation < 1 || req.Generation > application.MaxConfigGeneration {
+		return fmt.Errorf("SyncPipelineActivations generation %d out of bounds 1..%d: %w",
+			req.Generation, application.MaxConfigGeneration, application.ErrInvalidConfig)
+	}
 	if len(req.Entries) == 0 {
 		return fmt.Errorf("SyncPipelineActivations requires at least one pipeline entry: %w", application.ErrInvalidConfig)
+	}
+	reqDigest, err := application.ComputeActivationSetDigest(req.Entries)
+	if err != nil {
+		return err
 	}
 	entries := make([]application.PipelineActivationEntry, len(req.Entries))
 	seen := make(map[domain.PipelineID]struct{}, len(req.Entries))
 	for i, e := range req.Entries {
-		if err := e.Snapshot.Validate(); err != nil {
-			return fmt.Errorf("entries[%d]: %w", i, err)
-		}
-		if _, dup := seen[e.Snapshot.Pipeline]; dup {
-			return fmt.Errorf("duplicate pipeline %q in SyncPipelineActivations: %w", e.Snapshot.Pipeline, application.ErrInvalidConfig)
-		}
 		seen[e.Snapshot.Pipeline] = struct{}{}
 		entries[i] = application.PipelineActivationEntry{
 			Snapshot: e.Snapshot.Clone(),
@@ -174,8 +200,46 @@ func (s *Store) SyncPipelineActivations(ctx context.Context, req application.Pip
 	})
 
 	return s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		// 1. Lock all existing pipeline_activations rows in deterministic pipeline_id order.
-		// Global lock order: pipeline_activations (no capacity/jobs locks needed here).
+		// Global Lock #2: singleton configuration-set fence row FIRST (serializes even empty initial state).
+		var curGen int64
+		var curDigest string
+		if err := tx.QueryRow(ctx, `
+			SELECT generation, config_digest
+			FROM eventworks.config_activation_state
+			WHERE id = 1
+			FOR UPDATE`,
+		).Scan(&curGen, &curDigest); err != nil {
+			return err
+		}
+
+		// Reject lower generation unconditionally (blocks stale restart, enabled flips,
+		// removed-pipeline reactivation, and new-pipeline disabling).
+		if req.Generation < curGen {
+			return fmt.Errorf("stale configuration generation %d rejected (active generation %d): %w",
+				req.Generation, curGen, application.ErrRevisionConflict)
+		}
+		if req.Generation == curGen {
+			if curDigest != reqDigest {
+				return fmt.Errorf("configuration generation %d digest conflict (active=%s, candidate=%s): %w",
+					req.Generation, curDigest, reqDigest, application.ErrRevisionConflict)
+			}
+			// Identical generation and digest: verify idempotent restart state matches without mutating.
+			for _, e := range entries {
+				var storedDigest string
+				if err := tx.QueryRow(ctx,
+					`SELECT digest FROM eventworks.pipeline_revisions WHERE pipeline_id = $1 AND revision = $2`,
+					e.Snapshot.Pipeline.String(), e.Snapshot.Revision.String(),
+				).Scan(&storedDigest); err != nil {
+					return fmt.Errorf("idempotent sync missing revision %s/%s: %w", e.Snapshot.Pipeline, e.Snapshot.Revision, application.ErrRevisionConflict)
+				}
+				if storedDigest != e.Snapshot.Digest {
+					return fmt.Errorf("idempotent sync digest mismatch for %s/%s: %w", e.Snapshot.Pipeline, e.Snapshot.Revision, application.ErrRevisionConflict)
+				}
+			}
+			return nil
+		}
+
+		// Global Lock #3: lock all existing pipeline_activations rows in deterministic pipeline_id order.
 		type existingAct struct {
 			activeRev        string
 			enabled          bool
@@ -207,7 +271,7 @@ func (s *Store) SyncPipelineActivations(ctx context.Context, req application.Pip
 		}
 		rows.Close()
 
-		// 2. Register all immutable snapshots and verify digests + monotonic rollback guard
+		// Register all immutable snapshots and verify digests + monotonic rollback guard
 		// BEFORE mutating any pipeline_activations pointer.
 		for _, e := range entries {
 			snap := e.Snapshot
@@ -292,7 +356,7 @@ func (s *Store) SyncPipelineActivations(ctx context.Context, req application.Pip
 			}
 		}
 
-		// 3. Atomically publish all configured activations.
+		// Atomically publish all configured activations.
 		for _, e := range entries {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO eventworks.pipeline_activations (pipeline_id, active_revision, enabled, updated_at)
@@ -307,7 +371,7 @@ func (s *Store) SyncPipelineActivations(ctx context.Context, req application.Pip
 			}
 		}
 
-		// 4. Disable any previously active pipeline removed from current configuration
+		// Disable any previously active pipeline removed from current configuration
 		// while preserving its immutable revisions and accepted jobs for historical replay.
 		for pid, cur := range existing {
 			if !cur.enabled {
@@ -328,6 +392,18 @@ func (s *Store) SyncPipelineActivations(ctx context.Context, req application.Pip
 			); err != nil {
 				return err
 			}
+		}
+
+		// Advance singleton configuration-set fence atomically in the same transaction.
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.config_activation_state
+			   SET generation = $1,
+			       config_digest = $2,
+			       updated_at = clock_timestamp()
+			 WHERE id = 1`,
+			req.Generation, reqDigest,
+		); err != nil {
+			return err
 		}
 		return nil
 	})

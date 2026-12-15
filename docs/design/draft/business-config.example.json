@@ -1,4 +1,5 @@
 {
+  "config_generation": 1,
   "http_addr": "127.0.0.1:8080",
   "http_limits": {
     "max_body_bytes": 262144,

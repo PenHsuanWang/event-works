@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/PenHsuanWang/event-works/internal/domain"
@@ -19,21 +20,23 @@ type IdempotencyRecord struct {
 
 // AdmitJobRequest is the validated persistence command for atomic T1 job admission.
 type AdmitJobRequest struct {
-	JobID              domain.JobID
-	Principal          PrincipalKey
-	Pipeline           domain.PipelineID
-	Revision           domain.PipelineRevision
-	RevisionDigest     string
-	Scope              IdempotencyScope
-	Fingerprint        RequestFingerprint
-	Payload            json.RawMessage
-	Metadata           map[string]string
-	CorrelationID      CorrelationID
-	MaxAttempts        int
-	ProcessingDeadline time.Duration
-	ReservedBytes      int64
-	MaxActiveJobs      int64
-	MaxLogicalBytes    int64
+	JobID                    domain.JobID
+	Principal                PrincipalKey
+	Pipeline                 domain.PipelineID
+	Revision                 domain.PipelineRevision
+	RevisionDigest           string
+	ExpectedConfigGeneration int64
+	ExpectedConfigDigest     string
+	Scope                    IdempotencyScope
+	Fingerprint              RequestFingerprint
+	Payload                  json.RawMessage
+	Metadata                 map[string]string
+	CorrelationID            CorrelationID
+	MaxAttempts              int
+	ProcessingDeadline       time.Duration
+	ReservedBytes            int64
+	MaxActiveJobs            int64
+	MaxLogicalBytes          int64
 }
 
 // AdmitJobResult describes whether CommitAdmission created a new durable job
@@ -149,6 +152,40 @@ const (
 type ResultCommitReconciliation struct {
 	Status           ResultReconcileStatus
 	CommittedEventID domain.EventID
+}
+
+// JobClaimEligibility constrains T2 ClaimJobs to exact compiled
+// (ProcessorID, ProcessorVersion) keys supported by the claiming runtime (Decision R / F09).
+// Production runtimes must pass a non-empty Processors slice with AllowUnscopedForTest=false;
+// an empty Processors slice fails closed. AllowUnscopedForTest is an explicit test-only seam
+// for direct persistence store tests.
+type JobClaimEligibility struct {
+	Processors           []domain.ProcessorKey
+	AllowUnscopedForTest bool
+}
+
+// Validate enforces fail-closed claim eligibility semantics.
+func (e JobClaimEligibility) Validate() error {
+	if e.AllowUnscopedForTest {
+		if len(e.Processors) > 0 {
+			return fmt.Errorf("JobClaimEligibility cannot combine AllowUnscopedForTest with explicit Processors: %w", ErrInvalidConfig)
+		}
+		return nil
+	}
+	if len(e.Processors) == 0 {
+		return fmt.Errorf("JobClaimEligibility requires at least one compiled processor key (empty set fails closed): %w", ErrInvalidConfig)
+	}
+	for i, k := range e.Processors {
+		if err := k.Validate(); err != nil {
+			return fmt.Errorf("JobClaimEligibility.Processors[%d]: %w", i, ErrInvalidConfig)
+		}
+	}
+	return nil
+}
+
+// ScopedJobClaimer extends JobExecutionStore with exact-processor-scoped T2 claims (Decision R).
+type ScopedJobClaimer interface {
+	ClaimJobsScoped(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration, eligibility JobClaimEligibility) ([]JobClaim, error)
 }
 
 // JobExecutionStore is the narrow persistence port consumed by bounded worker

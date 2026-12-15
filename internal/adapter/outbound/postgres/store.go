@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	// CurrentSchemaVersion is the expected eventworks.schema_migrations version for EW-PR05.
-	CurrentSchemaVersion = 3
+	// CurrentSchemaVersion is the expected eventworks.schema_migrations version for EW-PR05 (Decision R).
+	CurrentSchemaVersion = 4
 
 	maxTxRetries = 3
 )

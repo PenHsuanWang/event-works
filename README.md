@@ -142,7 +142,7 @@ See [job persistence](docs/contracts/job-persistence.md), [execution/recovery](d
 | Build | GNU Make, Go toolchain, CGO-disabled application binary |
 | Interface | REST JSON; [active OpenAPI](api/openapi.yaml) 3.1 (Foundation health default; gated `POST /api/v1/jobs` & minimal `GET /api/v1/jobs/{id}`) |
 | Auth & Schema | `golang-jwt/jwt/v5` (JWT/JWKS) and `santhosh-tekuri/jsonschema/v6` (local Draft 2020-12) |
-| Persistence | PostgreSQL 16+ with `jackc/pgx/v5` (`pgxpool`) and reviewed versioned SQL migrations (`migrations/0001–0003`) |
+| Persistence | PostgreSQL 16+ with `jackc/pgx/v5` (`pgxpool`) and reviewed versioned SQL migrations (`migrations/0001–0004`) |
 | Publication | External Kafka (producer-only) with `twmb/franz-go` (`pkg/kgo`, `pkg/sasl/{plain,scram}`) |
 | Deployment | Docker/Compose definition exists; VM/Kubernetes app-only deployment planned (PR07) |
 | Telemetry | JSON logs (`slog`) and dependency-aware business `/readyz` now; metrics/tracing planned (PR06) |
@@ -276,7 +276,7 @@ internal/application/                Ports, strict JSON, immutable ProcessorRegi
 internal/processor/passthrough/      Reference pass-through processor and tests
 internal/processor/transform/        Reference transform processor and tests
 internal/archtest/                   Executable ADR-009 dependency conformance tests
-migrations/                          Embedded versioned PostgreSQL SQL migrations (0001–0003)
+migrations/                          Embedded versioned PostgreSQL SQL migrations (0001–0004)
 schemas/                             Approved synthetic reference JSON Schemas (Draft 2020-12)
 api/openapi.yaml                     Active HTTP contract (Foundation health + gated PR05 business routes)
 tools/doccheck/                      Documentation checker/tests

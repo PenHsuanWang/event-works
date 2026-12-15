@@ -202,6 +202,12 @@ GRANT USAGE ON SCHEMA eventworks TO %[1]s;
 GRANT SELECT ON eventworks.schema_migrations TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.pipeline_revisions TO %[1]s;
 GRANT SELECT, INSERT, UPDATE ON eventworks.pipeline_activations TO %[1]s;
+GRANT SELECT ON eventworks.config_activation_state TO %[1]s;
+GRANT UPDATE (
+    generation,
+    config_digest,
+    updated_at
+) ON eventworks.config_activation_state TO %[1]s;
 GRANT SELECT, INSERT ON eventworks.jobs TO %[1]s;
 GRANT UPDATE (
     status,

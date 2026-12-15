@@ -17,19 +17,21 @@ const defaultPostACKCommitTimeout = 2 * time.Second
 // RelayPoolConfig defines bounded concurrency, lease renewal, reaper, retry,
 // and post-ACK commit timeout parameters for the publication relay pool.
 type RelayPoolConfig struct {
-	RelayOwner      string
-	RelaySlots      int
-	ClaimBatchSize  int
-	PollInterval    time.Duration
-	DeliveryTimeout time.Duration
-	LeaseDuration   time.Duration
-	RenewalInterval time.Duration
-	ReapInterval    time.Duration
-	ReapBatchSize   int
-	RetryBaseDelay  time.Duration
-	RetryMaxDelay   time.Duration
-	CommitTimeout   time.Duration
-	RandUnit        func() float64
+	RelayOwner          string
+	RelaySlots          int
+	ClaimBatchSize      int
+	PollInterval        time.Duration
+	DeliveryTimeout     time.Duration
+	LeaseDuration       time.Duration
+	RenewalInterval     time.Duration
+	ReapInterval        time.Duration
+	ReapBatchSize       int
+	RetryBaseDelay      time.Duration
+	RetryMaxDelay       time.Duration
+	CommitTimeout       time.Duration
+	RequireScopedClaims bool
+	ClaimEligibility    application.PublicationClaimEligibility
+	RandUnit            func() float64
 }
 
 // Validate enforces bounded concurrency and cross-field timing safety invariants.
@@ -64,6 +66,14 @@ func (c RelayPoolConfig) Validate() error {
 	if c.CommitTimeout < 0 || (c.CommitTimeout > 0 && c.CommitTimeout < 50*time.Millisecond) {
 		return fmt.Errorf("CommitTimeout must be 0 or >= 50ms: %w", application.ErrInvalidConfig)
 	}
+	if c.RequireScopedClaims {
+		if c.ClaimEligibility.AllowUnscopedForTest {
+			return fmt.Errorf("RequireScopedClaims cannot use AllowUnscopedForTest: %w", application.ErrInvalidConfig)
+		}
+		if err := c.ClaimEligibility.Validate(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -72,6 +82,9 @@ func (c RelayPoolConfig) Validate() error {
 type RelayPool struct {
 	cfg           RelayPoolConfig
 	store         application.PublicationStore
+	scopedStore   application.ScopedPublicationClaimer
+	eligibility   application.PublicationClaimEligibility
+	useScoped     bool
 	publisher     application.EventPublisher
 	commitTimeout time.Duration
 	randUnit      func() float64
@@ -90,6 +103,16 @@ func NewRelayPool(
 	if store == nil || publisher == nil {
 		return nil, fmt.Errorf("RelayPool requires non-nil store and publisher: %w", application.ErrInvalidConfig)
 	}
+	scopedStore, hasScoped := store.(application.ScopedPublicationClaimer)
+	useScoped := cfg.RequireScopedClaims || len(cfg.ClaimEligibility.AllowedTopics) > 0
+	if useScoped {
+		if !hasScoped {
+			return nil, fmt.Errorf("RelayPool requires store implementing ScopedPublicationClaimer: %w", application.ErrInvalidConfig)
+		}
+		if err := cfg.ClaimEligibility.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	commitTimeout := cfg.CommitTimeout
 	if commitTimeout == 0 {
 		commitTimeout = defaultPostACKCommitTimeout
@@ -101,11 +124,21 @@ func NewRelayPool(
 	return &RelayPool{
 		cfg:           cfg,
 		store:         store,
+		scopedStore:   scopedStore,
+		eligibility:   cfg.ClaimEligibility,
+		useScoped:     useScoped,
 		publisher:     publisher,
 		commitTimeout: commitTimeout,
 		randUnit:      randUnit,
 		slots:         make(chan struct{}, cfg.RelaySlots),
 	}, nil
+}
+
+func (r *RelayPool) claimBatch(ctx context.Context, batch int) ([]application.PublicationClaim, error) {
+	if r.useScoped {
+		return r.scopedStore.ClaimPublicationsScoped(ctx, r.cfg.RelayOwner, batch, r.cfg.LeaseDuration, r.eligibility)
+	}
+	return r.store.ClaimPublications(ctx, r.cfg.RelayOwner, batch, r.cfg.LeaseDuration)
 }
 
 // Run polls for eligible outbox publications and runs bounded expiration reaping
@@ -157,7 +190,7 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 			return
 		}
 		batch := min(free, r.cfg.ClaimBatchSize)
-		claims, err := r.store.ClaimPublications(claimCtx, r.cfg.RelayOwner, batch, r.cfg.LeaseDuration)
+		claims, err := r.claimBatch(claimCtx, batch)
 		if err != nil || len(claims) == 0 {
 			return
 		}
@@ -192,7 +225,7 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 // ProcessOnce performs a single bounded claim-and-publish cycle synchronously,
 // returning the number of claimed publications processed.
 func (r *RelayPool) ProcessOnce(ctx context.Context) (int, error) {
-	claims, err := r.store.ClaimPublications(ctx, r.cfg.RelayOwner, r.cfg.ClaimBatchSize, r.cfg.LeaseDuration)
+	claims, err := r.claimBatch(ctx, r.cfg.ClaimBatchSize)
 	if err != nil {
 		return 0, err
 	}

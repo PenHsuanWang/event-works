@@ -3,8 +3,10 @@ package kafka
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
 	"sync"
 	"time"
@@ -84,7 +86,34 @@ func NewProducer(cfg Config) (*Producer, error) {
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, kgo.DialTLSConfig(tlsCfg))
+		if cfg.Dialer != nil {
+			baseDialer := cfg.Dialer
+			opts = append(opts, kgo.Dialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				rawConn, dErr := baseDialer(ctx, network, addr)
+				if dErr != nil {
+					return nil, dErr
+				}
+				host, _, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					_ = rawConn.Close()
+					return nil, splitErr
+				}
+				clone := tlsCfg.Clone()
+				if clone.ServerName == "" {
+					clone.ServerName = host
+				}
+				tlsConn := tls.Client(rawConn, clone)
+				if hErr := tlsConn.HandshakeContext(ctx); hErr != nil {
+					_ = rawConn.Close()
+					return nil, hErr
+				}
+				return tlsConn, nil
+			}))
+		} else {
+			opts = append(opts, kgo.DialTLSConfig(tlsCfg))
+		}
+	} else if cfg.Dialer != nil {
+		opts = append(opts, kgo.Dialer(cfg.Dialer))
 	}
 	if mech, err := cfg.buildSASLMechanism(); err != nil {
 		return nil, err

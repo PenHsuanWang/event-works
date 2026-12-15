@@ -245,7 +245,8 @@ func writeBusinessConfig(t *testing.T, dir, name string, doc map[string]any) con
 
 func baseBusinessDoc(fix fixFixture, addr, pgDSN string, brokers []string, topic string, pipelines []map[string]any) map[string]any {
 	return map[string]any{
-		"http_addr": addr,
+		"config_generation": 1,
+		"http_addr":         addr,
 		"auth": map[string]any{
 			"issuer":             fix.issuer,
 			"audience":           fix.audience,
@@ -334,6 +335,7 @@ func TestPR05F01StartupPipelineActivationConsistency(t *testing.T) {
 	go func() {
 		doneA <- bootstrap.RunBusinessWithOptions(ctxA, cfgA, slog.New(slog.NewJSONHandler(io.Discard, nil)), bootstrap.BusinessOptions{
 			ReadinessInterval: 50 * time.Millisecond,
+			KafkaDialer:       newIsolatedKafkaTestDialer(env.brokers...),
 		})
 	}()
 	waitHTTPReady(t, "http://"+addrA+"/readyz", 10*time.Second)
@@ -408,12 +410,15 @@ func TestPR05F01StartupPipelineActivationConsistency(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 
 	addrV2 := freeLocalAddr(t)
-	cfgV2 := writeBusinessConfig(t, fix.dir, "cfgV2.json", baseBusinessDoc(fix, addrV2, env.runDSN, env.brokers, env.topic, []map[string]any{pipeA_v2}))
+	v2Doc := baseBusinessDoc(fix, addrV2, env.runDSN, env.brokers, env.topic, []map[string]any{pipeA_v2})
+	v2Doc["config_generation"] = 2
+	cfgV2 := writeBusinessConfig(t, fix.dir, "cfgV2.json", v2Doc)
 	ctxV2, cancelV2 := context.WithCancel(ctx)
 	doneV2 := make(chan error, 1)
 	go func() {
 		doneV2 <- bootstrap.RunBusinessWithOptions(ctxV2, cfgV2, slog.New(slog.NewJSONHandler(io.Discard, nil)), bootstrap.BusinessOptions{
 			ReadinessInterval: 50 * time.Millisecond,
+			KafkaDialer:       newIsolatedKafkaTestDialer(env.brokers...),
 		})
 	}()
 	waitHTTPReady(t, "http://"+addrV2+"/readyz", 10*time.Second)
@@ -467,12 +472,15 @@ func TestPR05F01StartupPipelineActivationConsistency(t *testing.T) {
 		t.Fatalf("Runtime V2 shutdown error: %v", err)
 	}
 	addrV2b := freeLocalAddr(t)
-	cfgV2b := writeBusinessConfig(t, fix.dir, "cfgV2b.json", baseBusinessDoc(fix, addrV2b, env.runDSN, env.brokers, env.topic, []map[string]any{pipeA_v2}))
+	v2bDoc := baseBusinessDoc(fix, addrV2b, env.runDSN, env.brokers, env.topic, []map[string]any{pipeA_v2})
+	v2bDoc["config_generation"] = 2
+	cfgV2b := writeBusinessConfig(t, fix.dir, "cfgV2b.json", v2bDoc)
 	ctxV2b, cancelV2b := context.WithCancel(ctx)
 	doneV2b := make(chan error, 1)
 	go func() {
 		doneV2b <- bootstrap.RunBusinessWithOptions(ctxV2b, cfgV2b, slog.New(slog.NewJSONHandler(io.Discard, nil)), bootstrap.BusinessOptions{
 			ReadinessInterval: 50 * time.Millisecond,
+			KafkaDialer:       newIsolatedKafkaTestDialer(env.brokers...),
 		})
 	}()
 	waitHTTPReady(t, "http://"+addrV2b+"/readyz", 10*time.Second)
@@ -521,6 +529,7 @@ func TestPR05F02BusinessAdmissionReadiness(t *testing.T) {
 	go func() {
 		done <- bootstrap.RunBusinessWithOptions(runCtx, cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)), bootstrap.BusinessOptions{
 			ReadinessInterval: 60 * time.Millisecond,
+			KafkaDialer:       newIsolatedKafkaTestDialer(deadKafkaAddr),
 		})
 	}()
 	baseURL := "http://" + addr
@@ -650,6 +659,7 @@ func TestPR05F03ActiveDrainStopClaimAndGraceExpiry(t *testing.T) {
 			done <- bootstrap.RunBusinessWithOptions(runCtx, cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)), bootstrap.BusinessOptions{
 				ReadinessInterval: 50 * time.Millisecond,
 				ExtraProcessors:   []application.ProcessorRegistration{{Key: slowKey, Processor: slowProc}},
+				KafkaDialer:       newIsolatedKafkaTestDialer(env.brokers...),
 			})
 		}()
 		waitHTTPStatus(t, "http://"+addr+"/readyz", http.StatusOK, 10*time.Second)
@@ -741,6 +751,7 @@ func TestPR05F03ActiveDrainStopClaimAndGraceExpiry(t *testing.T) {
 			done <- bootstrap.RunBusinessWithOptions(runCtx, cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)), bootstrap.BusinessOptions{
 				ReadinessInterval: 50 * time.Millisecond,
 				ExtraProcessors:   []application.ProcessorRegistration{{Key: slowKey, Processor: slowProc}},
+				KafkaDialer:       newIsolatedKafkaTestDialer(env.brokers...),
 			})
 		}()
 		waitHTTPStatus(t, "http://"+addr+"/readyz", http.StatusOK, 10*time.Second)
@@ -849,6 +860,7 @@ func TestPR05F08KafkaResponseStallBufferPressureOutageAndACL(t *testing.T) {
 			MaxBufferedRecords: 16, MaxBufferedBytes: 4 << 20,
 			MaxRecordValueBytes: 262144, MaxKeyBytes: 256, MaxProducerBatchBytes: 524288,
 			RequireTLS: false, AllowInsecureTestMode: true,
+			Dialer: newIsolatedKafkaTestDialer(kafkaProxy.Addr(), env.brokers[0]),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -929,6 +941,7 @@ func TestPR05F08KafkaResponseStallBufferPressureOutageAndACL(t *testing.T) {
 			MaxBufferedRecords: 1, MaxBufferedBytes: 1 << 20,
 			MaxRecordValueBytes: 262144, MaxKeyBytes: 256, MaxProducerBatchBytes: 524288,
 			RequireTLS: false, AllowInsecureTestMode: true,
+			Dialer: newIsolatedKafkaTestDialer(kafkaProxy.Addr(), env.brokers[0]),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -978,6 +991,7 @@ func TestPR05F08KafkaResponseStallBufferPressureOutageAndACL(t *testing.T) {
 			MaxBufferedRecords: 8, MaxBufferedBytes: 1 << 20,
 			MaxRecordValueBytes: 262144, MaxKeyBytes: 256, MaxProducerBatchBytes: 524288,
 			RequireTLS: false, AllowInsecureTestMode: true,
+			Dialer: newIsolatedKafkaTestDialer(env.aclBrokers...),
 		})
 		if err != nil {
 			t.Fatal(err)

@@ -18,6 +18,8 @@ const (
 	MaxLocalSchemaFileBytes int64 = 256 << 10
 	// MaxConfiguredPipelines caps pipelines loaded from a single config file.
 	MaxConfiguredPipelines = 128
+	// MaxConfigGeneration bounds the monotonic configuration-set generation (Decision R).
+	MaxConfigGeneration int64 = 1_000_000_000
 )
 
 // AuthzGrantConfig defines one server-owned role or scope authorization grant.
@@ -60,28 +62,33 @@ type PipelineConfig struct {
 // BusinessConfig holds the complete validated configuration required only when
 // EVENTWORKS_BUSINESS_ENABLED=true. Foundation mode never loads or requires it.
 type BusinessConfig struct {
-	HTTPAddr       string
-	HTTPLimits     HTTPAdmissionLimits
-	Auth           JWTAuthConfig
-	StaticJWKSFile string
-	Authz          AuthzConfig
-	Runtime        DurableRuntimeConfig
-	Kafka          KafkaConfig
-	Pipelines      []PipelineConfig
-	BaseDir        string
+	ConfigGeneration      int64
+	AllowRevisionRollback bool
+	HTTPAddr              string
+	HTTPLimits            HTTPAdmissionLimits
+	Auth                  JWTAuthConfig
+	StaticJWKSFile        string
+	Authz                 AuthzConfig
+	Runtime               DurableRuntimeConfig
+	Kafka                 KafkaConfig
+	Pipelines             []PipelineConfig
+	BaseDir               string
 }
 
 // String redacts all secret-bearing fields so logging never leaks credentials.
 func (c BusinessConfig) String() string {
 	return fmt.Sprintf(
-		"BusinessConfig{HTTPAddr:%q, AuthIssuer:%q, Pipelines:%d, Postgres:%s, Kafka:%s}",
-		c.HTTPAddr, c.Auth.Issuer, len(c.Pipelines), c.Runtime.Postgres.String(), c.Kafka.String(),
+		"BusinessConfig{ConfigGeneration:%d, HTTPAddr:%q, AuthIssuer:%q, Pipelines:%d, Postgres:%s, Kafka:%s}",
+		c.ConfigGeneration, c.HTTPAddr, c.Auth.Issuer, len(c.Pipelines), c.Runtime.Postgres.String(), c.Kafka.String(),
 	)
 }
 
 // Validate enforces fail-closed validation across auth, authz, runtime, postgres,
 // kafka, and pipeline configuration, including cross-component consistency.
 func (c BusinessConfig) Validate() error {
+	if c.ConfigGeneration < 1 || c.ConfigGeneration > MaxConfigGeneration {
+		return fmt.Errorf("config_generation must be between 1 and %d", MaxConfigGeneration)
+	}
 	if err := c.HTTPLimits.Validate(); err != nil {
 		return fmt.Errorf("http_limits: %w", err)
 	}
@@ -182,6 +189,7 @@ func ParseBusinessConfigJSON(raw []byte, baseDir string, lookup func(string) (st
 		return nil, err
 	}
 	root, err := decodeStrictObjectMap(raw, "config", keySet(
+		"config_generation", "allow_revision_rollback",
 		"http_addr", "http_limits", "auth", "authz", "postgres", "kafka", "runtime", "pipelines",
 	))
 	if err != nil {
@@ -193,6 +201,21 @@ func ParseBusinessConfigJSON(raw []byte, baseDir string, lookup func(string) (st
 		Runtime:    DefaultDurableRuntimeConfig(),
 		Kafka:      DefaultKafkaConfig(),
 		BaseDir:    baseDir,
+	}
+
+	gen, hasGen, err := decodeInt64BoundedField(root, "config_generation", 1, MaxConfigGeneration)
+	if err != nil {
+		return nil, err
+	}
+	if !hasGen {
+		return nil, fmt.Errorf("config requires integer \"config_generation\" in 1..%d", MaxConfigGeneration)
+	}
+	cfg.ConfigGeneration = gen
+
+	if v, ok, err := decodeBoolField(root, "allow_revision_rollback"); err != nil {
+		return nil, err
+	} else if ok {
+		cfg.AllowRevisionRollback = v
 	}
 
 	if v, ok, err := decodeStringField(root, "http_addr"); err != nil {

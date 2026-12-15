@@ -14,47 +14,130 @@ import (
 	"github.com/PenHsuanWang/event-works/internal/domain"
 )
 
-var _ application.PublicationStore = (*Store)(nil)
+var (
+	_ application.PublicationStore         = (*Store)(nil)
+	_ application.ScopedPublicationClaimer = (*Store)(nil)
+)
 
-// ClaimPublications executes T6 fenced publication claiming strictly respecting
-// global lock order (jobs -> publications -> job_history).
-// It locks eligible job rows first via FOR UPDATE OF j SKIP LOCKED, then locks
-// each paired publication row, rechecks fresh post-lock clock_timestamp(),
-// increments monotonic fence/attempt counters, caps lease_until by deadline,
-// and commits before any external Kafka call occurs.
+// ClaimPublications is the explicit unscoped direct-store/test seam for T6
+// publication claiming. Production business runtimes must use ClaimPublicationsScoped
+// with approved destination topics (Decision R / F09).
 func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration) ([]application.PublicationClaim, error) {
+	return s.ClaimPublicationsScoped(ctx, leaseOwner, limit, leaseDuration, application.PublicationClaimEligibility{
+		AllowUnscopedForTest: true,
+	})
+}
+
+// ClaimPublicationsScoped executes T6 fenced publication claiming strictly respecting
+// global lock order (jobs -> publications -> job_history).
+// When !eligibility.AllowUnscopedForTest, filters strictly by approved destination
+// topics BEFORE applying LIMIT and BEFORE mutating attempt counters or leases (Decision R / F09).
+//
+// F12 Corrupt Publication Isolation:
+//   - A malformed persisted publication artifact NEVER enters the returned claims and
+//     NEVER reaches Kafka.
+//   - Corrupt rows in a mixed batch do NOT roll back healthy claims in the same batch
+//     or indefinitely poison the queue.
+//   - Detected corrupt rows are isolated in a separate short transaction under exact
+//     global lock order (capacity -> jobs -> publications -> job_history):
+//     eventworks.capacity.integrity_blocked is durably latched TRUE, the corrupt row
+//     is transitioned to FAILED / PUBLISH_FAILED (failure_code='CORRUPT_PUBLICATION_ARTIFACT',
+//     failure_retryable=FALSE), active_jobs is decremented consistently, and immutable
+//     event bytes are preserved untouched for forensic inspection and authorized repair.
+func (s *Store) ClaimPublicationsScoped(
+	ctx context.Context,
+	leaseOwner string,
+	limit int,
+	leaseDuration time.Duration,
+	eligibility application.PublicationClaimEligibility,
+) ([]application.PublicationClaim, error) {
 	if len(leaseOwner) == 0 || len(leaseOwner) > 128 || strings.TrimSpace(leaseOwner) != leaseOwner {
 		return nil, fmt.Errorf("invalid publication lease owner: %w", application.ErrInvalidConfig)
 	}
 	if limit < 1 || leaseDuration < 100*time.Millisecond {
 		return nil, fmt.Errorf("invalid publication claim limit or lease duration: %w", application.ErrInvalidConfig)
 	}
+	if err := eligibility.Validate(); err != nil {
+		return nil, err
+	}
+
+	var (
+		scoped        = !eligibility.AllowUnscopedForTest
+		allowedTopics []string
+		allowedSet    map[string]struct{}
+	)
+	if scoped {
+		allowedTopics = make([]string, 0, len(eligibility.AllowedTopics))
+		allowedSet = make(map[string]struct{}, len(eligibility.AllowedTopics))
+		for _, t := range eligibility.AllowedTopics {
+			if _, dup := allowedSet[t]; dup {
+				continue
+			}
+			allowedSet[t] = struct{}{}
+			allowedTopics = append(allowedTopics, t)
+		}
+	}
+
+	type corruptTarget struct {
+		jobID   string
+		eventID string
+	}
 
 	var claims []application.PublicationClaim
+	var corruptRows []corruptTarget
+
 	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		claims = claims[:0]
+		corruptRows = corruptRows[:0]
 
 		// Lock jobs FIRST via FOR UPDATE OF j SKIP LOCKED (matches global lock order: jobs -> publications).
 		// Enforce exact F05 paired states: PUBLISH_PENDING <-> PENDING|SENDING, PUBLISH_RETRYING <-> RETRYING|SENDING.
-		rows, err := tx.Query(ctx, `
-			SELECT j.id, j.status, p.event_id
-			FROM eventworks.jobs j
-			JOIN eventworks.publications p ON p.job_id = j.id
-			WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')
-			  AND EXISTS (SELECT 1 FROM eventworks.results r WHERE r.job_id = j.id)
-			  AND p.ack_at IS NULL
-			  AND p.deadline > clock_timestamp()
-			  AND p.generation_attempt < p.max_attempts
-			  AND (
-			      (j.status = 'PUBLISH_PENDING' AND p.state = 'PENDING' AND p.next_at <= clock_timestamp())
-			      OR (j.status = 'PUBLISH_RETRYING' AND p.state = 'RETRYING' AND p.next_at <= clock_timestamp())
-			      OR (p.state = 'SENDING' AND p.lease_until <= clock_timestamp())
-			  )
-			ORDER BY p.next_at ASC, p.created_at ASC, p.event_id ASC
-			LIMIT $1
-			FOR UPDATE OF j SKIP LOCKED`,
-			limit,
+		var (
+			rows pgx.Rows
+			err  error
 		)
+		if scoped {
+			rows, err = tx.Query(ctx, `
+				SELECT j.id, j.status, p.event_id
+				FROM eventworks.jobs j
+				JOIN eventworks.publications p ON p.job_id = j.id
+				WHERE p.topic = ANY($2::text[])
+				  AND j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')
+				  AND EXISTS (SELECT 1 FROM eventworks.results r WHERE r.job_id = j.id)
+				  AND p.ack_at IS NULL
+				  AND p.deadline > clock_timestamp()
+				  AND p.generation_attempt < p.max_attempts
+				  AND (
+				      (j.status = 'PUBLISH_PENDING' AND p.state = 'PENDING' AND p.next_at <= clock_timestamp())
+				      OR (j.status = 'PUBLISH_RETRYING' AND p.state = 'RETRYING' AND p.next_at <= clock_timestamp())
+				      OR (p.state = 'SENDING' AND p.lease_until <= clock_timestamp())
+				  )
+				ORDER BY p.next_at ASC, p.created_at ASC, p.event_id ASC
+				LIMIT $1
+				FOR UPDATE OF j SKIP LOCKED`,
+				limit, allowedTopics,
+			)
+		} else {
+			rows, err = tx.Query(ctx, `
+				SELECT j.id, j.status, p.event_id
+				FROM eventworks.jobs j
+				JOIN eventworks.publications p ON p.job_id = j.id
+				WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')
+				  AND EXISTS (SELECT 1 FROM eventworks.results r WHERE r.job_id = j.id)
+				  AND p.ack_at IS NULL
+				  AND p.deadline > clock_timestamp()
+				  AND p.generation_attempt < p.max_attempts
+				  AND (
+				      (j.status = 'PUBLISH_PENDING' AND p.state = 'PENDING' AND p.next_at <= clock_timestamp())
+				      OR (j.status = 'PUBLISH_RETRYING' AND p.state = 'RETRYING' AND p.next_at <= clock_timestamp())
+				      OR (p.state = 'SENDING' AND p.lease_until <= clock_timestamp())
+				  )
+				ORDER BY p.next_at ASC, p.created_at ASC, p.event_id ASC
+				LIMIT $1
+				FOR UPDATE OF j SKIP LOCKED`,
+				limit,
+			)
+		}
 		if err != nil {
 			return err
 		}
@@ -112,6 +195,11 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 				}
 				return err
 			}
+			if scoped {
+				if _, ok := allowedSet[topic]; !ok {
+					continue
+				}
+			}
 			if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&dbNow); err != nil {
 				return err
 			}
@@ -131,24 +219,14 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 				continue
 			}
 
-			// F05: Validate persisted publication artifact & envelope identity BEFORE mutating state.
-			evID, err := domain.ParseEventID(cand.eventID)
-			if err != nil {
-				return fmt.Errorf("stored publication event_id invalid: %w", application.ErrInvalidState)
-			}
-			jID, err := domain.ParseJobID(cand.jobID)
-			if err != nil {
-				return fmt.Errorf("stored publication job_id invalid: %w", application.ErrInvalidState)
-			}
-			var headers map[string]string
-			if len(headersRaw) > 0 {
-				if err := json.Unmarshal(headersRaw, &headers); err != nil {
-					return fmt.Errorf("stored publication headers invalid: %w", application.ErrInvalidState)
-				}
-			}
-			rec, err := application.NewPublicationRecord(evID, jID, topic, partKey, valBytes, headers)
-			if err != nil {
-				return fmt.Errorf("stored publication artifact corrupt: %w", application.ErrInvalidState)
+			// F05/F12: Validate persisted publication artifact & envelope identity BEFORE mutating state.
+			// Corrupt rows are skipped here (preserving healthy claims in the batch) and isolated
+			// in a dedicated capacity-locked transaction immediately after commit so they never
+			// reach Kafka and never poison unrelated healthy work.
+			rec, validErr := buildValidatedPublicationRecord(cand.eventID, cand.jobID, topic, partKey, valBytes, headersRaw)
+			if validErr != nil {
+				corruptRows = append(corruptRows, corruptTarget{jobID: cand.jobID, eventID: cand.eventID})
+				continue
 			}
 
 			var (
@@ -207,7 +285,157 @@ func (s *Store) ClaimPublications(ctx context.Context, leaseOwner string, limit 
 	if err != nil {
 		return nil, err
 	}
+
+	// F12: Isolate any detected corrupt publications under exact global lock order
+	// (capacity -> jobs -> publications -> job_history), latching the shared integrity
+	// gate durably WITHOUT mutating or regenerating immutable event bytes.
+	if len(corruptRows) > 0 {
+		for _, ct := range corruptRows {
+			_ = s.isolateCorruptPublication(ctx, ct.jobID, ct.eventID)
+		}
+		if len(claims) == 0 {
+			return nil, fmt.Errorf("corrupt publication artifact isolated and shared integrity gate latched: %w", application.ErrInvalidState)
+		}
+	}
 	return claims, nil
+}
+
+func buildValidatedPublicationRecord(eventIDStr, jobIDStr, topic string, partKey, valBytes, headersRaw []byte) (application.PublicationRecord, error) {
+	evID, err := domain.ParseEventID(eventIDStr)
+	if err != nil {
+		return application.PublicationRecord{}, err
+	}
+	jID, err := domain.ParseJobID(jobIDStr)
+	if err != nil {
+		return application.PublicationRecord{}, err
+	}
+	var headers map[string]string
+	if len(headersRaw) > 0 {
+		if err := json.Unmarshal(headersRaw, &headers); err != nil {
+			return application.PublicationRecord{}, err
+		}
+	}
+	return application.NewPublicationRecord(evID, jID, topic, partKey, valBytes, headers)
+}
+
+// isolateCorruptPublication executes a dedicated transaction in exact global lock order
+// (capacity -> jobs -> publications -> job_history) to durably latch the shared
+// integrity gate (eventworks.capacity.integrity_blocked=TRUE) and transition ONLY the
+// corrupt publication into non-retryable terminal FAILED / PUBLISH_FAILED while
+// preserving immutable event bytes untouched and keeping capacity accounting consistent (F12).
+func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventIDStr string) error {
+	return s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// Global Lock #1: capacity row FIRST.
+		var capActive int64
+		if err := tx.QueryRow(ctx, `
+			SELECT active_jobs
+			FROM eventworks.capacity
+			WHERE id = 1
+			FOR UPDATE`,
+		).Scan(&capActive); err != nil {
+			return err
+		}
+
+		// Always durably latch the shared integrity gate (never rolled back).
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.capacity
+			   SET integrity_blocked = TRUE,
+			       integrity_blocked_at = COALESCE(integrity_blocked_at, clock_timestamp()),
+			       integrity_checked_at = clock_timestamp(),
+			       updated_at = clock_timestamp()
+			 WHERE id = 1`,
+		); err != nil {
+			return err
+		}
+
+		// Global Lock #3: job row.
+		var jobStatus string
+		if err := tx.QueryRow(ctx, `SELECT status FROM eventworks.jobs WHERE id = $1 FOR UPDATE`, jobIDStr).Scan(&jobStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if jobStatus != string(domain.JobStatePublishPending) && jobStatus != string(domain.JobStatePublishRetrying) {
+			return nil
+		}
+
+		// Global Lock #4: publication row.
+		var (
+			pubState   string
+			topic      string
+			partKey    []byte
+			valBytes   []byte
+			headersRaw []byte
+			attTotal   int
+			curFence   int64
+		)
+		if err := tx.QueryRow(ctx, `
+			SELECT state, topic, partition_key, value_bytes, headers, attempt_total, lease_fence
+			FROM eventworks.publications
+			WHERE event_id = $1 AND job_id = $2
+			FOR UPDATE`,
+			eventIDStr, jobIDStr,
+		).Scan(&pubState, &topic, &partKey, &valBytes, &headersRaw, &attTotal, &curFence); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if pubState == string(domain.PublicationStateAcked) || pubState == string(domain.PublicationStateFailed) {
+			return nil
+		}
+		// Re-verify artifact is still corrupt before isolating.
+		if _, err := buildValidatedPublicationRecord(eventIDStr, jobIDStr, topic, partKey, valBytes, headersRaw); err == nil {
+			return nil
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.publications
+			   SET state = 'FAILED',
+			       lease_owner = NULL,
+			       lease_until = NULL,
+			       failure_code = 'CORRUPT_PUBLICATION_ARTIFACT',
+			       failure_retryable = FALSE,
+			       updated_at = clock_timestamp()
+			 WHERE event_id = $1 AND job_id = $2`,
+			eventIDStr, jobIDStr,
+		); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE eventworks.jobs
+			   SET status = 'PUBLISH_FAILED',
+			       failure_code = 'CORRUPT_PUBLICATION_ARTIFACT',
+			       failure_retryable = FALSE,
+			       updated_at = clock_timestamp()
+			 WHERE id = $1`,
+			jobIDStr,
+		); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO eventworks.job_history (job_id, event_id, transition, reason, attempt, fence)
+			VALUES ($1, $2, 'PUBLISH_FAILED', 'corrupt_immutable_publication_isolated', $3, $4)`,
+			jobIDStr, eventIDStr, attTotal, curFence,
+		); err != nil {
+			return err
+		}
+
+		if capActive > 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE eventworks.capacity
+				   SET active_jobs = active_jobs - 1,
+				       updated_at = clock_timestamp()
+				 WHERE id = 1`,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // RenewPublicationLease executes fenced T6 publication renewal locking jobs then

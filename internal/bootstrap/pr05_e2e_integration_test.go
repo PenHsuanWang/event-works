@@ -165,6 +165,7 @@ func readKafkaRecordsForEventID(t *testing.T, brokers []string, topic, wantEvent
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.Dialer(newIsolatedKafkaTestDialer(brokers...)),
 	)
 	if err != nil {
 		t.Fatalf("create test kafka consumer: %v", err)
@@ -275,6 +276,7 @@ func TestPR05RealKafkaQ05AAndQ05B(t *testing.T) {
 			MaxProducerBatchBytes: 524288,
 			RequireTLS:            false,
 			AllowInsecureTestMode: true,
+			Dialer:                newIsolatedKafkaTestDialer(deadAddr),
 		})
 		if err != nil {
 			t.Fatalf("NewProducer dead broker: %v", err)
@@ -319,6 +321,7 @@ func TestPR05RealKafkaQ05AAndQ05B(t *testing.T) {
 		MaxProducerBatchBytes: 524288,
 		RequireTLS:            false,
 		AllowInsecureTestMode: true,
+		Dialer:                newIsolatedKafkaTestDialer(env.brokers...),
 	})
 	if err != nil {
 		t.Fatalf("NewProducer real broker: %v", err)
@@ -570,6 +573,7 @@ func TestHelperSubprocessACKBeforeT7(t *testing.T) {
 		MaxProducerBatchBytes: 524288,
 		RequireTLS:            false,
 		AllowInsecureTestMode: true,
+		Dialer:                newIsolatedKafkaTestDialer(brokers...),
 	})
 	if err != nil {
 		t.Fatalf("subprocess open producer: %v", err)
@@ -746,6 +750,7 @@ func TestPR05RealSubprocessKillACKBeforeT7(t *testing.T) {
 		MaxProducerBatchBytes: 524288,
 		RequireTLS:            false,
 		AllowInsecureTestMode: true,
+		Dialer:                newIsolatedKafkaTestDialer(env.brokers...),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -889,7 +894,8 @@ func TestPR05FullEndToEndHTTPAndDefaultOffActivation(t *testing.T) {
 	ln.Close()
 
 	cfgDoc := map[string]any{
-		"http_addr": addr,
+		"config_generation": 1,
+		"http_addr":         addr,
 		"auth": map[string]any{
 			"issuer":             issuer,
 			"audience":           audience,
@@ -971,7 +977,9 @@ func TestPR05FullEndToEndHTTPAndDefaultOffActivation(t *testing.T) {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	runDone := make(chan error, 1)
 	go func() {
-		runDone <- bootstrap.Run(runCtx, bCfg, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+		runDone <- bootstrap.RunBusinessWithOptions(runCtx, bCfg, slog.New(slog.NewJSONHandler(io.Discard, nil)), bootstrap.BusinessOptions{
+			KafkaDialer: newIsolatedKafkaTestDialer(env.brokers...),
+		})
 	}()
 	waitHTTPReady(t, "http://"+addr+"/readyz", 10*time.Second)
 

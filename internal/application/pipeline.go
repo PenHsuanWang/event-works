@@ -22,6 +22,9 @@ const (
 	// CanonicalEventSource is the pinned EventWorks event envelope source identifier.
 	CanonicalEventSource = "event-works"
 
+	// MaxConfigGeneration bounds monotonic configuration-set generations (Decision R).
+	MaxConfigGeneration int64 = 1_000_000_000
+
 	maxTopicLen      = 249
 	maxEventTypeLen  = 128
 	maxKeyFieldLen   = 128
@@ -82,28 +85,105 @@ type PipelineStore interface {
 	GetActivePipeline(ctx context.Context, pipeline domain.PipelineID) (PipelineRevisionSnapshot, bool, error)
 }
 
+// ConfigActivationState holds the persisted singleton configuration-set fence
+// row (eventworks.config_activation_state) governing pipeline activations (Decision R).
+// Generation 0 indicates an uninitialized fence before the first governed publication.
+type ConfigActivationState struct {
+	Generation   int64
+	ConfigDigest string
+	UpdatedAt    time.Time
+}
+
 // PipelineActivationEntry pairs an immutable pipeline revision snapshot with its
-// desired mutable activation enabled flag for atomic startup synchronization (F01).
+// desired mutable activation enabled flag for atomic startup synchronization (F01/F09).
 type PipelineActivationEntry struct {
 	Snapshot PipelineRevisionSnapshot
 	Enabled  bool
 }
 
-// PipelineActivationSyncRequest defines an atomic startup activation update (F01):
+// PipelineActivationSyncRequest defines an atomic, generation-fenced startup
+// configuration-set publication (Decision R / F09):
+//   - Generation must be in [1, MaxConfigGeneration].
 //   - Registers all immutable snapshots (rejecting digest conflicts).
-//   - Refuses to silently revert an existing pipeline to an older revision
-//     (created before the currently active revision) unless AllowRevisionRollback is true.
-//   - Disables any previously active pipeline omitted from Entries while preserving
-//     its historical immutable revisions and accepted jobs for authorized replay.
+//   - Identical (Generation, activation-set digest) is an idempotent restart.
+//   - Same Generation with different digest or any Generation < active is rejected.
+//   - Higher Generation atomically publishes all configured activations and disables
+//     omitted pipelines while retaining historical revisions and jobs for replay.
+//   - Reverting an active pipeline to an older revision requires a new higher Generation
+//     AND explicit AllowRevisionRollback=true (trusted deployment configuration intent).
 type PipelineActivationSyncRequest struct {
+	Generation            int64
 	Entries               []PipelineActivationEntry
 	AllowRevisionRollback bool
 }
 
+// ConfigActivationReader exposes the singleton configuration-set fence state for
+// readiness observation and stale-instance detection.
+type ConfigActivationReader interface {
+	GetConfigActivationState(ctx context.Context) (ConfigActivationState, error)
+}
+
 // PipelineActivationSyncer is the consumer-owned persistence port for atomic
-// multi-pipeline revision registration and governed activation publication (F01).
+// multi-pipeline revision registration and generation-fenced activation publication.
 type PipelineActivationSyncer interface {
+	ConfigActivationReader
 	SyncPipelineActivations(ctx context.Context, req PipelineActivationSyncRequest) error
+}
+
+// ComputeActivationSetDigest computes an unambiguous length-prefixed SHA-256 hex
+// digest over the canonical sorted pipeline activation set:
+// (pipeline_id, revision, snapshot.Digest, enabled).
+// It identifies the pipeline activation set only and never includes credentials or secrets.
+func ComputeActivationSetDigest(entries []PipelineActivationEntry) (string, error) {
+	if len(entries) == 0 {
+		return "", fmt.Errorf("activation set must contain at least one pipeline entry: %w", ErrInvalidConfig)
+	}
+	sorted := make([]PipelineActivationEntry, len(entries))
+	seen := make(map[domain.PipelineID]struct{}, len(entries))
+	for i, e := range entries {
+		if err := e.Snapshot.Validate(); err != nil {
+			return "", fmt.Errorf("entries[%d]: %w", i, err)
+		}
+		if _, dup := seen[e.Snapshot.Pipeline]; dup {
+			return "", fmt.Errorf("duplicate pipeline %q in activation set: %w", e.Snapshot.Pipeline, ErrInvalidConfig)
+		}
+		seen[e.Snapshot.Pipeline] = struct{}{}
+		sorted[i] = e
+	}
+	slices.SortFunc(sorted, func(a, b PipelineActivationEntry) int {
+		return strings.Compare(a.Snapshot.Pipeline.String(), b.Snapshot.Pipeline.String())
+	})
+
+	h := sha256.New()
+	writeBytes := func(label string, b []byte) {
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(label)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(label))
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeStr := func(label, v string) { writeBytes(label, []byte(v)) }
+	writeUint64 := func(label string, v uint64) {
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], v)
+		writeBytes(label, buf[:])
+	}
+
+	writeStr("domain", "eventworks.activation_set.v1")
+	writeUint64("count", uint64(len(sorted)))
+	for _, e := range sorted {
+		writeStr("pipeline_id", e.Snapshot.Pipeline.String())
+		writeStr("revision", e.Snapshot.Revision.String())
+		writeStr("snapshot_digest", e.Snapshot.Digest)
+		if e.Enabled {
+			writeStr("enabled", "true")
+		} else {
+			writeStr("enabled", "false")
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // Clone returns an independently owned copy of the snapshot with cloned byte slices and map.

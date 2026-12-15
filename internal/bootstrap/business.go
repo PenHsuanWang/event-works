@@ -34,11 +34,20 @@ const (
 )
 
 // BusinessOptions provides optional runtime tuning seams (primarily for
-// deterministic readiness/shutdown tests without altering production defaults).
+// deterministic readiness/shutdown/network-isolation tests without altering production defaults).
 type BusinessOptions struct {
 	ReadinessInterval     time.Duration
 	AllowRevisionRollback bool
 	ExtraProcessors       []application.ProcessorRegistration
+	// KafkaDialer optionally restricts all Kafka broker connections (including
+	// metadata-advertised endpoints) during isolated integration tests (F11).
+	KafkaDialer func(ctx context.Context, network, addr string) (net.Conn, error)
+	// WrapHTTPHandler optionally wraps the business HTTP router for deterministic
+	// in-flight HTTP drain barrier tests (F12). Leave nil in production.
+	WrapHTTPHandler func(http.Handler) http.Handler
+	// WrapPublisher optionally wraps the real EventPublisher for deterministic
+	// ACK-before-T7 drain barrier and producer-close-timeout tests (F10/F12). Leave nil in production.
+	WrapPublisher func(application.EventPublisher) application.EventPublisher
 }
 
 // RunBusinessWithOptions launches the explicitly activated business runtime
@@ -83,18 +92,32 @@ func (r *businessReadiness) isReady(_ context.Context) bool {
 	return time.Since(time.Unix(0, last)) <= r.staleWindow
 }
 
-func (r *businessReadiness) probeOnce(ctx context.Context, capStore application.CapacityStore, timeout time.Duration) bool {
+func (r *businessReadiness) probeOnce(
+	ctx context.Context,
+	capStore application.CapacityStore,
+	cfgReader application.ConfigActivationReader,
+	expectedGen int64,
+	expectedDigest string,
+	timeout time.Duration,
+) bool {
 	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	snap, err := capStore.GetCapacity(pCtx)
-	now := time.Now()
 	if err != nil || snap.IntegrityBlocked {
 		r.admissionReady.Store(false)
-		r.lastProbeNano.Store(now.UnixNano())
+		r.lastProbeNano.Store(time.Now().UnixNano())
 		return false
 	}
+	if cfgReader != nil && expectedGen > 0 {
+		cfgState, cfgErr := cfgReader.GetConfigActivationState(pCtx)
+		if cfgErr != nil || cfgState.Generation != expectedGen || cfgState.ConfigDigest != expectedDigest {
+			r.admissionReady.Store(false)
+			r.lastProbeNano.Store(time.Now().UnixNano())
+			return false
+		}
+	}
 	r.admissionReady.Store(true)
-	r.lastProbeNano.Store(now.UnixNano())
+	r.lastProbeNano.Store(time.Now().UnixNano())
 	return true
 }
 
@@ -149,6 +172,10 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if err != nil {
 		return fmt.Errorf("prepare pipelines: %w", err)
 	}
+	activationDigest, err := application.ComputeActivationSetDigest(preparedPipelines)
+	if err != nil {
+		return fmt.Errorf("compute activation set digest: %w", err)
+	}
 
 	// 1e. Load & validate ALL Kafka TLS/SASL/timeout configuration and build reusable producer
 	// strictly BEFORE mutating shared PostgreSQL pipeline activations!
@@ -156,14 +183,19 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if err != nil {
 		return fmt.Errorf("build kafka config: %w", err)
 	}
-	producer, err := kafka.NewProducer(kafkaAdapterCfg)
+	kafkaAdapterCfg.Dialer = opts.KafkaDialer
+	rawProducer, err := kafka.NewProducer(kafkaAdapterCfg)
 	if err != nil {
 		return fmt.Errorf("create kafka producer: %w", err)
+	}
+	var publisher application.EventPublisher = rawProducer
+	if opts.WrapPublisher != nil {
+		publisher = opts.WrapPublisher(rawProducer)
 	}
 	cleanupKafka := true
 	defer func() {
 		if cleanupKafka {
-			producer.Close()
+			publisher.Close()
 		}
 	}()
 
@@ -213,9 +245,10 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if err != nil {
 		return fmt.Errorf("build admission service: %w", err)
 	}
-	// F01 #10: Bind runtime compatibility checks so this instance never admits new
-	// work for a pipeline/topic incompatible with its compiled processors or Kafka allowlist.
+	// F01 #10 & Decision R / F09: Bind runtime compatibility checks AND authoritative
+	// configuration-set generation fence so stale or incompatible instances never admit new work.
 	admitSvc.WithRuntimeCompatibility(registry, bcfg.Kafka.AllowedTopics)
+	admitSvc.WithConfigFence(bcfg.ConfigGeneration, activationDigest)
 
 	querySvc, err := execution.NewJobQueryService(authorizer, pgStore)
 	if err != nil {
@@ -224,37 +257,45 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 
 	instanceID := newInstanceOwnerID()
 	workerPool, err := execution.NewWorkerPool(execution.WorkerPoolConfig{
-		WorkerOwner:     "worker-" + instanceID,
-		WorkerSlots:     bcfg.Runtime.WorkerSlots,
-		ClaimBatchSize:  bcfg.Runtime.ClaimBatchSize,
-		PollInterval:    bcfg.Runtime.PollInterval,
-		AttemptTimeout:  bcfg.Runtime.AttemptTimeout,
-		LeaseDuration:   bcfg.Runtime.LeaseDuration,
-		RenewalInterval: bcfg.Runtime.RenewalInterval,
-		ReapInterval:    bcfg.Runtime.ReapInterval,
-		ReapBatchSize:   bcfg.Runtime.ReapBatchSize,
-		RetryBaseDelay:  bcfg.Runtime.RetryBaseDelay,
-		RetryMaxDelay:   bcfg.Runtime.RetryMaxDelay,
-		MaxLogicalBytes: bcfg.Runtime.MaxLogicalBytes,
+		WorkerOwner:         "worker-" + instanceID,
+		WorkerSlots:         bcfg.Runtime.WorkerSlots,
+		ClaimBatchSize:      bcfg.Runtime.ClaimBatchSize,
+		PollInterval:        bcfg.Runtime.PollInterval,
+		AttemptTimeout:      bcfg.Runtime.AttemptTimeout,
+		LeaseDuration:       bcfg.Runtime.LeaseDuration,
+		RenewalInterval:     bcfg.Runtime.RenewalInterval,
+		ReapInterval:        bcfg.Runtime.ReapInterval,
+		ReapBatchSize:       bcfg.Runtime.ReapBatchSize,
+		RetryBaseDelay:      bcfg.Runtime.RetryBaseDelay,
+		RetryMaxDelay:       bcfg.Runtime.RetryMaxDelay,
+		MaxLogicalBytes:     bcfg.Runtime.MaxLogicalBytes,
+		RequireScopedClaims: true,
+		ClaimEligibility: application.JobClaimEligibility{
+			Processors: registry.SupportedKeys(),
+		},
 	}, pgStore, pgStore, registry, schemaCompiler)
 	if err != nil {
 		return fmt.Errorf("build worker pool: %w", err)
 	}
 
 	relayPool, err := publication.NewRelayPool(publication.RelayPoolConfig{
-		RelayOwner:      "relay-" + instanceID,
-		RelaySlots:      bcfg.Runtime.RelaySlots,
-		ClaimBatchSize:  bcfg.Runtime.RelayClaimBatchSize,
-		PollInterval:    bcfg.Runtime.PollInterval,
-		DeliveryTimeout: bcfg.Runtime.PublishDeliveryTimeout,
-		LeaseDuration:   bcfg.Runtime.PublicationLeaseDuration,
-		RenewalInterval: bcfg.Runtime.PublicationRenewalInterval,
-		ReapInterval:    bcfg.Runtime.ReapInterval,
-		ReapBatchSize:   bcfg.Runtime.ReapBatchSize,
-		RetryBaseDelay:  bcfg.Runtime.RetryBaseDelay,
-		RetryMaxDelay:   bcfg.Runtime.RetryMaxDelay,
-		CommitTimeout:   bcfg.Runtime.Postgres.OperationTimeout,
-	}, pgStore, producer)
+		RelayOwner:          "relay-" + instanceID,
+		RelaySlots:          bcfg.Runtime.RelaySlots,
+		ClaimBatchSize:      bcfg.Runtime.RelayClaimBatchSize,
+		PollInterval:        bcfg.Runtime.PollInterval,
+		DeliveryTimeout:     bcfg.Runtime.PublishDeliveryTimeout,
+		LeaseDuration:       bcfg.Runtime.PublicationLeaseDuration,
+		RenewalInterval:     bcfg.Runtime.PublicationRenewalInterval,
+		ReapInterval:        bcfg.Runtime.ReapInterval,
+		ReapBatchSize:       bcfg.Runtime.ReapBatchSize,
+		RetryBaseDelay:      bcfg.Runtime.RetryBaseDelay,
+		RetryMaxDelay:       bcfg.Runtime.RetryMaxDelay,
+		CommitTimeout:       bcfg.Runtime.Postgres.OperationTimeout,
+		RequireScopedClaims: true,
+		ClaimEligibility: application.PublicationClaimEligibility{
+			AllowedTopics: bcfg.Kafka.AllowedTopics,
+		},
+	}, pgStore, publisher)
 	if err != nil {
 		return fmt.Errorf("build publication relay pool: %w", err)
 	}
@@ -293,6 +334,9 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if err != nil {
 		return fmt.Errorf("build business router: %w", err)
 	}
+	if opts.WrapHTTPHandler != nil {
+		handler = opts.WrapHTTPHandler(handler)
+	}
 
 	// Bind HTTP listener BEFORE publishing activations so bind conflicts leave DB untouched.
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
@@ -301,16 +345,17 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	}
 	defer listener.Close()
 
-	// Atomically register all revisions and publish governed activations in ONE SQL TX (F01).
+	// Atomically register all revisions and publish generation-fenced activations in ONE SQL TX (Decision R / F09).
 	if err := pgStore.SyncPipelineActivations(startupCtx, application.PipelineActivationSyncRequest{
+		Generation:            bcfg.ConfigGeneration,
 		Entries:               preparedPipelines,
-		AllowRevisionRollback: opts.AllowRevisionRollback,
+		AllowRevisionRollback: bcfg.AllowRevisionRollback || opts.AllowRevisionRollback,
 	}); err != nil {
 		return fmt.Errorf("sync pipeline activations: %w", err)
 	}
 
 	// Run initial readiness observation (must succeed to mark ready).
-	if !readiness.probeOnce(startupCtx, pgStore, probeTimeout) {
+	if !readiness.probeOnce(startupCtx, pgStore, pgStore, bcfg.ConfigGeneration, activationDigest, probeTimeout) {
 		return fmt.Errorf("initial admission readiness probe failed")
 	}
 
@@ -323,7 +368,7 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		MaxHeaderBytes:    32 << 10,
 	}
 
-	// Start bounded readiness observer (F02).
+	// Start bounded readiness observer (F02 & Decision R stale-generation detection).
 	probeCtx, stopProbe := context.WithCancel(context.Background())
 	probeDone := make(chan struct{})
 	go func() {
@@ -335,7 +380,7 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 			case <-probeCtx.Done():
 				return
 			case <-ticker.C:
-				readiness.probeOnce(probeCtx, pgStore, probeTimeout)
+				readiness.probeOnce(probeCtx, pgStore, pgStore, bcfg.ConfigGeneration, activationDigest, probeTimeout)
 			}
 		}
 	}()
@@ -371,28 +416,29 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	}
 
 	// =========================================================================
-	// PHASE 3 (F03): Coordinated Bounded Shutdown Within ONE Total Budget
-	//   1) /readyz immediately false; stop readiness probe goroutine.
+	// PHASE 3 (F03 / F10): Coordinated Bounded Shutdown Within ONE Absolute Deadline
+	//   1) /readyz immediately false; stop readiness probe goroutine (bounded).
 	//   2) Stop-claim barrier (stopClaims) immediately halts new T2/T6 claims.
 	//   3) Stop new HTTP intake & drain active HTTP requests (srv.Shutdown).
 	//   4) Allow in-flight cooperative processors, Kafka sends, lease renewals,
 	//      and T4/T7 receipt commits to drain cleanly under workCtx until
 	//      drainDeadline = shutdownDeadline - cleanupReserve.
 	//   5) On grace deadline expiry, cancel workCtx (cooperative cancellation)
-	//      and join remaining goroutines up to shutdownDeadline.
-	//   6) Close Kafka producer first, then PostgreSQL pool LAST (never closing
-	//      PostgreSQL underneath still-draining valid receipt commits before
-	//      shutdownDeadline). Noncooperative goroutines that ignore ctx.Done()
-	//      exit boundedly when the process terminates after ShutdownTimeout;
-	//      durable leases recover cleanly after expiry.
+	//      and join remaining goroutines up to forceJoinDeadline.
+	//   6) Close Kafka producer boundedly within remaining budget (returning an
+	//      explicit error on timeout), then close PostgreSQL pool LAST boundedly
+	//      within remaining budget (never closing PostgreSQL underneath active
+	//      receipt commits during the allowed drain period).
+	//   7) Aggregate every incomplete cleanup error — NEVER report nil graceful
+	//      shutdown when HTTP, workers, relays, producer, or PostgreSQL timed out.
 	// =========================================================================
 	totalBudget := bcfg.Runtime.ShutdownTimeout
 	shutdownDeadline := time.Now().Add(totalBudget)
-	cleanupReserve := min(3*time.Second, totalBudget/5)
+	cleanupReserve := min(3*time.Second, totalBudget/4)
 	drainDeadline := shutdownDeadline.Add(-cleanupReserve)
 
 	stopProbe()
-	<-probeDone
+	probeWaitErr := waitChanBounded(probeDone, max(min(time.Second, time.Until(drainDeadline)), 50*time.Millisecond))
 
 	// Immediately engage stop-claim barrier BEFORE waiting on HTTP drain.
 	stopClaims()
@@ -401,14 +447,20 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if rem := time.Until(drainDeadline); rem < httpBudget && rem > 0 {
 		httpBudget = rem
 	}
-	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), max(httpBudget, 100*time.Millisecond))
+	httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), max(httpBudget, 50*time.Millisecond))
 	shutdownErr := srv.Shutdown(httpShutdownCtx)
 	cancelHTTP()
 	if shutdownErr != nil {
 		_ = srv.Close()
 	}
 	if serveErr == nil {
-		serveErr = <-httpDone
+		select {
+		case serveErr = <-httpDone:
+		case <-time.After(max(min(500*time.Millisecond, time.Until(shutdownDeadline)), 50*time.Millisecond)):
+			if shutdownErr == nil {
+				shutdownErr = context.DeadlineExceeded
+			}
+		}
 	}
 
 	// Wait for active workers & relays to drain cleanly while workCtx stays alive.
@@ -447,10 +499,12 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	waitLoopsUntil(drainDeadline)
 
 	// If active work did not finish within the drain window, issue cooperative
-	// cancellation and wait up to the final shutdown deadline (bounded cleanup).
+	// cancellation and wait up to forceJoinDeadline (reserving cleanup budget for
+	// Kafka producer and PostgreSQL pool closure within shutdownDeadline).
 	cancelWork()
 	if !workerFinished || !relayFinished {
-		forceJoinDeadline := shutdownDeadline.Add(-min(500*time.Millisecond, cleanupReserve/3))
+		resourceCloseReserve := min(1*time.Second, cleanupReserve/2)
+		forceJoinDeadline := shutdownDeadline.Add(-resourceCloseReserve)
 		if time.Now().Before(forceJoinDeadline) {
 			waitLoopsUntil(forceJoinDeadline)
 		}
@@ -462,39 +516,81 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		rErr = context.DeadlineExceeded
 	}
 
-	// Close Kafka producer bounded within remaining shutdown window, then PostgreSQL LAST.
+	// Close Kafka producer strictly within remaining shutdown budget (returning explicit error on timeout).
 	cleanupKafka = false
-	closeProducerBounded(producer, max(time.Until(shutdownDeadline)/2, 200*time.Millisecond))
-	cleanupPG = false
-	pgStore.Close()
+	prodBudget := time.Until(shutdownDeadline) / 2
+	if prodBudget < 0 {
+		prodBudget = 0
+	}
+	prodCloseErr := closeResourceBounded("kafka producer close", publisher.Close, prodBudget)
 
+	// Close PostgreSQL pool LAST strictly within remaining shutdown budget.
+	cleanupPG = false
+	pgBudget := time.Until(shutdownDeadline)
+	if pgBudget < 0 {
+		pgBudget = 0
+	}
+	pgCloseErr := closeResourceBounded("postgres pool close", pgStore.Close, pgBudget)
+
+	var errs []error
+	if probeWaitErr != nil {
+		errs = append(errs, fmt.Errorf("readiness probe shutdown: %w", probeWaitErr))
+	}
 	if shutdownErr != nil {
-		return shutdownErr
+		errs = append(errs, fmt.Errorf("http server shutdown: %w", shutdownErr))
 	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		return serveErr
+		errs = append(errs, fmt.Errorf("http server serve: %w", serveErr))
 	}
 	if wErr != nil {
-		return fmt.Errorf("worker pool shutdown: %w", wErr)
+		errs = append(errs, fmt.Errorf("worker pool shutdown: %w", wErr))
 	}
 	if rErr != nil {
-		return fmt.Errorf("relay pool shutdown: %w", rErr)
+		errs = append(errs, fmt.Errorf("relay pool shutdown: %w", rErr))
 	}
-	return nil
+	if prodCloseErr != nil {
+		errs = append(errs, prodCloseErr)
+	}
+	if pgCloseErr != nil {
+		errs = append(errs, pgCloseErr)
+	}
+	return errors.Join(errs...)
 }
 
-func closeProducerBounded(producer *kafka.Producer, budget time.Duration) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		producer.Close()
-	}()
+func waitChanBounded(ch <-chan struct{}, budget time.Duration) error {
+	if budget <= 0 {
+		select {
+		case <-ch:
+			return nil
+		default:
+			return context.DeadlineExceeded
+		}
+	}
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
-	case <-done:
+	case <-ch:
+		return nil
 	case <-timer.C:
+		return context.DeadlineExceeded
 	}
+}
+
+// closeResourceBounded invokes closeFn with a strict absolute budget and returns
+// an explicit DeadlineExceeded error if the resource fails to close in time (F10).
+func closeResourceBounded(label string, closeFn func(), budget time.Duration) error {
+	if closeFn == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		closeFn()
+	}()
+	if err := waitChanBounded(done, budget); err != nil {
+		return fmt.Errorf("%s timed out after %s: %w", label, budget, err)
+	}
+	return nil
 }
 
 func buildKeySet(bcfg *config.BusinessConfig) (authjwt.KeySet, error) {

@@ -51,6 +51,8 @@ type AdmissionService struct {
 	reconcileTO   time.Duration
 	registry      *application.ProcessorRegistry
 	allowedTopics map[string]struct{}
+	configGen     int64
+	configDigest  string
 }
 
 var _ application.AdmissionPort = (*AdmissionService)(nil)
@@ -103,6 +105,16 @@ func (s *AdmissionService) WithRuntimeCompatibility(registry *application.Proces
 	} else {
 		s.allowedTopics = nil
 	}
+	return s
+}
+
+// WithConfigFence binds this AdmissionService instance to its approved
+// configuration-set generation and canonical digest so authoritative T1 admission
+// rejects new job creation if a newer generation has activated (Decision R).
+// Authorized historical replays (200) and conflicts (409) remain unaffected.
+func (s *AdmissionService) WithConfigFence(generation int64, digest string) *AdmissionService {
+	s.configGen = generation
+	s.configDigest = digest
 	return s
 }
 
@@ -209,21 +221,23 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 	reservedBytes := snap.MaxResultBytes + snap.MaxEventValueBytes
 
 	req := application.AdmitJobRequest{
-		JobID:              jobID,
-		Principal:          cmd.Principal().Key(),
-		Pipeline:           snap.Pipeline,
-		Revision:           snap.Revision,
-		RevisionDigest:     snap.Digest,
-		Scope:              cmd.Scope(),
-		Fingerprint:        cmd.Fingerprint(),
-		Payload:            cmd.Payload(),
-		Metadata:           cmd.Metadata(),
-		CorrelationID:      corrID,
-		MaxAttempts:        snap.MaxProcessingAttempts,
-		ProcessingDeadline: snap.ProcessingDeadline,
-		ReservedBytes:      reservedBytes,
-		MaxActiveJobs:      s.limits.MaxActiveJobs,
-		MaxLogicalBytes:    s.limits.MaxLogicalBytes,
+		JobID:                    jobID,
+		Principal:                cmd.Principal().Key(),
+		Pipeline:                 snap.Pipeline,
+		Revision:                 snap.Revision,
+		RevisionDigest:           snap.Digest,
+		ExpectedConfigGeneration: s.configGen,
+		ExpectedConfigDigest:     s.configDigest,
+		Scope:                    cmd.Scope(),
+		Fingerprint:              cmd.Fingerprint(),
+		Payload:                  cmd.Payload(),
+		Metadata:                 cmd.Metadata(),
+		CorrelationID:            corrID,
+		MaxAttempts:              snap.MaxProcessingAttempts,
+		ProcessingDeadline:       snap.ProcessingDeadline,
+		ReservedBytes:            reservedBytes,
+		MaxActiveJobs:            s.limits.MaxActiveJobs,
+		MaxLogicalBytes:          s.limits.MaxLogicalBytes,
 	}
 
 	// Step 7: Atomic T1 persistence transaction.

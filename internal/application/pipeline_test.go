@@ -89,3 +89,76 @@ func TestPipelineRevisionSnapshotDigestAndValidation(t *testing.T) {
 		t.Fatal("SchemaDocuments aliased internal slice")
 	}
 }
+
+func TestF09ActivationSetDigestAndClaimEligibilityValidation(t *testing.T) {
+	s1 := validSnapshotFixture(t)
+	s2Raw := s1.Clone()
+	s2Raw.Pipeline, _ = domain.ParsePipelineID("second-pipeline")
+	s2, err := s2Raw.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Order-independent canonical digest over sorted entries.
+	dA, err := application.ComputeActivationSetDigest([]application.PipelineActivationEntry{
+		{Snapshot: s1, Enabled: true},
+		{Snapshot: s2, Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("ComputeActivationSetDigest order A: %v", err)
+	}
+	dB, err := application.ComputeActivationSetDigest([]application.PipelineActivationEntry{
+		{Snapshot: s2, Enabled: false},
+		{Snapshot: s1, Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("ComputeActivationSetDigest order B: %v", err)
+	}
+	if dA != dB || len(dA) != 64 {
+		t.Fatalf("activation-set digest not canonical: %q vs %q", dA, dB)
+	}
+
+	// Flipping enabled flag at the same revision MUST change the activation-set digest!
+	dFlipped, err := application.ComputeActivationSetDigest([]application.PipelineActivationEntry{
+		{Snapshot: s1, Enabled: false},
+		{Snapshot: s2, Enabled: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dFlipped == dA {
+		t.Fatal("flipping enabled flag did not change activation-set digest")
+	}
+
+	// Duplicate pipeline or empty set rejected.
+	if _, err := application.ComputeActivationSetDigest(nil); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("empty activation set err = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := application.ComputeActivationSetDigest([]application.PipelineActivationEntry{
+		{Snapshot: s1, Enabled: true},
+		{Snapshot: s1, Enabled: false},
+	}); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("duplicate pipeline activation set err = %v, want ErrInvalidConfig", err)
+	}
+
+	// Claim eligibility MUST fail closed when empty and reject contradictory AllowUnscopedForTest+list.
+	if err := (application.JobClaimEligibility{}).Validate(); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("empty JobClaimEligibility err = %v, want ErrInvalidConfig", err)
+	}
+	if err := (application.JobClaimEligibility{Processors: []domain.ProcessorKey{s1.Processor}, AllowUnscopedForTest: true}).Validate(); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("contradictory JobClaimEligibility err = %v, want ErrInvalidConfig", err)
+	}
+	if err := (application.JobClaimEligibility{Processors: []domain.ProcessorKey{s1.Processor}}).Validate(); err != nil {
+		t.Fatalf("valid JobClaimEligibility failed: %v", err)
+	}
+
+	if err := (application.PublicationClaimEligibility{}).Validate(); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("empty PublicationClaimEligibility err = %v, want ErrInvalidConfig", err)
+	}
+	if err := (application.PublicationClaimEligibility{AllowedTopics: []string{"eventworks.test.v1"}, AllowUnscopedForTest: true}).Validate(); !errors.Is(err, application.ErrInvalidConfig) {
+		t.Fatalf("contradictory PublicationClaimEligibility err = %v, want ErrInvalidConfig", err)
+	}
+	if err := (application.PublicationClaimEligibility{AllowedTopics: []string{"eventworks.test.v1"}}).Validate(); err != nil {
+		t.Fatalf("valid PublicationClaimEligibility failed: %v", err)
+	}
+}

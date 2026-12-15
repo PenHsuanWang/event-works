@@ -11,6 +11,7 @@ import (
 
 func validBusinessJSON() string {
 	return `{
+  "config_generation": 1,
   "http_addr": "127.0.0.1:18080",
   "auth": {
     "issuer": "https://idp.example.internal",
@@ -235,6 +236,11 @@ func TestF06StrictConfigNullTypesOverflowAndEnvOverrides(t *testing.T) {
 		{"float_for_integer_field", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "max_client_retries": 2.5,`, 1)},
 		{"scientific_notation_for_integer", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "max_client_retries": 1e1,`, 1)},
 		{"f07_kafka_delivery_gt_runtime_publish_timeout", strings.Replace(base, `"client_id": "eventworks-dev",`, `"client_id": "eventworks-dev", "delivery_timeout_seconds": 20,`, 1)},
+		{"f09_missing_config_generation", strings.Replace(base, `"config_generation": 1,`, ``, 1)},
+		{"f09_zero_config_generation", strings.Replace(base, `"config_generation": 1,`, `"config_generation": 0,`, 1)},
+		{"f09_null_config_generation", strings.Replace(base, `"config_generation": 1,`, `"config_generation": null,`, 1)},
+		{"f09_overflow_config_generation", strings.Replace(base, `"config_generation": 1,`, `"config_generation": 1000000001,`, 1)},
+		{"f09_null_allow_revision_rollback", strings.Replace(base, `"config_generation": 1,`, `"config_generation": 1, "allow_revision_rollback": null,`, 1)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

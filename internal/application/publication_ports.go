@@ -331,6 +331,40 @@ type PublicationRequeueRequest struct {
 	MaxActiveJobs int64
 }
 
+// PublicationClaimEligibility constrains T6 ClaimPublications to exact approved
+// Kafka destination topics configured on the claiming runtime (Decision R / F09).
+// Production runtimes must pass a non-empty AllowedTopics list with AllowUnscopedForTest=false;
+// an empty AllowedTopics list fails closed. AllowUnscopedForTest is an explicit test-only seam
+// for direct persistence store tests.
+type PublicationClaimEligibility struct {
+	AllowedTopics        []string
+	AllowUnscopedForTest bool
+}
+
+// Validate enforces fail-closed publication claim eligibility semantics.
+func (e PublicationClaimEligibility) Validate() error {
+	if e.AllowUnscopedForTest {
+		if len(e.AllowedTopics) > 0 {
+			return fmt.Errorf("PublicationClaimEligibility cannot combine AllowUnscopedForTest with explicit AllowedTopics: %w", ErrInvalidConfig)
+		}
+		return nil
+	}
+	if len(e.AllowedTopics) == 0 {
+		return fmt.Errorf("PublicationClaimEligibility requires at least one approved destination topic (empty set fails closed): %w", ErrInvalidConfig)
+	}
+	for i, topic := range e.AllowedTopics {
+		if err := validateKafkaTopicName(topic); err != nil {
+			return fmt.Errorf("PublicationClaimEligibility.AllowedTopics[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ScopedPublicationClaimer extends PublicationStore with approved-topic-scoped T6 claims (Decision R).
+type ScopedPublicationClaimer interface {
+	ClaimPublicationsScoped(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration, eligibility PublicationClaimEligibility) ([]PublicationClaim, error)
+}
+
 // PublicationStore is the narrow consumer-owned persistence port for T6-T9
 // publication lifecycle operations. Implementations enforce global lock ordering
 // (capacity -> jobs -> publications -> job_history) and DB-time fencing.
