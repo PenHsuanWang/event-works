@@ -127,6 +127,10 @@ type FaultHooks struct {
 	AfterT7HistoryInsert                  func(ctx context.Context) error
 	AfterT7CapacityUpdateBeforeCommit     func(ctx context.Context) error
 	AfterT7CommitAmbiguous                func(ctx context.Context) error
+	BeforeCorruptIsolation                func(ctx context.Context) error
+	AfterCorruptGateUpdateBeforeCommit    func(ctx context.Context) error
+	AfterCorruptIsolationCommitAmbiguous  func(ctx context.Context) error
+	BeforeCorruptIsolationReconcile       func(ctx context.Context) error
 }
 
 // Store implements EventWorks PostgreSQL persistence ports with bounded pools,

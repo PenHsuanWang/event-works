@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres"
 	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/schema"
@@ -909,3 +912,327 @@ func TestPostgresF09ConfigSetFencingAndScopedClaimEligibility(t *testing.T) {
 		t.Fatalf("ReconcileCapacity after F09 tests = (%+v, %v), want consistent active_jobs=1", rep, err)
 	}
 }
+
+// TestPostgresF13CorruptPublicationIsolationOutcomes verifies all F13 corrupt
+// publication isolation error/outcome invariants against real PostgreSQL:
+//   - Mixed & corrupt-only confirmed isolation (atomic failure, history, capacity, gate).
+//   - Real PostgreSQL lock timeout on capacity (SQLSTATE 55P03) during isolation:
+//     healthy claims remain owned & complete T7; no false gate-latched claim; retry isolates cleanly.
+//   - Controlled SQL failure after integrity_blocked UPDATE before commit: atomic rollback.
+//   - Simulated ambiguous isolation commit ack: reconciled when DB readable, explicit
+//     ErrAmbiguousCommit when reconciliation fails, healthy claims preserved, never double-decremented.
+//   - RelayPool.ProcessOnce dispatches healthy claims to publisher while never handing corrupt
+//     records to publisher and still returning the truthful isolation error.
+func TestPostgresF13CorruptPublicationIsolationOutcomes(t *testing.T) {
+	env := requireRealPostgres(t)
+	ctx := context.Background()
+
+	// Helper to fetch oldest N PENDING (job_id, event_id) pairs.
+	oldestPending := func(t *testing.T, migPool *pgxpool.Pool, n int) ([]string, []string) {
+		t.Helper()
+		rows, err := migPool.Query(ctx, `SELECT job_id, event_id FROM eventworks.publications WHERE state = 'PENDING' ORDER BY next_at, created_at, event_id LIMIT $1`, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var jobs, evts []string
+		for rows.Next() {
+			var j, e string
+			if err := rows.Scan(&j, &e); err != nil {
+				t.Fatal(err)
+			}
+			jobs = append(jobs, j)
+			evts = append(evts, e)
+		}
+		if len(evts) < n {
+			t.Fatalf("wanted %d pending publications, got %d", n, len(evts))
+		}
+		return jobs, evts
+	}
+
+	// 1. Real PostgreSQL lock timeout during mixed-batch corrupt isolation (NO fault hook — actual DB lock contention!):
+	//    Committed healthy claim MUST remain returned and complete T7, isolation error MUST be surfaced,
+	//    integrity_blocked MUST stay FALSE, corrupt row MUST stay PENDING with untouched bytes, and
+	//    subsequent retry after lock release MUST isolate cleanly without double-decrement!
+	t.Run("real_pg_lock_timeout_preserves_healthy_claim_and_reports_rollback", func(t *testing.T) {
+		migPool, store := resetAndMigrate(t, env)
+		_ = seedPublishPendingJobs(t, ctx, store, 2)
+
+		jobs, evts := oldestPending(t, migPool, 2)
+		corruptJob, corruptEvt := jobs[0], evts[0]
+		healthyJob, healthyEvt := jobs[1], evts[1]
+		// Open short-lock-timeout runtime store BEFORE injecting storage corruption (matching a running instance).
+		shortCfg := testPGConfig(env.runtimeDSN)
+		shortCfg.LockTimeout = 150 * time.Millisecond
+		shortStore, err := postgres.NewStore(ctx, shortCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer shortStore.Close()
+
+		badBytes := []byte(`{"event_id":"corrupt_mismatch","job_id":"corrupt_job"}`)
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET value_bytes = $2 WHERE event_id = $1`, corruptEvt, badBytes); err != nil {
+			t.Fatal(err)
+		}
+
+		// Acquire real PostgreSQL lock on capacity (id=1) on a separate transaction!
+		blockerTx, err := migPool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blockerTx.Rollback(ctx)
+		var dummy int64
+		if err := blockerTx.QueryRow(ctx, `SELECT active_jobs FROM eventworks.capacity WHERE id = 1 FOR UPDATE`).Scan(&dummy); err != nil {
+			t.Fatal(err)
+		}
+
+		// Mixed batch (limit=2): Tx 1 locks jobs->publications (unblocked by capacity lock) and commits healthyEvt;
+		// Tx 2 (isolateCorruptPublication) hits REAL PostgreSQL lock_timeout on capacity (id=1) and rolls back!
+		claims, claimErr := shortStore.ClaimPublications(ctx, "relay-f13-lock", 2, 30*time.Second)
+		if claimErr == nil {
+			t.Fatal("expected non-nil isolation rollback error on real PG lock timeout")
+		}
+		if errors.Is(claimErr, application.ErrAmbiguousCommit) {
+			t.Fatalf("confirmed PG lock timeout rollback must NOT be misclassified as ErrAmbiguousCommit: %v", claimErr)
+		}
+		if strings.Contains(claimErr.Error(), "confirmed isolated") || strings.Contains(claimErr.Error(), "gate latched") {
+			t.Fatalf("failed isolation error falsely claimed isolation/gate latch: %v", claimErr)
+		}
+		if len(claims) != 1 || claims[0].Record.EventID().String() != healthyEvt || claims[0].Record.JobID().String() != healthyJob {
+			t.Fatalf("F13 committed healthy claim was lost/stranded on isolation failure! claims=%+v want %s", claims, healthyEvt)
+		}
+
+		// Release the blocking capacity lock and inspect DB state BEFORE retry.
+		_ = blockerTx.Rollback(ctx)
+
+		var pState, jState string
+		var storedVal []byte
+		_ = migPool.QueryRow(ctx, `SELECT p.state, j.status, p.value_bytes FROM eventworks.publications p JOIN eventworks.jobs j ON j.id=p.job_id WHERE p.event_id=$1`, corruptEvt).Scan(&pState, &jState, &storedVal)
+		if pState != "PENDING" || jState != "PUBLISH_PENDING" || !bytes.Equal(storedVal, badBytes) {
+			t.Fatalf("after rolled-back isolation: state=(%s,%s) bytesMatch=%t, want (PENDING, PUBLISH_PENDING, true)", pState, jState, bytes.Equal(storedVal, badBytes))
+		}
+		capMid, _ := store.GetCapacity(ctx)
+		if capMid.IntegrityBlocked || capMid.ActiveJobs != 2 {
+			t.Fatalf("after rolled-back isolation: integrity_blocked=%t active_jobs=%d, want (false, 2)", capMid.IntegrityBlocked, capMid.ActiveJobs)
+		}
+
+		// Committed healthy claim STILL holds valid ownership and completes T7 cleanly!
+		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+			EventID: claims[0].Record.EventID(), JobID: claims[0].Record.JobID(),
+			LeaseOwner: claims[0].LeaseOwner, LeaseFence: claims[0].LeaseFence,
+			Receipt: application.PublishReceipt{Topic: claims[0].Record.Topic(), Partition: 0, Offset: 101, AckedAt: time.Now().UTC()},
+		}); err != nil {
+			t.Fatalf("healthy claim T7 after sibling isolation rollback failed: %v", err)
+		}
+
+		// Subsequent claim cycle now cleanly isolates the corrupt row (no lock contention) -> ErrInvalidState (confirmed)!
+		claims2, err2 := store.ClaimPublications(ctx, "relay-f13-retry", 2, 30*time.Second)
+		if len(claims2) != 0 || !errors.Is(err2, application.ErrInvalidState) {
+			t.Fatalf("retry isolation = (%d, %v), want (0, ErrInvalidState)", len(claims2), err2)
+		}
+		_ = migPool.QueryRow(ctx, `SELECT p.state, j.status, p.value_bytes FROM eventworks.publications p JOIN eventworks.jobs j ON j.id=p.job_id WHERE p.event_id=$1`, corruptEvt).Scan(&pState, &jState, &storedVal)
+		capAfter, _ := store.GetCapacity(ctx)
+		if pState != "FAILED" || jState != "PUBLISH_FAILED" || !bytes.Equal(storedVal, badBytes) || !capAfter.IntegrityBlocked || capAfter.ActiveJobs != 0 {
+			t.Fatalf("after confirmed retry isolation: state=(%s,%s) bytesMatch=%t blocked=%t active=%d, want (FAILED, PUBLISH_FAILED, true, true, 0)",
+				pState, jState, bytes.Equal(storedVal, badBytes), capAfter.IntegrityBlocked, capAfter.ActiveJobs)
+		}
+		_ = corruptJob
+	})
+
+	// 2. Controlled SQL fault AFTER integrity_blocked=TRUE update but BEFORE isolation commit:
+	//    Atomicity MUST roll back integrity_blocked=FALSE, leave active_jobs unchanged,
+	//    and NEVER report the gate as latched!
+	t.Run("failure_after_gate_update_before_commit_rolls_back_atomically", func(t *testing.T) {
+		migPool, store := resetAndMigrate(t, env)
+		_ = seedPublishPendingJobs(t, ctx, store, 1)
+
+		_, evts := oldestPending(t, migPool, 1)
+		corruptEvt := evts[0]
+		faultStore, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer faultStore.Close()
+		faultStore.SetFaultHooks(&postgres.FaultHooks{
+			AfterCorruptGateUpdateBeforeCommit: func(context.Context) error {
+				return errors.New("simulated SQL failure after integrity_blocked update before commit")
+			},
+		})
+
+		badBytes := []byte(`{bad-json`)
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET value_bytes = $2 WHERE event_id = $1`, corruptEvt, badBytes); err != nil {
+			t.Fatal(err)
+		}
+
+		claims, err := faultStore.ClaimPublications(ctx, "relay-f13-after-gate", 1, 30*time.Second)
+		if err == nil || len(claims) != 0 {
+			t.Fatalf("expected rollback error and 0 claims, got (%d, %v)", len(claims), err)
+		}
+		if errors.Is(err, application.ErrInvalidState) || errors.Is(err, application.ErrAmbiguousCommit) {
+			t.Fatalf("pre-commit SQL failure must report rollback, not confirmed ErrInvalidState or ErrAmbiguousCommit: %v", err)
+		}
+		capSnap, _ := store.GetCapacity(ctx)
+		var pState string
+		var histCnt int
+		_ = migPool.QueryRow(ctx, `SELECT state FROM eventworks.publications WHERE event_id=$1`, corruptEvt).Scan(&pState)
+		_ = migPool.QueryRow(ctx, `SELECT COUNT(*) FROM eventworks.job_history WHERE event_id=$1 AND reason='corrupt_immutable_publication_isolated'`, corruptEvt).Scan(&histCnt)
+		if capSnap.IntegrityBlocked || capSnap.ActiveJobs != 1 || pState != "PENDING" || histCnt != 0 {
+			t.Fatalf("gate/state leaked across rolled-back TX: blocked=%t active=%d state=%s hist=%d",
+				capSnap.IntegrityBlocked, capSnap.ActiveJobs, pState, histCnt)
+		}
+	})
+
+	// 3. Simulated ambiguous isolation commit acknowledgement:
+	//    (a) When DB is readable, reconciliation confirms durable isolation without false rollback or double-decrement.
+	//    (b) When reconciliation also fails, returns ErrAmbiguousCommit (NEVER claiming gate latched!) AND preserves healthy claims.
+	t.Run("simulated_ambiguous_isolation_commit_reconciled_and_unconfirmed", func(t *testing.T) {
+		// (a) Ambiguous commit ack -> reconciliation confirms committed isolation cleanly!
+		migPool, store := resetAndMigrate(t, env)
+		_ = seedPublishPendingJobs(t, ctx, store, 2)
+		_, evts := oldestPending(t, migPool, 2)
+		corruptEvt, healthyEvt := evts[0], evts[1]
+		ambigOKStore, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ambigOKStore.Close()
+		ambigOKStore.SetFaultHooks(&postgres.FaultHooks{
+			AfterCorruptIsolationCommitAmbiguous: func(context.Context) error {
+				return errors.New("simulated lost commit response")
+			},
+		})
+
+		badBytes := []byte(`{"event_id":"ambig_wrong","job_id":"ambig_job"}`)
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET value_bytes = $2 WHERE event_id = $1`, corruptEvt, badBytes); err != nil {
+			t.Fatal(err)
+		}
+		claims, err := ambigOKStore.ClaimPublications(ctx, "relay-f13-ambig-ok", 2, 30*time.Second)
+		if err != nil || len(claims) != 1 || claims[0].Record.EventID().String() != healthyEvt {
+			t.Fatalf("ambiguous commit reconciled cleanly should return healthy claim & nil err; got (%d, %v)", len(claims), err)
+		}
+		capA, _ := store.GetCapacity(ctx)
+		if !capA.IntegrityBlocked || capA.ActiveJobs != 1 {
+			t.Fatalf("after reconciled ambiguous isolation: blocked=%t active=%d, want (true, 1)", capA.IntegrityBlocked, capA.ActiveJobs)
+		}
+		// Complete healthy T7 -> active_jobs == 0.
+		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+			EventID: claims[0].Record.EventID(), JobID: claims[0].Record.JobID(),
+			LeaseOwner: claims[0].LeaseOwner, LeaseFence: claims[0].LeaseFence,
+			Receipt: application.PublishReceipt{Topic: claims[0].Record.Topic(), Partition: 0, Offset: 202, AckedAt: time.Now().UTC()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Repeated claim attempt does NOT double-decrement active_jobs (stays 0)!
+		if cAgain, errAgain := store.ClaimPublications(ctx, "relay-f13-repeat", 2, 30*time.Second); errAgain != nil || len(cAgain) != 0 {
+			t.Fatalf("repeated claim after isolation = (%d, %v), want (0, nil)", len(cAgain), errAgain)
+		}
+		capZero, _ := store.GetCapacity(ctx)
+		if capZero.ActiveJobs != 0 || !capZero.IntegrityBlocked {
+			t.Fatalf("capacity after repeated attempt: active=%d blocked=%t, want (0, true)", capZero.ActiveJobs, capZero.IntegrityBlocked)
+		}
+
+		// (b) Ambiguous commit ack AND reconciliation read fails -> explicit ErrAmbiguousCommit AND healthy claim preserved!
+		migPool2, store2 := resetAndMigrate(t, env)
+		_ = seedPublishPendingJobs(t, ctx, store2, 2)
+		_, evts2 := oldestPending(t, migPool2, 2)
+		corruptEvt2, healthyEvt2 := evts2[0], evts2[1]
+		ambigFailStore, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ambigFailStore.Close()
+		ambigFailStore.SetFaultHooks(&postgres.FaultHooks{
+			AfterCorruptIsolationCommitAmbiguous: func(context.Context) error {
+				return errors.New("simulated lost commit response")
+			},
+			BeforeCorruptIsolationReconcile: func(context.Context) error {
+				return errors.New("simulated reconciliation read unavailable")
+			},
+		})
+		if _, err := migPool2.Exec(ctx, `UPDATE eventworks.publications SET value_bytes = $2 WHERE event_id = $1`, corruptEvt2, badBytes); err != nil {
+			t.Fatal(err)
+		}
+		claims2, err2 := ambigFailStore.ClaimPublications(ctx, "relay-f13-ambig-unconf", 2, 30*time.Second)
+		if !errors.Is(err2, application.ErrAmbiguousCommit) {
+			t.Fatalf("unconfirmed ambiguous isolation err = %v, want ErrAmbiguousCommit", err2)
+		}
+		if len(claims2) != 1 || claims2[0].Record.EventID().String() != healthyEvt2 {
+			t.Fatalf("unconfirmed ambiguous isolation dropped healthy claim: claims=%+v want %s", claims2, healthyEvt2)
+		}
+		// Healthy claim STILL completes T7 cleanly!
+		if err := store2.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+			EventID: claims2[0].Record.EventID(), JobID: claims2[0].Record.JobID(),
+			LeaseOwner: claims2[0].LeaseOwner, LeaseFence: claims2[0].LeaseFence,
+			Receipt: application.PublishReceipt{Topic: claims2[0].Record.Topic(), Partition: 0, Offset: 303, AckedAt: time.Now().UTC()},
+		}); err != nil {
+			t.Fatalf("healthy claim T7 after unconfirmed ambiguous isolation failed: %v", err)
+		}
+	})
+
+	// 4. End-to-end RelayPool.ProcessOnce with real PG mixed batch + isolation rollback:
+	//    Healthy publication reaches publisher and commits T7 COMPLETED; corrupt publication
+	//    NEVER reaches publisher; ProcessOnce returns (1, isolationErr) truthfully!
+	t.Run("relay_pool_process_once_publishes_healthy_never_publishes_corrupt_and_returns_isolation_error", func(t *testing.T) {
+		migPool, store := resetAndMigrate(t, env)
+		_ = seedPublishPendingJobs(t, ctx, store, 2)
+		_, evts := oldestPending(t, migPool, 2)
+		corruptEvt, healthyEvt := evts[0], evts[1]
+		faultStore, err := postgres.NewStore(ctx, testPGConfig(env.runtimeDSN))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer faultStore.Close()
+		faultStore.SetFaultHooks(&postgres.FaultHooks{
+			BeforeCorruptIsolation: func(context.Context) error {
+				return errors.New("simulated transient isolation failure")
+			},
+		})
+
+		badBytes := []byte(`{"event_id":"never_send_to_kafka","job_id":"bad"}`)
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET value_bytes = $2 WHERE event_id = $1`, corruptEvt, badBytes); err != nil {
+			t.Fatal(err)
+		}
+
+		var publishedEvts []string
+		pub := &recordingPublisher{
+			onPublish: func(rec application.PublicationRecord) (application.PublishReceipt, error) {
+				publishedEvts = append(publishedEvts, rec.EventID().String())
+				return application.PublishReceipt{Topic: rec.Topic(), Partition: 0, Offset: 404, AckedAt: time.Now().UTC()}, nil
+			},
+		}
+		relay, err := publication.NewRelayPool(publication.RelayPoolConfig{
+			RelayOwner: "relay-f13-e2e", RelaySlots: 2, ClaimBatchSize: 2,
+			PollInterval: 20 * time.Millisecond, DeliveryTimeout: 5 * time.Second,
+			LeaseDuration: 30 * time.Second, RenewalInterval: 5 * time.Second,
+			RetryBaseDelay: 0, RetryMaxDelay: 0, CommitTimeout: 2 * time.Second,
+			RequireScopedClaims: true,
+			ClaimEligibility:    application.PublicationClaimEligibility{AllowedTopics: []string{"eventworks.data.processed"}},
+		}, faultStore, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		n, pErr := relay.ProcessOnce(ctx)
+		if n != 1 || pErr == nil {
+			t.Fatalf("RelayPool.ProcessOnce = (%d, %v), want (1, non-nil isolation error)", n, pErr)
+		}
+		if len(publishedEvts) != 1 || publishedEvts[0] != healthyEvt {
+			t.Fatalf("published events = %v, want ONLY healthy %s (corrupt %s must NEVER reach publisher)", publishedEvts, healthyEvt, corruptEvt)
+		}
+		var hState string
+		_ = migPool.QueryRow(ctx, `SELECT state FROM eventworks.publications WHERE event_id=$1`, healthyEvt).Scan(&hState)
+		if hState != "ACKED" {
+			t.Fatalf("healthy publication state = %s, want ACKED", hState)
+		}
+	})
+}
+
+type recordingPublisher struct {
+	onPublish func(application.PublicationRecord) (application.PublishReceipt, error)
+}
+
+func (p *recordingPublisher) Publish(_ context.Context, rec application.PublicationRecord) (application.PublishReceipt, error) {
+	return p.onPublish(rec)
+}
+
+func (p *recordingPublisher) Close() {}

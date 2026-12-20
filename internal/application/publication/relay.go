@@ -190,8 +190,10 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 			return
 		}
 		batch := min(free, r.cfg.ClaimBatchSize)
-		claims, err := r.claimBatch(claimCtx, batch)
-		if err != nil || len(claims) == 0 {
+		claims, _ := r.claimBatch(claimCtx, batch)
+		// F13: Always dispatch any already-committed healthy claims even if a sibling
+		// corrupt record's isolation returned an error, so committed leases are never stranded.
+		if len(claims) == 0 {
 			return
 		}
 		for _, claim := range claims {
@@ -224,17 +226,26 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 
 // ProcessOnce performs a single bounded claim-and-publish cycle synchronously,
 // returning the number of claimed publications processed.
+// F13: If claimBatch returns already-committed healthy claims alongside an
+// isolation error for a corrupt sibling record, ProcessOnce processes every
+// committed healthy claim before returning the isolation error so valid
+// leased ownership is never stranded or discarded.
 func (r *RelayPool) ProcessOnce(ctx context.Context) (int, error) {
-	claims, err := r.claimBatch(ctx, r.cfg.ClaimBatchSize)
-	if err != nil {
-		return 0, err
+	claims, claimErr := r.claimBatch(ctx, r.cfg.ClaimBatchSize)
+	if len(claims) == 0 {
+		return 0, claimErr
 	}
+	processed := 0
 	for _, claim := range claims {
 		if err := r.ProcessClaim(ctx, claim); err != nil {
-			return len(claims), err
+			if claimErr != nil {
+				return processed, errors.Join(err, claimErr)
+			}
+			return processed, err
 		}
+		processed++
 	}
-	return len(claims), nil
+	return processed, claimErr
 }
 
 // ProcessClaim publishes one claimed immutable outbox record under cooperative

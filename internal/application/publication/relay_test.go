@@ -70,6 +70,7 @@ func baseRelayCfg() publication.RelayPoolConfig {
 type fakePubStore struct {
 	mu           sync.Mutex
 	claimsQueue  [][]application.PublicationClaim
+	claimErr     error
 	renewFn      func(ctx context.Context, eventID domain.EventID, jobID domain.JobID, owner string, fence int64, dur time.Duration) (time.Time, error)
 	commitFn     func(ctx context.Context, c application.PublicationReceiptCommit) error
 	reconcileFn  func(ctx context.Context, jobID domain.JobID, expectedEventID domain.EventID, expected application.PublishReceipt) (application.PublicationReceiptReconciliation, error)
@@ -85,14 +86,14 @@ func (s *fakePubStore) ClaimPublications(_ context.Context, _ string, limit int,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.claimsQueue) == 0 {
-		return nil, nil
+		return nil, s.claimErr
 	}
 	batch := s.claimsQueue[0]
 	s.claimsQueue = s.claimsQueue[1:]
 	if len(batch) > limit {
-		return batch[:limit], nil
+		return batch[:limit], s.claimErr
 	}
-	return batch, nil
+	return batch, s.claimErr
 }
 
 func (s *fakePubStore) RenewPublicationLease(ctx context.Context, eventID domain.EventID, jobID domain.JobID, owner string, fence int64, dur time.Duration) (time.Time, error) {
@@ -597,4 +598,66 @@ func TestF03RelayPoolRunWithDrainSeparatesStopClaimFromActiveWork(t *testing.T) 
 	if pub.calls.Load() != 1 || store.commitCount() != 1 {
 		t.Fatalf("expected c1 drained & committed without claiming c2: calls=%d commits=%d", pub.calls.Load(), store.commitCount())
 	}
+}
+
+func TestF13RelayPoolDispatchesCommittedClaimsWhenIsolationFails(t *testing.T) {
+	isoErr := errors.New("corrupt sibling isolation rolled back")
+
+	t.Run("process_once_processes_healthy_claim_and_returns_isolation_error", func(t *testing.T) {
+		c1 := mustClaim(t)
+		store := &fakePubStore{
+			claimsQueue: [][]application.PublicationClaim{{c1}},
+			claimErr:    isoErr,
+		}
+		pub := &fakePublisher{}
+		pool, err := publication.NewRelayPool(baseRelayCfg(), store, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := pool.ProcessOnce(context.Background())
+		if n != 1 || !errors.Is(err, isoErr) {
+			t.Fatalf("ProcessOnce = (%d, %v), want (1, %v)", n, err, isoErr)
+		}
+		if pub.calls.Load() != 1 || store.commitCount() != 1 {
+			t.Fatalf("committed healthy claim was dropped: calls=%d commits=%d", pub.calls.Load(), store.commitCount())
+		}
+	})
+
+	t.Run("run_with_drain_dispatches_healthy_claim_despite_isolation_error", func(t *testing.T) {
+		c1 := mustClaim(t)
+		store := &fakePubStore{
+			claimsQueue: [][]application.PublicationClaim{{c1}},
+			claimErr:    isoErr,
+		}
+		published := make(chan struct{})
+		pub := &fakePublisher{
+			publishFn: func(_ context.Context, rec application.PublicationRecord) (application.PublishReceipt, error) {
+				close(published)
+				return application.PublishReceipt{Topic: rec.Topic(), Partition: 0, Offset: 1, AckedAt: time.Now().UTC()}, nil
+			},
+		}
+		pool, err := publication.NewRelayPool(baseRelayCfg(), store, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimCtx, stopClaims := context.WithCancel(context.Background())
+		workCtx, cancelWork := context.WithCancel(context.Background())
+		defer cancelWork()
+		done := make(chan error, 1)
+		go func() { done <- pool.RunWithDrain(claimCtx, workCtx) }()
+
+		select {
+		case <-published:
+		case <-time.After(2 * time.Second):
+			stopClaims()
+			t.Fatal("RunWithDrain dropped committed healthy claim when claimBatch returned isolation error")
+		}
+		stopClaims()
+		if err := <-done; err != nil {
+			t.Fatalf("RunWithDrain failed: %v", err)
+		}
+		if store.commitCount() != 1 {
+			t.Fatalf("healthy claim commit count = %d, want 1", store.commitCount())
+		}
+	})
 }
