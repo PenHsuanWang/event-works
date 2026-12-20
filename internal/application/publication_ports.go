@@ -260,6 +260,8 @@ type EventPublisher interface {
 // PublicationClaim carries a fenced, leased durable publication returned by T6.
 type PublicationClaim struct {
 	Record                    PublicationRecord
+	Pipeline                  domain.PipelineID
+	JobCreatedAt              time.Time
 	AttemptTotal              int
 	Generation                int
 	GenerationAttempt         int
@@ -324,11 +326,14 @@ type PublicationReapResult struct {
 
 // PublicationRequeueRequest carries the validated operator publication requeue command for T9.
 type PublicationRequeueRequest struct {
-	JobID         domain.JobID
-	Actor         PrincipalKey
-	Reason        string
-	NewDeadline   time.Duration
-	MaxActiveJobs int64
+	JobID              domain.JobID
+	EventID            domain.EventID
+	Actor              PrincipalKey
+	Reason             string
+	ExpectedGeneration int
+	AuditID            AuditID
+	NewDeadline        time.Duration
+	MaxActiveJobs      int64
 }
 
 // PublicationClaimEligibility constrains T6 ClaimPublications to exact approved
