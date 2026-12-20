@@ -302,6 +302,7 @@ func (s *Store) ClaimPublicationsScoped(
 		var (
 			rolledBackErrs []error
 			ambiguousErrs  []error
+			noOpErrs       []error
 			confirmedCount int
 		)
 		for _, ct := range corruptRows {
@@ -311,24 +312,32 @@ func (s *Store) ClaimPublicationsScoped(
 				confirmedCount++
 			case corruptIsolationAmbiguous:
 				ambiguousErrs = append(ambiguousErrs, isoErr)
+			case corruptIsolationNoOp:
+				noOpErrs = append(noOpErrs, isoErr)
 			default:
 				rolledBackErrs = append(rolledBackErrs, isoErr)
 			}
 		}
 
-		// Surface truthful isolation failures / ambiguities WITHOUT discarding committed healthy claims.
-		if len(ambiguousErrs) > 0 || len(rolledBackErrs) > 0 {
+		// Surface truthful isolation failures, ambiguities, and no-ops WITHOUT discarding committed healthy claims.
+		if len(ambiguousErrs) > 0 || len(rolledBackErrs) > 0 || len(noOpErrs) > 0 {
 			var parts []error
 			if len(ambiguousErrs) > 0 {
 				parts = append(parts, fmt.Errorf(
-					"corrupt publication detected (not claimed) with ambiguous isolation commit outcome; shared integrity gate status unconfirmed (%d confirmed, %d ambiguous, %d rolled back): %w",
-					confirmedCount, len(ambiguousErrs), len(rolledBackErrs), errors.Join(ambiguousErrs...),
+					"corrupt publication detected (not claimed) with ambiguous isolation outcome; shared integrity gate status unconfirmed (%d confirmed, %d ambiguous, %d rolled back, %d no-op): %w",
+					confirmedCount, len(ambiguousErrs), len(rolledBackErrs), len(noOpErrs), errors.Join(ambiguousErrs...),
 				))
 			}
 			if len(rolledBackErrs) > 0 {
 				parts = append(parts, fmt.Errorf(
-					"corrupt publication detected (not claimed) but isolation rolled back; shared integrity gate NOT confirmed latched (%d confirmed, %d rolled back): %w",
-					confirmedCount, len(rolledBackErrs), errors.Join(rolledBackErrs...),
+					"corrupt publication detected (not claimed) but isolation rolled back; shared integrity gate NOT confirmed latched (%d confirmed, %d rolled back, %d no-op): %w",
+					confirmedCount, len(rolledBackErrs), len(noOpErrs), errors.Join(rolledBackErrs...),
+				))
+			}
+			if len(noOpErrs) > 0 {
+				parts = append(parts, fmt.Errorf(
+					"corrupt publication detected (not claimed) but isolation transaction committed as no-op; artifact isolation and shared integrity gate NOT confirmed (%d confirmed, %d no-op): %w",
+					confirmedCount, len(noOpErrs), errors.Join(noOpErrs...),
 				))
 			}
 			return claims, errors.Join(parts...)
@@ -347,6 +356,7 @@ const (
 	corruptIsolationConfirmed corruptIsolationOutcome = iota
 	corruptIsolationRolledBack
 	corruptIsolationAmbiguous
+	corruptIsolationNoOp
 )
 
 func buildValidatedPublicationRecord(eventIDStr, jobIDStr, topic string, partKey, valBytes, headersRaw []byte) (application.PublicationRecord, error) {
@@ -372,7 +382,7 @@ func buildValidatedPublicationRecord(eventIDStr, jobIDStr, topic string, partKey
 // integrity gate (eventworks.capacity.integrity_blocked=TRUE) and transition ONLY the
 // corrupt publication into non-retryable terminal FAILED / PUBLISH_FAILED while
 // preserving immutable event bytes untouched and preventing double-decrement of
-// active_jobs across retries (F12/F13).
+// active_jobs across retries (F12/F13/F13-A).
 func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventIDStr string) (corruptIsolationOutcome, error) {
 	if s.hooks != nil && s.hooks.BeforeCorruptIsolation != nil {
 		if err := s.hooks.BeforeCorruptIsolation(ctx); err != nil {
@@ -380,7 +390,14 @@ func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventID
 		}
 	}
 
+	var (
+		txOutcome  corruptIsolationOutcome
+		noOpReason string
+	)
 	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		txOutcome = corruptIsolationNoOp
+		noOpReason = ""
+
 		// Global Lock #1: capacity row FIRST.
 		var capActive int64
 		if err := tx.QueryRow(ctx, `
@@ -392,7 +409,82 @@ func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventID
 			return err
 		}
 
-		// Always durably latch the shared integrity gate inside this atomic TX.
+		// Global Lock #3: job row.
+		var jobStatus string
+		if err := tx.QueryRow(ctx, `SELECT status FROM eventworks.jobs WHERE id = $1 FOR UPDATE`, jobIDStr).Scan(&jobStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				noOpReason = "job_row_not_found"
+				return nil
+			}
+			return err
+		}
+
+		// Global Lock #4: publication row.
+		var (
+			pubState      string
+			topic         string
+			partKey       []byte
+			valBytes      []byte
+			headersRaw    []byte
+			attTotal      int
+			curFence      int64
+			failCode      *string
+			failRetryable *bool
+		)
+		if err := tx.QueryRow(ctx, `
+			SELECT state, topic, partition_key, value_bytes, headers, attempt_total, lease_fence, failure_code, failure_retryable
+			FROM eventworks.publications
+			WHERE event_id = $1 AND job_id = $2
+			FOR UPDATE`,
+			eventIDStr, jobIDStr,
+		).Scan(&pubState, &topic, &partKey, &valBytes, &headersRaw, &attTotal, &curFence, &failCode, &failRetryable); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				noOpReason = "publication_row_not_found"
+				return nil
+			}
+			return err
+		}
+
+		// Already isolated as this exact corrupt artifact (e.g. concurrent worker or prior
+		// ambiguous commit succeeded): idempotently ensure the shared integrity gate is
+		// latched WITHOUT double-decrementing active_jobs or duplicating history.
+		if jobStatus == string(domain.JobStatePublishFailed) &&
+			pubState == string(domain.PublicationStateFailed) &&
+			failCode != nil && *failCode == "CORRUPT_PUBLICATION_ARTIFACT" &&
+			failRetryable != nil && !*failRetryable {
+			if _, err := tx.Exec(ctx, `
+				UPDATE eventworks.capacity
+				   SET integrity_blocked = TRUE,
+				       integrity_blocked_at = COALESCE(integrity_blocked_at, clock_timestamp()),
+				       integrity_checked_at = clock_timestamp(),
+				       updated_at = clock_timestamp()
+				 WHERE id = 1`,
+			); err != nil {
+				return err
+			}
+			txOutcome = corruptIsolationConfirmed
+			return nil
+		}
+
+		// Distinguish a no-op transaction (row left active publish state for a non-corrupt
+		// reason or was repaired before isolation ran) from confirmed artifact isolation:
+		// do NOT spuriously latch integrity_blocked or decrement active_jobs.
+		if pubState == string(domain.PublicationStateAcked) || pubState == string(domain.PublicationStateFailed) {
+			noOpReason = fmt.Sprintf("publication_already_%s", pubState)
+			return nil
+		}
+		if jobStatus != string(domain.JobStatePublishPending) && jobStatus != string(domain.JobStatePublishRetrying) {
+			noOpReason = fmt.Sprintf("job_status_%s_not_active_publish", jobStatus)
+			return nil
+		}
+		if _, err := buildValidatedPublicationRecord(eventIDStr, jobIDStr, topic, partKey, valBytes, headersRaw); err == nil {
+			noOpReason = "publication_artifact_no_longer_corrupt"
+			return nil
+		}
+
+		// Active corrupt artifact verified under locks: atomically latch the shared integrity
+		// gate, transition job/publication to CORRUPT_PUBLICATION_ARTIFACT, append history,
+		// and decrement active_jobs once while preserving immutable value_bytes untouched.
 		if _, err := tx.Exec(ctx, `
 			UPDATE eventworks.capacity
 			   SET integrity_blocked = TRUE,
@@ -408,52 +500,6 @@ func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventID
 			if err := s.hooks.AfterCorruptGateUpdateBeforeCommit(ctx); err != nil {
 				return err
 			}
-		}
-
-		// Global Lock #3: job row.
-		var jobStatus string
-		if err := tx.QueryRow(ctx, `SELECT status FROM eventworks.jobs WHERE id = $1 FOR UPDATE`, jobIDStr).Scan(&jobStatus); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			return err
-		}
-
-		// Global Lock #4: publication row.
-		var (
-			pubState   string
-			topic      string
-			partKey    []byte
-			valBytes   []byte
-			headersRaw []byte
-			attTotal   int
-			curFence   int64
-			failCode   *string
-		)
-		if err := tx.QueryRow(ctx, `
-			SELECT state, topic, partition_key, value_bytes, headers, attempt_total, lease_fence, failure_code
-			FROM eventworks.publications
-			WHERE event_id = $1 AND job_id = $2
-			FOR UPDATE`,
-			eventIDStr, jobIDStr,
-		).Scan(&pubState, &topic, &partKey, &valBytes, &headersRaw, &attTotal, &curFence, &failCode); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			return err
-		}
-
-		// Already terminalized (e.g. concurrent worker or prior ambiguous commit succeeded):
-		// NEVER double-decrement active_jobs or append duplicate history; gate update above is idempotent.
-		if pubState == string(domain.PublicationStateAcked) || pubState == string(domain.PublicationStateFailed) {
-			return nil
-		}
-		if jobStatus != string(domain.JobStatePublishPending) && jobStatus != string(domain.JobStatePublishRetrying) {
-			return nil
-		}
-		// Re-verify artifact is still corrupt before isolating.
-		if _, err := buildValidatedPublicationRecord(eventIDStr, jobIDStr, topic, partKey, valBytes, headersRaw); err == nil {
-			return nil
 		}
 
 		pubTag, err := tx.Exec(ctx, `
@@ -472,8 +518,7 @@ func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventID
 			return err
 		}
 		if pubTag.RowsAffected() != 1 {
-			// Guard against double transition / double decrement under any race.
-			return nil
+			return fmt.Errorf("corrupt publication %s unexpectedly left active state during isolation: %w", eventIDStr, application.ErrInvalidState)
 		}
 
 		jobTag, err := tx.Exec(ctx, `
@@ -511,6 +556,7 @@ func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventID
 				return err
 			}
 		}
+		txOutcome = corruptIsolationConfirmed
 		return nil
 	})
 	if err == nil && s.hooks != nil && s.hooks.AfterCorruptIsolationCommitAmbiguous != nil {
@@ -519,18 +565,26 @@ func (s *Store) isolateCorruptPublication(ctx context.Context, jobIDStr, eventID
 		}
 	}
 	if err == nil {
-		return corruptIsolationConfirmed, nil
+		if txOutcome == corruptIsolationConfirmed {
+			return corruptIsolationConfirmed, nil
+		}
+		return corruptIsolationNoOp, fmt.Errorf("corrupt publication isolation committed as no-op (%s); artifact isolation and shared integrity gate not confirmed", noOpReason)
 	}
 	if errors.Is(err, application.ErrAmbiguousCommit) {
-		return s.reconcileCorruptIsolation(ctx, jobIDStr, eventIDStr, err)
+		return s.reconcileCorruptIsolation(ctx, jobIDStr, eventIDStr)
 	}
 	return corruptIsolationRolledBack, err
 }
 
 // reconcileCorruptIsolation performs one bounded read after an ambiguous isolation
 // commit acknowledgement to determine whether the isolation & shared integrity gate
-// actually committed durably, rolled back, or remains genuinely ambiguous (F13).
-func (s *Store) reconcileCorruptIsolation(ctx context.Context, jobIDStr, eventIDStr string, origErr error) (corruptIsolationOutcome, error) {
+// actually committed durably, or remains genuinely ambiguous (F13/F13-A).
+//
+// F13-A Invariant: Observing PENDING, RETRYING, SENDING, or any other unisolated
+// state via an ordinary read after an uncertain commit does NOT authoritatively
+// prove rollback; the outcome remains corruptIsolationAmbiguous wrapping
+// application.ErrAmbiguousCommit.
+func (s *Store) reconcileCorruptIsolation(ctx context.Context, jobIDStr, eventIDStr string) (corruptIsolationOutcome, error) {
 	if s.hooks != nil && s.hooks.BeforeCorruptIsolationReconcile != nil {
 		if err := s.hooks.BeforeCorruptIsolationReconcile(ctx); err != nil {
 			return corruptIsolationAmbiguous, fmt.Errorf("%w (reconciliation failed: %v)", application.ErrAmbiguousCommit, err)
@@ -564,12 +618,10 @@ func (s *Store) reconcileCorruptIsolation(ctx context.Context, jobIDStr, eventID
 		failRetryable != nil && !*failRetryable {
 		return corruptIsolationConfirmed, nil
 	}
-	if pubState == string(domain.PublicationStatePending) ||
-		pubState == string(domain.PublicationStateRetrying) ||
-		pubState == string(domain.PublicationStateSending) {
-		return corruptIsolationRolledBack, fmt.Errorf("isolation did not commit (publication remains %s, integrity_blocked=%t): %w", pubState, integrityBlocked, origErr)
-	}
-	return corruptIsolationAmbiguous, fmt.Errorf("%w (unexpected post-ambiguity state job=%s pub=%s integrity_blocked=%t)", application.ErrAmbiguousCommit, jobStatus, pubState, integrityBlocked)
+	return corruptIsolationAmbiguous, fmt.Errorf(
+		"%w (post-ambiguity read observed unresolved state job=%s pub=%s integrity_blocked=%t; rollback not authoritatively established)",
+		application.ErrAmbiguousCommit, jobStatus, pubState, integrityBlocked,
+	)
 }
 
 // RenewPublicationLease executes fenced T6 publication renewal locking jobs then

@@ -295,6 +295,15 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		ClaimEligibility: application.PublicationClaimEligibility{
 			AllowedTopics: bcfg.Kafka.AllowedTopics,
 		},
+		OnClaimError: func(err error, committedClaims int) {
+			if logger != nil {
+				logger.Warn("publication relay claim error",
+					"error", err.Error(),
+					"committed_claims_dispatched", committedClaims,
+					"ambiguous_commit", errors.Is(err, application.ErrAmbiguousCommit),
+				)
+			}
+		},
 	}, pgStore, publisher)
 	if err != nil {
 		return fmt.Errorf("build publication relay pool: %w", err)

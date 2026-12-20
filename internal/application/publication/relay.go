@@ -12,7 +12,11 @@ import (
 	"github.com/PenHsuanWang/event-works/internal/application"
 )
 
-const defaultPostACKCommitTimeout = 2 * time.Second
+const (
+	defaultPostACKCommitTimeout     = 2 * time.Second
+	defaultClaimErrorReportInterval = 1 * time.Second
+	maxSanitizedClaimErrorLen       = 256
+)
 
 // RelayPoolConfig defines bounded concurrency, lease renewal, reaper, retry,
 // and post-ACK commit timeout parameters for the publication relay pool.
@@ -32,6 +36,13 @@ type RelayPoolConfig struct {
 	RequireScopedClaims bool
 	ClaimEligibility    application.PublicationClaimEligibility
 	RandUnit            func() float64
+	// OnClaimError optionally receives bounded, sanitized background claim/isolation
+	// errors observed by RunWithDrain while still dispatching all committed healthy claims
+	// (F13-B). Leave nil when background reporting is not attached.
+	OnClaimError func(err error, committedClaims int)
+	// ClaimErrorReportInterval bounds repeated OnClaimError invocations in RunWithDrain
+	// to prevent log storms or unbounded volume (defaults to 1s when 0).
+	ClaimErrorReportInterval time.Duration
 }
 
 // Validate enforces bounded concurrency and cross-field timing safety invariants.
@@ -66,6 +77,9 @@ func (c RelayPoolConfig) Validate() error {
 	if c.CommitTimeout < 0 || (c.CommitTimeout > 0 && c.CommitTimeout < 50*time.Millisecond) {
 		return fmt.Errorf("CommitTimeout must be 0 or >= 50ms: %w", application.ErrInvalidConfig)
 	}
+	if c.ClaimErrorReportInterval < 0 {
+		return fmt.Errorf("ClaimErrorReportInterval must be >= 0: %w", application.ErrInvalidConfig)
+	}
 	if c.RequireScopedClaims {
 		if c.ClaimEligibility.AllowUnscopedForTest {
 			return fmt.Errorf("RequireScopedClaims cannot use AllowUnscopedForTest: %w", application.ErrInvalidConfig)
@@ -80,15 +94,17 @@ func (c RelayPoolConfig) Validate() error {
 // RelayPool runs a fixed-slot bounded outbox publication relay loop and optional
 // bounded publication reaper backed strictly by consumer-owned application ports.
 type RelayPool struct {
-	cfg           RelayPoolConfig
-	store         application.PublicationStore
-	scopedStore   application.ScopedPublicationClaimer
-	eligibility   application.PublicationClaimEligibility
-	useScoped     bool
-	publisher     application.EventPublisher
-	commitTimeout time.Duration
-	randUnit      func() float64
-	slots         chan struct{}
+	cfg                      RelayPoolConfig
+	store                    application.PublicationStore
+	scopedStore              application.ScopedPublicationClaimer
+	eligibility              application.PublicationClaimEligibility
+	useScoped                bool
+	publisher                application.EventPublisher
+	commitTimeout            time.Duration
+	randUnit                 func() float64
+	onClaimError             func(err error, committedClaims int)
+	claimErrorReportInterval time.Duration
+	slots                    chan struct{}
 }
 
 // NewRelayPool validates configuration and dependencies and returns a RelayPool.
@@ -121,16 +137,22 @@ func NewRelayPool(
 	if randUnit == nil {
 		randUnit = cryptoRandUnit
 	}
+	claimErrInterval := cfg.ClaimErrorReportInterval
+	if claimErrInterval == 0 {
+		claimErrInterval = defaultClaimErrorReportInterval
+	}
 	return &RelayPool{
-		cfg:           cfg,
-		store:         store,
-		scopedStore:   scopedStore,
-		eligibility:   cfg.ClaimEligibility,
-		useScoped:     useScoped,
-		publisher:     publisher,
-		commitTimeout: commitTimeout,
-		randUnit:      randUnit,
-		slots:         make(chan struct{}, cfg.RelaySlots),
+		cfg:                      cfg,
+		store:                    store,
+		scopedStore:              scopedStore,
+		eligibility:              cfg.ClaimEligibility,
+		useScoped:                useScoped,
+		publisher:                publisher,
+		commitTimeout:            commitTimeout,
+		randUnit:                 randUnit,
+		onClaimError:             cfg.OnClaimError,
+		claimErrorReportInterval: claimErrInterval,
+		slots:                    make(chan struct{}, cfg.RelaySlots),
 	}, nil
 }
 
@@ -181,6 +203,30 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 	pollTicker := time.NewTicker(r.cfg.PollInterval)
 	defer pollTicker.Stop()
 
+	var (
+		lastClaimErrReport time.Time
+		suppressedErrors   uint64
+	)
+	reportClaimError := func(err error, committedClaims int) {
+		if err == nil || r.onClaimError == nil {
+			return
+		}
+		// Expected stop-claim cancellation with no committed claims is normal shutdown.
+		if claimCtx.Err() != nil && committedClaims == 0 &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return
+		}
+		now := time.Now()
+		if !lastClaimErrReport.IsZero() && now.Sub(lastClaimErrReport) < r.claimErrorReportInterval {
+			suppressedErrors++
+			return
+		}
+		suppressed := suppressedErrors
+		suppressedErrors = 0
+		lastClaimErrReport = now
+		r.onClaimError(sanitizeClaimError(err, suppressed), committedClaims)
+	}
+
 	claimAndDispatch := func() {
 		if claimCtx.Err() != nil {
 			return
@@ -190,12 +236,10 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 			return
 		}
 		batch := min(free, r.cfg.ClaimBatchSize)
-		claims, _ := r.claimBatch(claimCtx, batch)
-		// F13: Always dispatch any already-committed healthy claims even if a sibling
-		// corrupt record's isolation returned an error, so committed leases are never stranded.
-		if len(claims) == 0 {
-			return
-		}
+		claims, claimErr := r.claimBatch(claimCtx, batch)
+		// F13/F13-B: Always dispatch any already-committed healthy claims even if a sibling
+		// corrupt record's isolation returned an error, then report the sanitized claim error
+		// through the bounded background reporting boundary.
 		for _, claim := range claims {
 			r.slots <- struct{}{}
 			wg.Add(1)
@@ -207,6 +251,9 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 				}()
 				_ = r.ProcessClaim(workCtx, c)
 			}()
+		}
+		if claimErr != nil {
+			reportClaimError(claimErr, len(claims))
 		}
 	}
 
@@ -403,4 +450,81 @@ func (r *RelayPool) recordFailure(
 		Reason:      reason,
 	})
 	return err
+}
+
+type sanitizedClaimError struct {
+	sentinels []error
+	msg       string
+}
+
+func (e *sanitizedClaimError) Error() string { return e.msg }
+
+func (e *sanitizedClaimError) Unwrap() []error { return e.sentinels }
+
+var knownClaimSentinels = []error{
+	application.ErrAmbiguousCommit,
+	application.ErrInvalidState,
+	application.ErrDependencyUnavailable,
+	application.ErrCapacityDrift,
+	application.ErrStaleLease,
+	context.DeadlineExceeded,
+	context.Canceled,
+}
+
+func sanitizeClaimError(err error, suppressed uint64) error {
+	var matched []error
+	for _, s := range knownClaimSentinels {
+		if errors.Is(err, s) {
+			matched = append(matched, s)
+		}
+	}
+
+	raw := err.Error()
+	var b strings.Builder
+	b.Grow(min(len(raw), maxSanitizedClaimErrorLen))
+	lastSpace := false
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if r == ' ' {
+			if lastSpace || b.Len() == 0 {
+				continue
+			}
+			lastSpace = true
+		} else {
+			lastSpace = false
+		}
+		if b.Len() >= maxSanitizedClaimErrorLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	msg := strings.TrimSpace(b.String())
+	if msg == "" {
+		msg = "publication claim error"
+	}
+
+	suffix := ""
+	if suppressed > 0 {
+		suffix = fmt.Sprintf(" (suppressed=%d)", suppressed)
+	}
+	maxMsg := maxSanitizedClaimErrorLen - len(suffix)
+	if len(raw) > maxMsg || len(msg) > maxMsg {
+		if maxMsg > 3 {
+			if len(msg) > maxMsg-3 {
+				msg = strings.TrimSpace(msg[:maxMsg-3]) + "..."
+			}
+		} else if maxMsg > 0 && len(msg) > maxMsg {
+			msg = msg[:maxMsg]
+		}
+	}
+	return &sanitizedClaimError{
+		sentinels: matched,
+		msg:       msg + suffix,
+	}
 }

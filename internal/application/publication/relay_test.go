@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -623,11 +624,15 @@ func TestF13RelayPoolDispatchesCommittedClaimsWhenIsolationFails(t *testing.T) {
 		}
 	})
 
-	t.Run("run_with_drain_dispatches_healthy_claim_despite_isolation_error", func(t *testing.T) {
+	t.Run("run_with_drain_dispatches_healthy_claim_and_reports_bounded_sanitized_error", func(t *testing.T) {
 		c1 := mustClaim(t)
+		longMultilineErr := errors.Join(
+			errors.New("corrupt sibling isolation ambiguous\nline2\r\t"+string(make([]byte, 400))),
+			application.ErrAmbiguousCommit,
+		)
 		store := &fakePubStore{
 			claimsQueue: [][]application.PublicationClaim{{c1}},
-			claimErr:    isoErr,
+			claimErr:    longMultilineErr,
 		}
 		published := make(chan struct{})
 		pub := &fakePublisher{
@@ -636,7 +641,33 @@ func TestF13RelayPoolDispatchesCommittedClaimsWhenIsolationFails(t *testing.T) {
 				return application.PublishReceipt{Topic: rec.Topic(), Partition: 0, Offset: 1, AckedAt: time.Now().UTC()}, nil
 			},
 		}
-		pool, err := publication.NewRelayPool(baseRelayCfg(), store, pub)
+
+		var (
+			repMu   sync.Mutex
+			reports []struct {
+				err       error
+				committed int
+			}
+			firstReported = make(chan struct{}, 1)
+		)
+		cfg := baseRelayCfg()
+		cfg.PollInterval = 15 * time.Millisecond
+		// Large interval proves repeated poll errors are bounded/suppressed to 1 report during the run.
+		cfg.ClaimErrorReportInterval = 10 * time.Second
+		cfg.OnClaimError = func(err error, committedClaims int) {
+			repMu.Lock()
+			reports = append(reports, struct {
+				err       error
+				committed int
+			}{err: err, committed: committedClaims})
+			repMu.Unlock()
+			select {
+			case firstReported <- struct{}{}:
+			default:
+			}
+		}
+
+		pool, err := publication.NewRelayPool(cfg, store, pub)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -652,12 +683,99 @@ func TestF13RelayPoolDispatchesCommittedClaimsWhenIsolationFails(t *testing.T) {
 			stopClaims()
 			t.Fatal("RunWithDrain dropped committed healthy claim when claimBatch returned isolation error")
 		}
+		select {
+		case <-firstReported:
+		case <-time.After(2 * time.Second):
+			stopClaims()
+			t.Fatal("RunWithDrain did not surface background claim/isolation error via OnClaimError")
+		}
+
+		// Let several additional error polls occur to verify bounded rate-limiting (no log storm).
+		time.Sleep(80 * time.Millisecond)
 		stopClaims()
 		if err := <-done; err != nil {
 			t.Fatalf("RunWithDrain failed: %v", err)
 		}
 		if store.commitCount() != 1 {
 			t.Fatalf("healthy claim commit count = %d, want 1", store.commitCount())
+		}
+
+		repMu.Lock()
+		defer repMu.Unlock()
+		if len(reports) != 1 {
+			t.Fatalf("expected strictly 1 bounded error report within 10s interval, got %d", len(reports))
+		}
+		rep := reports[0]
+		if rep.committed != 1 {
+			t.Fatalf("reported committedClaims = %d, want 1", rep.committed)
+		}
+		if !errors.Is(rep.err, application.ErrAmbiguousCommit) {
+			t.Fatalf("reported error lost ErrAmbiguousCommit sentinel: %v", rep.err)
+		}
+		if msg := rep.err.Error(); len(msg) > 256 || len(msg) == 0 {
+			t.Fatalf("reported error length = %d, want 1..256: %q", len(msg), msg)
+		}
+		for _, ch := range rep.err.Error() {
+			if ch < 0x20 || ch == 0x7f {
+				t.Fatalf("reported error contains unsanitized control character %q in %q", ch, rep.err.Error())
+			}
+		}
+	})
+
+	t.Run("run_with_drain_resumes_reporting_with_suppressed_count_after_interval", func(t *testing.T) {
+		store := &fakePubStore{
+			claimErr: fmt.Errorf("isolation rolled back: %w", application.ErrDependencyUnavailable),
+		}
+		pub := &fakePublisher{}
+
+		var (
+			repMu   sync.Mutex
+			reports []error
+			second  = make(chan struct{}, 1)
+		)
+		cfg := baseRelayCfg()
+		cfg.PollInterval = 12 * time.Millisecond
+		cfg.ClaimErrorReportInterval = 40 * time.Millisecond
+		cfg.OnClaimError = func(err error, _ int) {
+			repMu.Lock()
+			reports = append(reports, err)
+			n := len(reports)
+			repMu.Unlock()
+			if n >= 2 {
+				select {
+				case second <- struct{}{}:
+				default:
+				}
+			}
+		}
+		pool, err := publication.NewRelayPool(cfg, store, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimCtx, stopClaims := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- pool.RunWithDrain(claimCtx, claimCtx) }()
+
+		select {
+		case <-second:
+		case <-time.After(2 * time.Second):
+			stopClaims()
+			t.Fatal("expected second bounded error report after ClaimErrorReportInterval elapsed")
+		}
+		stopClaims()
+		if err := <-done; err != nil {
+			t.Fatalf("RunWithDrain failed: %v", err)
+		}
+		repMu.Lock()
+		defer repMu.Unlock()
+		if len(reports) < 2 {
+			t.Fatalf("reports = %d, want >= 2", len(reports))
+		}
+		if !errors.Is(reports[1], application.ErrDependencyUnavailable) {
+			t.Fatalf("second report lost ErrDependencyUnavailable: %v", reports[1])
+		}
+		if len(reports[1].Error()) > 256 {
+			t.Fatalf("second report exceeded 256 bytes: %d", len(reports[1].Error()))
 		}
 	})
 }
