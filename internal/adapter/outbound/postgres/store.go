@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	// CurrentSchemaVersion is the expected eventworks.schema_migrations version for EW-PR05 (Decision R).
-	CurrentSchemaVersion = 4
+	// CurrentSchemaVersion is the expected eventworks.schema_migrations version for EW-PR06 (Migration 0005).
+	CurrentSchemaVersion = 5
 
 	maxTxRetries = 3
 )
@@ -113,24 +113,26 @@ func (c Config) Validate() error {
 // inside T1 and T4 transactions to prove atomicity and commit-ambiguity handling.
 // Leave nil in normal operation.
 type FaultHooks struct {
-	BeforeT4ResultInsert                  func(ctx context.Context) error
-	AfterT4ResultInsert                   func(ctx context.Context) error
-	AfterT4OutboxInsert                   func(ctx context.Context) error
-	AfterT4JobUpdate                      func(ctx context.Context) error
-	AfterT4HistoryAndCapacityBeforeCommit func(ctx context.Context) error
-	AfterT4CommitAmbiguous                func(ctx context.Context) error
-	AfterT1BeforeCommit                   func(ctx context.Context) error
-	AfterT1CommitAmbiguous                func(ctx context.Context) error
-	BeforeT7ReceiptUpdate                 func(ctx context.Context) error
-	AfterT7ReceiptUpdate                  func(ctx context.Context) error
-	AfterT7JobComplete                    func(ctx context.Context) error
-	AfterT7HistoryInsert                  func(ctx context.Context) error
-	AfterT7CapacityUpdateBeforeCommit     func(ctx context.Context) error
-	AfterT7CommitAmbiguous                func(ctx context.Context) error
-	BeforeCorruptIsolation                func(ctx context.Context) error
-	AfterCorruptGateUpdateBeforeCommit    func(ctx context.Context) error
-	AfterCorruptIsolationCommitAmbiguous  func(ctx context.Context) error
-	BeforeCorruptIsolationReconcile       func(ctx context.Context) error
+	BeforeT4ResultInsert                   func(ctx context.Context) error
+	AfterT4ResultInsert                    func(ctx context.Context) error
+	AfterT4OutboxInsert                    func(ctx context.Context) error
+	AfterT4JobUpdate                       func(ctx context.Context) error
+	AfterT4HistoryAndCapacityBeforeCommit  func(ctx context.Context) error
+	AfterT4CommitAmbiguous                 func(ctx context.Context) error
+	AfterT1BeforeCommit                    func(ctx context.Context) error
+	AfterT1CommitAmbiguous                 func(ctx context.Context) error
+	BeforeT7ReceiptUpdate                  func(ctx context.Context) error
+	AfterT7ReceiptUpdate                   func(ctx context.Context) error
+	AfterT7JobComplete                     func(ctx context.Context) error
+	AfterT7HistoryInsert                   func(ctx context.Context) error
+	AfterT7CapacityUpdateBeforeCommit      func(ctx context.Context) error
+	AfterT7CommitAmbiguous                 func(ctx context.Context) error
+	BeforeCorruptIsolation                 func(ctx context.Context) error
+	AfterCorruptGateUpdateBeforeCommit     func(ctx context.Context) error
+	AfterCorruptIsolationCommitAmbiguous   func(ctx context.Context) error
+	BeforeCorruptIsolationReconcile        func(ctx context.Context) error
+	AfterRequeueProcessingCommitAmbiguous  func(ctx context.Context) error
+	AfterRequeuePublicationCommitAmbiguous func(ctx context.Context) error
 }
 
 // Store implements EventWorks PostgreSQL persistence ports with bounded pools,
@@ -215,6 +217,29 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 // SetFaultHooks installs optional test-only fault injection hooks.
 func (s *Store) SetFaultHooks(hooks *FaultHooks) {
 	s.hooks = hooks
+}
+
+// PoolStats exposes bounded connection pool counters for Prometheus scraping
+// without leaking concrete pgxpool types outside the postgres adapter.
+type PoolStats struct {
+	AcquiredConns int32
+	IdleConns     int32
+	TotalConns    int32
+	MaxConns      int32
+}
+
+// Stats returns a snapshot of bounded pgxpool connection metrics.
+func (s *Store) Stats() PoolStats {
+	if s == nil || s.pool == nil {
+		return PoolStats{}
+	}
+	st := s.pool.Stat()
+	return PoolStats{
+		AcquiredConns: st.AcquiredConns(),
+		IdleConns:     st.IdleConns(),
+		TotalConns:    st.TotalConns(),
+		MaxConns:      st.MaxConns(),
+	}
 }
 
 // Close releases all underlying PostgreSQL pool connections cleanly.
@@ -349,7 +374,13 @@ func mapPgError(err error) error {
 		errors.Is(err, application.ErrStaleLease) ||
 		errors.Is(err, application.ErrAmbiguousCommit) ||
 		errors.Is(err, application.ErrCapacityDrift) ||
-		errors.Is(err, application.ErrDependencyUnavailable) {
+		errors.Is(err, application.ErrDependencyUnavailable) ||
+		errors.Is(err, application.ErrStaleGeneration) ||
+		errors.Is(err, application.ErrPayloadPurged) ||
+		errors.Is(err, application.ErrResultNotReady) ||
+		errors.Is(err, application.ErrArtifactCorrupt) ||
+		errors.Is(err, application.ErrInvalidCursor) ||
+		errors.Is(err, application.ErrInvalidQuery) {
 		return err
 	}
 	if errors.Is(err, context.Canceled) {

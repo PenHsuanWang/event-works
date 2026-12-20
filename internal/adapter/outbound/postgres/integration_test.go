@@ -289,18 +289,23 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read 0004_config_set_fencing.sql: %v", err)
 	}
+	m5Raw, err := migrations.FS.ReadFile("0005_operations_query_support.sql")
+	if err != nil {
+		t.Fatalf("read 0005_operations_query_support.sql: %v", err)
+	}
 	badFS := fstest.MapFS{
-		"0001_initial.sql":                 &fstest.MapFile{Data: m1Raw},
-		"0002_capacity_integrity_gate.sql": &fstest.MapFile{Data: m2Raw},
-		"0003_publication_runtime.sql":     &fstest.MapFile{Data: m3Raw},
-		"0004_config_set_fencing.sql":      &fstest.MapFile{Data: m4Raw},
-		"0005_bad.sql": &fstest.MapFile{Data: []byte(`
+		"0001_initial.sql":                  &fstest.MapFile{Data: m1Raw},
+		"0002_capacity_integrity_gate.sql":  &fstest.MapFile{Data: m2Raw},
+		"0003_publication_runtime.sql":      &fstest.MapFile{Data: m3Raw},
+		"0004_config_set_fencing.sql":       &fstest.MapFile{Data: m4Raw},
+		"0005_operations_query_support.sql": &fstest.MapFile{Data: m5Raw},
+		"0006_bad.sql": &fstest.MapFile{Data: []byte(`
 			CREATE TABLE eventworks.should_rollback (id INT PRIMARY KEY);
 			SELECT 1 / 0;
 		`)},
 	}
 	if _, err := postgres.Migrate(ctx, migPool, badFS); err == nil {
-		t.Fatal("expected failing migration 0005_bad.sql to fail")
+		t.Fatal("expected failing migration 0006_bad.sql to fail")
 	}
 	var rolledBackTableExists bool
 	if err := migPool.QueryRow(ctx, `SELECT to_regclass('eventworks.should_rollback') IS NOT NULL`).Scan(&rolledBackTableExists); err != nil {
@@ -402,17 +407,32 @@ func TestPostgresQ04EMigrationsAndLeastPrivilegeRoles(t *testing.T) {
 		var sum3Before string
 		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=3`).Scan(&sum3Before)
 
-		// Step B: Upgrade populated v3 -> v4 with full canonical migrations.FS!
-		v4, err := postgres.Migrate(ctx, migPool, migrations.FS)
-		if err != nil || v4 != postgres.CurrentSchemaVersion {
-			t.Fatalf("upgrade 3->4 Migrate = (%d, %v), want (%d, nil)", v4, err, postgres.CurrentSchemaVersion)
+		// Step B: Upgrade cleanly from v3 -> v4 first and capture v4 checksum!
+		v4OnlyFS := fstest.MapFS{
+			"0001_initial.sql":                 &fstest.MapFile{Data: m1Raw},
+			"0002_capacity_integrity_gate.sql": &fstest.MapFile{Data: m2Raw},
+			"0003_publication_runtime.sql":     &fstest.MapFile{Data: m3Raw},
+			"0004_config_set_fencing.sql":      &fstest.MapFile{Data: m4Raw},
 		}
-		var sum1After, sum2After, sum3After string
+		v4, err := postgres.Migrate(ctx, migPool, v4OnlyFS)
+		if err != nil || v4 != 4 {
+			t.Fatalf("upgrade 3->4 Migrate = (%d, %v), want (4, nil)", v4, err)
+		}
+		var sum4Before string
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=4`).Scan(&sum4Before)
+
+		// Step C: Upgrade populated v4 -> v5 with full canonical migrations.FS!
+		v5, err := postgres.Migrate(ctx, migPool, migrations.FS)
+		if err != nil || v5 != postgres.CurrentSchemaVersion {
+			t.Fatalf("upgrade 4->5 Migrate = (%d, %v), want (%d, nil)", v5, err, postgres.CurrentSchemaVersion)
+		}
+		var sum1After, sum2After, sum3After, sum4After string
 		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=1`).Scan(&sum1After)
 		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=2`).Scan(&sum2After)
 		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=3`).Scan(&sum3After)
-		if sum1Before != sum1After || sum2Before != sum2After || sum3Before != sum3After {
-			t.Fatalf("upgrade mutated historical migration checksums (0001-0003)")
+		_ = migPool.QueryRow(ctx, `SELECT checksum FROM eventworks.schema_migrations WHERE version=4`).Scan(&sum4After)
+		if sum1Before != sum1After || sum2Before != sum2After || sum3Before != sum3After || sum4Before != sum4After {
+			t.Fatalf("upgrade mutated historical migration checksums (0001-0004)")
 		}
 
 		// Verify existing populated rows untouched AND config_activation_state initialized at gen=0!

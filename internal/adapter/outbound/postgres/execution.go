@@ -83,7 +83,7 @@ func (s *Store) ClaimJobsScoped(
 				SELECT
 					j.id, j.principal_issuer, j.principal_subject,
 					j.pipeline_id, j.pipeline_revision,
-					j.input_bytes, j.metadata, j.correlation_id,
+					j.input_bytes, j.metadata, j.correlation_id, j.traceparent,
 					j.status,
 					j.process_attempt_total, j.process_generation, j.process_generation_attempt,
 					j.max_attempts, j.processing_deadline, j.lease_until,
@@ -117,7 +117,7 @@ func (s *Store) ClaimJobsScoped(
 				SELECT
 					j.id, j.principal_issuer, j.principal_subject,
 					j.pipeline_id, j.pipeline_revision,
-					j.input_bytes, j.metadata, j.correlation_id,
+					j.input_bytes, j.metadata, j.correlation_id, j.traceparent,
 					j.status,
 					j.process_attempt_total, j.process_generation, j.process_generation_attempt,
 					j.max_attempts, j.processing_deadline, j.lease_until,
@@ -155,6 +155,7 @@ func (s *Store) ClaimJobsScoped(
 			inputBytes   []byte
 			metaJSON     []byte
 			corrID       string
+			traceParent  *string
 			prevStatus   string
 			gen          int
 			maxAtt       int
@@ -169,7 +170,7 @@ func (s *Store) ClaimJobsScoped(
 			if err := rows.Scan(
 				&r.id, &r.issuer, &r.subject,
 				&r.pipeID, &r.rev,
-				&r.inputBytes, &r.metaJSON, &r.corrID,
+				&r.inputBytes, &r.metaJSON, &r.corrID, &r.traceParent,
 				&r.prevStatus,
 				new(int), &r.gen, new(int),
 				&r.maxAtt, &r.deadline, &r.prevLeaseEnd,
@@ -275,6 +276,13 @@ func (s *Store) ClaimJobsScoped(
 				_ = json.Unmarshal(cand.metaJSON, &meta)
 			}
 
+			var tp application.TraceParent
+			if cand.traceParent != nil && *cand.traceParent != "" {
+				if parsed, tpErr := application.ParseTraceParent(*cand.traceParent); tpErr == nil {
+					tp = parsed
+				}
+			}
+
 			claims = append(claims, application.JobClaim{
 				JobID:                     jobID,
 				Owner:                     ownerKey,
@@ -283,6 +291,7 @@ func (s *Store) ClaimJobsScoped(
 				Payload:                   json.RawMessage(bytes.Clone(cand.inputBytes)),
 				Metadata:                  meta,
 				CorrelationID:             corrID,
+				TraceParent:               tp,
 				AttemptTotal:              attTotal,
 				Generation:                cand.gen,
 				GenerationAttempt:         genAtt,
@@ -1094,19 +1103,20 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 			status    string
 			corrStr   string
 			attTotal  int
+			curGen    int
 			fence     int64
 			retryable *bool
 			createdAt time.Time
 		)
 		err := tx.QueryRow(ctx, `
 			SELECT principal_issuer, principal_subject, pipeline_id, pipeline_revision,
-			       status, correlation_id, process_attempt_total, lease_fence,
+			       status, correlation_id, process_attempt_total, process_generation, lease_fence,
 			       failure_retryable, created_at
 			FROM eventworks.jobs
 			WHERE id = $1
 			FOR UPDATE`,
 			req.JobID.String(),
-		).Scan(&issuer, &subject, &pipeStr, &revStr, &status, &corrStr, &attTotal, &fence, &retryable, &createdAt)
+		).Scan(&issuer, &subject, &pipeStr, &revStr, &status, &corrStr, &attTotal, &curGen, &fence, &retryable, &createdAt)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return application.ErrNotFound
@@ -1117,6 +1127,14 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 		if status != string(domain.JobStateProcessingFailed) || retryable == nil || !*retryable {
 			return application.ErrInvalidState
 		}
+		if curGen >= application.MaxRetryGeneration {
+			return fmt.Errorf("processing generation ceiling reached: %w", application.ErrInvalidState)
+		}
+		if req.ExpectedGeneration > 0 && curGen != req.ExpectedGeneration {
+			return fmt.Errorf("expected processing generation %d does not match current generation %d: %w",
+				req.ExpectedGeneration, curGen, application.ErrStaleGeneration)
+		}
+		newGen := curGen + 1
 
 		// Verify no result or publication already exists.
 		var hasArtifacts bool
@@ -1155,7 +1173,7 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 		if err := tx.QueryRow(ctx, `
 			UPDATE eventworks.jobs
 			   SET status = 'PROCESS_RETRYING',
-			       process_generation = process_generation + 1,
+			       process_generation = $4,
 			       process_generation_attempt = 0,
 			       processing_deadline = clock_timestamp() + make_interval(secs => $2),
 			       next_at = clock_timestamp(),
@@ -1165,7 +1183,7 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 			       updated_at = clock_timestamp()
 			 WHERE id = $1
 			 RETURNING updated_at`,
-			req.JobID.String(), req.NewDeadline.Seconds(), req.ReservedBytes,
+			req.JobID.String(), req.NewDeadline.Seconds(), req.ReservedBytes, newGen,
 		).Scan(&updatedAt); err != nil {
 			return err
 		}
@@ -1181,11 +1199,19 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 			return err
 		}
 
+		var auditIDVal *string
+		if req.AuditID != "" {
+			if err := req.AuditID.Validate(); err != nil {
+				return err
+			}
+			a := req.AuditID.String()
+			auditIDVal = &a
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO eventworks.job_history (
-				job_id, transition, actor_issuer, actor_subject, reason, attempt, fence
-			) VALUES ($1, 'PROCESS_RETRYING', $2, $3, $4, $5, $6)`,
-			req.JobID.String(), req.Actor.Issuer(), req.Actor.Subject(), reason, attTotal, fence,
+				job_id, transition, actor_issuer, actor_subject, reason, audit_id, generation, attempt, fence
+			) VALUES ($1, 'PROCESS_RETRYING', $2, $3, $4, $5, $6, $7, $8)`,
+			req.JobID.String(), req.Actor.Issuer(), req.Actor.Subject(), reason, auditIDVal, newGen, attTotal, fence,
 		); err != nil {
 			return err
 		}
@@ -1198,9 +1224,15 @@ func (s *Store) RequeueProcessing(ctx context.Context, req application.Processin
 		if err != nil {
 			return err
 		}
+		snap.ProcessingGeneration = newGen
 		out = snap
 		return nil
 	})
+	if err == nil && s.hooks != nil && s.hooks.AfterRequeueProcessingCommitAmbiguous != nil {
+		if hookErr := s.hooks.AfterRequeueProcessingCommitAmbiguous(ctx); hookErr != nil {
+			return application.JobSnapshot{}, fmt.Errorf("simulated T9 processing requeue commit ambiguity: %w", application.ErrAmbiguousCommit)
+		}
+	}
 	if err != nil {
 		return application.JobSnapshot{}, err
 	}

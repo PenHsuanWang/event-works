@@ -98,7 +98,7 @@ func (s *Store) ClaimPublicationsScoped(
 		)
 		if scoped {
 			rows, err = tx.Query(ctx, `
-				SELECT j.id, j.status, p.event_id
+				SELECT j.id, j.status, j.pipeline_id, j.created_at, p.event_id
 				FROM eventworks.jobs j
 				JOIN eventworks.publications p ON p.job_id = j.id
 				WHERE p.topic = ANY($2::text[])
@@ -119,7 +119,7 @@ func (s *Store) ClaimPublicationsScoped(
 			)
 		} else {
 			rows, err = tx.Query(ctx, `
-				SELECT j.id, j.status, p.event_id
+				SELECT j.id, j.status, j.pipeline_id, j.created_at, p.event_id
 				FROM eventworks.jobs j
 				JOIN eventworks.publications p ON p.job_id = j.id
 				WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')
@@ -142,14 +142,16 @@ func (s *Store) ClaimPublicationsScoped(
 			return err
 		}
 		type candPair struct {
-			jobID     string
-			jobStatus string
-			eventID   string
+			jobID        string
+			jobStatus    string
+			pipelineID   string
+			jobCreatedAt time.Time
+			eventID      string
 		}
 		var cands []candPair
 		for rows.Next() {
 			var c candPair
-			if err := rows.Scan(&c.jobID, &c.jobStatus, &c.eventID); err != nil {
+			if err := rows.Scan(&c.jobID, &c.jobStatus, &c.pipelineID, &c.jobCreatedAt, &c.eventID); err != nil {
 				rows.Close()
 				return err
 			}
@@ -266,8 +268,11 @@ func (s *Store) ClaimPublicationsScoped(
 				return err
 			}
 
+			pipeID, _ := domain.ParsePipelineID(cand.pipelineID)
 			claims = append(claims, application.PublicationClaim{
 				Record:                    rec,
+				Pipeline:                  pipeID,
+				JobCreatedAt:              cand.jobCreatedAt.UTC(),
 				AttemptTotal:              attTotal,
 				Generation:                gen,
 				GenerationAttempt:         newGenAt,
@@ -1496,23 +1501,27 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 			headersRaw []byte
 			pubState   string
 			pubAtt     int
+			pubGen     int
 			pubFence   int64
 			retryable  *bool
 			ackAt      *time.Time
 		)
 		err = tx.QueryRow(ctx, `
 			SELECT event_id, topic, partition_key, value_bytes, headers,
-			       state, attempt_total, lease_fence, failure_retryable, ack_at
+			       state, attempt_total, generation, lease_fence, failure_retryable, ack_at
 			FROM eventworks.publications
 			WHERE job_id = $1
 			FOR UPDATE`,
 			req.JobID.String(),
-		).Scan(&eventID, &topic, &partKey, &valBytes, &headersRaw, &pubState, &pubAtt, &pubFence, &retryable, &ackAt)
+		).Scan(&eventID, &topic, &partKey, &valBytes, &headersRaw, &pubState, &pubAtt, &pubGen, &pubFence, &retryable, &ackAt)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return application.ErrInvalidState
 			}
 			return err
+		}
+		if req.EventID != "" && eventID != req.EventID.String() {
+			return application.ErrNotFound
 		}
 
 		if jobStatus != string(domain.JobStatePublishFailed) ||
@@ -1521,6 +1530,14 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 			ackAt != nil {
 			return application.ErrInvalidState
 		}
+		if pubGen >= application.MaxRetryGeneration {
+			return fmt.Errorf("publication generation ceiling reached: %w", application.ErrInvalidState)
+		}
+		if req.ExpectedGeneration > 0 && pubGen != req.ExpectedGeneration {
+			return fmt.Errorf("expected publication generation %d does not match current generation %d: %w",
+				req.ExpectedGeneration, pubGen, application.ErrStaleGeneration)
+		}
+		newGen := pubGen + 1
 
 		// F05: Reject T9 requeue if the persisted publication artifact or envelope identity is malformed.
 		evIDParsed, err := domain.ParseEventID(eventID)
@@ -1556,7 +1573,7 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 		if _, err := tx.Exec(ctx, `
 			UPDATE eventworks.publications
 			   SET state = 'RETRYING',
-			       generation = generation + 1,
+			       generation = $4,
 			       generation_attempt = 0,
 			       deadline = clock_timestamp() + make_interval(secs => $2),
 			       next_at = clock_timestamp(),
@@ -1564,7 +1581,7 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 			       failure_retryable = NULL,
 			       updated_at = clock_timestamp()
 			 WHERE event_id = $1 AND job_id = $3`,
-			eventID, req.NewDeadline.Seconds(), req.JobID.String(),
+			eventID, req.NewDeadline.Seconds(), req.JobID.String(), newGen,
 		); err != nil {
 			return err
 		}
@@ -1593,11 +1610,19 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 			return err
 		}
 
+		var auditIDVal *string
+		if req.AuditID != "" {
+			if err := req.AuditID.Validate(); err != nil {
+				return err
+			}
+			a := req.AuditID.String()
+			auditIDVal = &a
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO eventworks.job_history (
-				job_id, event_id, transition, actor_issuer, actor_subject, reason, attempt, fence
-			) VALUES ($1, $2, 'PUBLISH_RETRYING', $3, $4, $5, $6, $7)`,
-			req.JobID.String(), eventID, req.Actor.Issuer(), req.Actor.Subject(), reason, pubAtt, pubFence,
+				job_id, event_id, transition, actor_issuer, actor_subject, reason, audit_id, generation, attempt, fence
+			) VALUES ($1, $2, 'PUBLISH_RETRYING', $3, $4, $5, $6, $7, $8, $9)`,
+			req.JobID.String(), eventID, req.Actor.Issuer(), req.Actor.Subject(), reason, auditIDVal, newGen, pubAtt, pubFence,
 		); err != nil {
 			return err
 		}
@@ -1610,9 +1635,15 @@ func (s *Store) RequeuePublication(ctx context.Context, req application.Publicat
 		if err != nil {
 			return err
 		}
+		snap.PublicationGeneration = newGen
 		out = snap
 		return nil
 	})
+	if err == nil && s.hooks != nil && s.hooks.AfterRequeuePublicationCommitAmbiguous != nil {
+		if hookErr := s.hooks.AfterRequeuePublicationCommitAmbiguous(ctx); hookErr != nil {
+			return application.JobSnapshot{}, fmt.Errorf("simulated T9 publication requeue commit ambiguity: %w", application.ErrAmbiguousCommit)
+		}
+	}
 	if err != nil {
 		return application.JobSnapshot{}, err
 	}
