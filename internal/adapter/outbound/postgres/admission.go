@@ -167,7 +167,28 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 			return application.ErrCapacityDrift
 		}
 
-		// Global Lock #2: verify pipeline remains enabled at the validated revision & digest.
+		// Global Lock #2 (Decision R / F09): verify this runtime instance's approved
+		// configuration-set generation & digest before admitting new durable work.
+		// Preserves global lock order: capacity -> config_activation_state -> pipeline_activations.
+		// Historical authorized replays (200) and conflicts (409) were already resolved above.
+		if req.ExpectedConfigGeneration > 0 {
+			var activeGen int64
+			var activeDigest string
+			if err := tx.QueryRow(ctx, `
+				SELECT generation, config_digest
+				FROM eventworks.config_activation_state
+				WHERE id = 1
+				FOR SHARE`,
+			).Scan(&activeGen, &activeDigest); err != nil {
+				return err
+			}
+			if activeGen != req.ExpectedConfigGeneration || activeDigest != req.ExpectedConfigDigest {
+				return fmt.Errorf("runtime configuration generation %d is stale (active generation %d): %w",
+					req.ExpectedConfigGeneration, activeGen, application.ErrDependencyUnavailable)
+			}
+		}
+
+		// Global Lock #3: verify pipeline remains enabled at the validated revision & digest.
 		var activeRev string
 		var enabled bool
 		var revDigest string
@@ -461,6 +482,12 @@ func validateAdmitJobRequest(req application.AdmitJobRequest) error {
 	}
 	if req.MaxAttempts < 1 || req.ProcessingDeadline < time.Second || req.ReservedBytes < 0 || req.MaxActiveJobs < 1 || req.MaxLogicalBytes < 1 {
 		return fmt.Errorf("admission policy bounds invalid: %w", application.ErrInvalidConfig)
+	}
+	if req.ExpectedConfigGeneration < 0 || req.ExpectedConfigGeneration > application.MaxConfigGeneration {
+		return fmt.Errorf("expected config generation out of bounds: %w", application.ErrInvalidConfig)
+	}
+	if req.ExpectedConfigGeneration > 0 && len(req.ExpectedConfigDigest) != 64 {
+		return fmt.Errorf("expected config digest required when expected config generation is set: %w", application.ErrInvalidConfig)
 	}
 	return nil
 }

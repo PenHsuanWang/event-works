@@ -42,13 +42,17 @@ func (l AdmissionLimits) Validate() error {
 // replay, replay-only prohibition against creation, pinned revision validation,
 // and ambiguous-commit reconciliation.
 type AdmissionService struct {
-	authorizer  application.Authorizer
-	pipelines   application.PipelineStore
-	store       application.DurableAdmissionStore
-	schemas     application.SchemaCompiler
-	limits      AdmissionLimits
-	generateID  func() (domain.JobID, error)
-	reconcileTO time.Duration
+	authorizer    application.Authorizer
+	pipelines     application.PipelineStore
+	store         application.DurableAdmissionStore
+	schemas       application.SchemaCompiler
+	limits        AdmissionLimits
+	generateID    func() (domain.JobID, error)
+	reconcileTO   time.Duration
+	registry      *application.ProcessorRegistry
+	allowedTopics map[string]struct{}
+	configGen     int64
+	configDigest  string
 }
 
 var _ application.AdmissionPort = (*AdmissionService)(nil)
@@ -83,6 +87,34 @@ func (s *AdmissionService) WithIDGenerator(fn func() (domain.JobID, error)) *Adm
 	if fn != nil {
 		s.generateID = fn
 	}
+	return s
+}
+
+// WithRuntimeCompatibility binds this AdmissionService instance to its compiled
+// ProcessorRegistry and approved Kafka destination topic allowlist so an instance
+// never admits new work for a pipeline/destination incompatible with its runtime
+// configuration (F01 #10). Historical authorized replays remain unaffected.
+func (s *AdmissionService) WithRuntimeCompatibility(registry *application.ProcessorRegistry, allowedTopics []string) *AdmissionService {
+	s.registry = registry
+	if len(allowedTopics) > 0 {
+		m := make(map[string]struct{}, len(allowedTopics))
+		for _, t := range allowedTopics {
+			m[t] = struct{}{}
+		}
+		s.allowedTopics = m
+	} else {
+		s.allowedTopics = nil
+	}
+	return s
+}
+
+// WithConfigFence binds this AdmissionService instance to its approved
+// configuration-set generation and canonical digest so authoritative T1 admission
+// rejects new job creation if a newer generation has activated (Decision R).
+// Authorized historical replays (200) and conflicts (409) remain unaffected.
+func (s *AdmissionService) WithConfigFence(generation int64, digest string) *AdmissionService {
+	s.configGen = generation
+	s.configDigest = digest
 	return s
 }
 
@@ -136,6 +168,25 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 		return application.AdmissionOutcome{}, application.ErrPipelineDisabled
 	}
 
+	// Step 4b (F01 #10): Refuse to accept new work for an active pipeline whose
+	// processor or destination topic is incompatible with this instance's approved runtime config.
+	if s.registry != nil {
+		if _, err := s.registry.Resolve(snap.Processor); err != nil {
+			if out, resolved, rErr := s.recheckConcurrentReplay(ctx, cmd); resolved {
+				return out, rErr
+			}
+			return application.AdmissionOutcome{}, s.wrapRetryAfter(application.ErrDependencyUnavailable)
+		}
+	}
+	if len(s.allowedTopics) > 0 {
+		if _, ok := s.allowedTopics[snap.Topic]; !ok {
+			if out, resolved, rErr := s.recheckConcurrentReplay(ctx, cmd); resolved {
+				return out, rErr
+			}
+			return application.AdmissionOutcome{}, s.wrapRetryAfter(application.ErrDependencyUnavailable)
+		}
+	}
+
 	// Step 5: Compile & validate payload against pinned current input schema OUTSIDE DB TX.
 	validator, err := s.schemas.Compile(snap.SchemaDocuments())
 	if err != nil {
@@ -170,21 +221,23 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 	reservedBytes := snap.MaxResultBytes + snap.MaxEventValueBytes
 
 	req := application.AdmitJobRequest{
-		JobID:              jobID,
-		Principal:          cmd.Principal().Key(),
-		Pipeline:           snap.Pipeline,
-		Revision:           snap.Revision,
-		RevisionDigest:     snap.Digest,
-		Scope:              cmd.Scope(),
-		Fingerprint:        cmd.Fingerprint(),
-		Payload:            cmd.Payload(),
-		Metadata:           cmd.Metadata(),
-		CorrelationID:      corrID,
-		MaxAttempts:        snap.MaxProcessingAttempts,
-		ProcessingDeadline: snap.ProcessingDeadline,
-		ReservedBytes:      reservedBytes,
-		MaxActiveJobs:      s.limits.MaxActiveJobs,
-		MaxLogicalBytes:    s.limits.MaxLogicalBytes,
+		JobID:                    jobID,
+		Principal:                cmd.Principal().Key(),
+		Pipeline:                 snap.Pipeline,
+		Revision:                 snap.Revision,
+		RevisionDigest:           snap.Digest,
+		ExpectedConfigGeneration: s.configGen,
+		ExpectedConfigDigest:     s.configDigest,
+		Scope:                    cmd.Scope(),
+		Fingerprint:              cmd.Fingerprint(),
+		Payload:                  cmd.Payload(),
+		Metadata:                 cmd.Metadata(),
+		CorrelationID:            corrID,
+		MaxAttempts:              snap.MaxProcessingAttempts,
+		ProcessingDeadline:       snap.ProcessingDeadline,
+		ReservedBytes:            reservedBytes,
+		MaxActiveJobs:            s.limits.MaxActiveJobs,
+		MaxLogicalBytes:          s.limits.MaxLogicalBytes,
 	}
 
 	// Step 7: Atomic T1 persistence transaction.

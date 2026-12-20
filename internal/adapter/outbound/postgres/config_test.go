@@ -67,8 +67,8 @@ func TestGrantRuntimeRoleSQLLeastPrivilege(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GrantRuntimeRoleSQL failed: %v", err)
 	}
-	// Least-privilege assertions (F05-A): no DDL, no DELETE, no TRUNCATE, no UPDATE on
-	// publications or immutable tables, and no broad table-level UPDATE on jobs.
+	// Least-privilege assertions (F05-A + PR05 Decision O): no DDL, no DELETE, no TRUNCATE,
+	// no broad table-level UPDATE on jobs or publications, and no UPDATE on immutable tables.
 	forbidden := []string{
 		"DELETE",
 		"TRUNCATE",
@@ -83,6 +83,36 @@ func TestGrantRuntimeRoleSQLLeastPrivilege(t *testing.T) {
 	for _, f := range forbidden {
 		if strings.Contains(sql, f) {
 			t.Fatalf("GrantRuntimeRoleSQL unexpectedly granted %q:\n%s", f, sql)
+		}
+	}
+	// Verify column-scoped publications UPDATE contains ONLY approved mutable lifecycle columns
+	// and excludes all immutable event identity/payload columns.
+	const pubGrantStart = "GRANT UPDATE ("
+	const pubGrantEnd = ") ON eventworks.publications TO ew_runtime;"
+	endIdx := strings.Index(sql, pubGrantEnd)
+	if endIdx < 0 {
+		t.Fatalf("GrantRuntimeRoleSQL missing column-scoped publications UPDATE grant:\n%s", sql)
+	}
+	startIdx := strings.LastIndex(sql[:endIdx], pubGrantStart)
+	if startIdx < 0 {
+		t.Fatalf("GrantRuntimeRoleSQL malformed publications UPDATE grant:\n%s", sql)
+	}
+	pubColsRaw := sql[startIdx+len(pubGrantStart) : endIdx]
+	pubCols := make(map[string]bool)
+	for _, part := range strings.Split(pubColsRaw, ",") {
+		col := strings.TrimSpace(part)
+		if col != "" {
+			pubCols[col] = true
+		}
+	}
+	for _, immut := range []string{"event_id", "job_id", "topic", "partition_key", "value_bytes", "headers", "created_at"} {
+		if pubCols[immut] {
+			t.Fatalf("GrantRuntimeRoleSQL unexpectedly granted UPDATE on immutable publications column %q:\n%s", immut, sql)
+		}
+	}
+	for _, mutable := range []string{"state", "attempt_total", "generation", "generation_attempt", "deadline", "next_at", "lease_owner", "lease_fence", "lease_until", "ack_topic", "ack_partition", "ack_offset", "ack_at", "failure_code", "failure_retryable", "updated_at"} {
+		if !pubCols[mutable] {
+			t.Fatalf("GrantRuntimeRoleSQL missing required mutable publications column %q:\n%s", mutable, sql)
 		}
 	}
 

@@ -4,4 +4,4 @@ NOT active OpenAPI, production configuration, migration or runtime code. Candida
 
 - [Target API](openapi-target.yaml)
 - [Input schema](input-v1.schema.json), [output schema](output-v1.schema.json), [event envelope schema](event-v1.schema.json)
-- [Request example](request.json), [event example](event.json), [configuration example](profile.example.yaml)
+- [Request example](request.json), [event example](event.json), [draft YAML profile](profile.example.yaml), [strict JSON business config example](business-config.example.json)

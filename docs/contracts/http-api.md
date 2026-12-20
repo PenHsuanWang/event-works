@@ -1,6 +1,6 @@
 # HTTP API semantic contract
 
-Status: health endpoints active in [active OpenAPI](../../api/openapi.yaml); PR03 admission envelope, error mapping, exact-body fingerprint, and isolated `POST /api/v1/jobs` handler contract accepted and implemented on `feature/ew-pr03-rest-api` (not mounted on live Foundation router). Live business route activation remains gated until PR05 durable execution and Kafka publication. OpenAPI 3.1 is the transport source for implemented routes.
+Status: default Foundation runtime remains health-only (`GET`/`HEAD` `/healthz` and `/readyz`; `/api/v1/jobs*` return `404`). Under explicit opt-in (`EVENTWORKS_BUSINESS_ENABLED=true` with validated `EVENTWORKS_CONFIG_FILE`), PR05 activates authenticated `POST /api/v1/jobs` and minimal `GET /api/v1/jobs/{id}` documented in [active OpenAPI](../../api/openapi.yaml), with business `/readyz` reflecting PostgreSQL admission availability and the shared capacity integrity gate while `/healthz` stays dependency-independent. Richer PR06 operations routes remain proposed and unmounted. OpenAPI 3.1 is the transport source for implemented routes.
 
 ## Admission
 `POST /api/v1/jobs`, JSON, authenticated principal, `Idempotency-Key` required for durable MVP submissions (proposed). Caller selects a permitted pipeline identifier, never arbitrary Kafka topic, executable processor name, URL or version override. Server derives principal/source identity; caller-supplied metadata is untrusted. Example:

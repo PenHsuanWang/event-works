@@ -1,6 +1,6 @@
 # Job state, idempotency and persistence
 
-Status: pure domain job/publication state model (EW-PR02, `internal/domain/state.go`) and PR04 PostgreSQL durable persistence/execution subset (Decisions H–L: `migrations/0001_initial.sql`, `internal/adapter/outbound/postgres`, `internal/application/execution`) accepted for PR04 scope and implemented on `feature/ew-pr04-durable-runtime` (verified against real PostgreSQL 16.13; live business routes/workers remain OFF). Publication relay, Kafka delivery receipts (`T6–T8`, `COMPLETED`/`ACKED`), and production retention remain proposed for PR05/07. No access to external systems' internal DBs.
+Status: pure domain job/publication state model (EW-PR02, `internal/domain/state.go`), PR04 PostgreSQL durable persistence/execution (`migrations/0001_initial.sql`, `migrations/0002_capacity_integrity_gate.sql`, `internal/adapter/outbound/postgres`, `internal/application/execution`), and PR05 publication persistence/relay (`migrations/0003_publication_runtime.sql`, `T6–T9`, column-scoped `publications` grants, exact paired-state `ReconcileCapacity`, atomic `SyncPipelineActivations`, `internal/application/publication`) accepted for PR02–PR05 scope and implemented (verified against real PostgreSQL 16.13 and Apache Kafka 3.9.0; default business activation remains OFF). Production retention, purging and PR06 operations APIs remain deferred. No access to external systems' internal DBs.
 
 ## Conceptual entities
 | Entity | Key facts |

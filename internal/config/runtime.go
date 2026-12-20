@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	// PR04 Decision L development profile defaults (non-production candidates).
-	DefaultDBMaxConns         int32 = 10
+	// PR04/PR05 Decision L & Q development profile defaults (non-production candidates).
+	DefaultDBMaxConns         int32 = 12
 	DefaultDBMinConns         int32 = 0
 	DefaultDBConnectTimeout         = 5 * time.Second
 	DefaultDBOperationTimeout       = 2 * time.Second
@@ -19,32 +19,42 @@ const (
 	DefaultDBMaxConnLifetime        = 30 * time.Minute
 	DefaultDBMaxConnIdleTime        = 5 * time.Minute
 
-	DefaultWorkerSlots           int   = 4
-	DefaultClaimBatchSize        int   = 4
-	DefaultPollInterval                = 250 * time.Millisecond
-	DefaultAttemptTimeout              = 10 * time.Second
-	DefaultLeaseDuration               = 30 * time.Second
-	DefaultRenewalInterval             = 5 * time.Second
-	DefaultReapInterval                = 5 * time.Second
-	DefaultReapBatchSize         int   = 32
-	DefaultMaxProcessingAttempts int   = 3
-	DefaultProcessingDeadline          = 120 * time.Second
-	DefaultRetryBaseDelay              = 1 * time.Second
-	DefaultRetryMaxDelay               = 30 * time.Second
-	DefaultMaxActiveJobs         int64 = 1000
-	DefaultMaxLogicalBytes       int64 = 512 << 20 // 512 MiB
-	DefaultMaxResultBytes        int64 = 131072    // 128 KiB
-	DefaultMaxEventValueBytes    int64 = 262144    // 256 KiB
+	DefaultWorkerSlots                int   = 4
+	DefaultClaimBatchSize             int   = 4
+	DefaultPollInterval                     = 250 * time.Millisecond
+	DefaultAttemptTimeout                   = 10 * time.Second
+	DefaultLeaseDuration                    = 30 * time.Second
+	DefaultRenewalInterval                  = 5 * time.Second
+	DefaultReapInterval                     = 5 * time.Second
+	DefaultReapBatchSize              int   = 32
+	DefaultMaxProcessingAttempts      int   = 3
+	DefaultProcessingDeadline               = 120 * time.Second
+	DefaultRelaySlots                 int   = 2
+	DefaultRelayClaimBatchSize        int   = 2
+	DefaultPublishDeliveryTimeout           = 10 * time.Second
+	DefaultPublicationLeaseDuration         = 30 * time.Second
+	DefaultPublicationRenewalInterval       = 5 * time.Second
+	DefaultMaxPublicationAttempts     int   = 5
+	DefaultPublicationDeadline              = 600 * time.Second
+	DefaultShutdownTimeout                  = 25 * time.Second
+	DefaultRetryBaseDelay                   = 1 * time.Second
+	DefaultRetryMaxDelay                    = 30 * time.Second
+	DefaultMaxActiveJobs              int64 = 1000
+	DefaultMaxLogicalBytes            int64 = 512 << 20 // 512 MiB
+	DefaultMaxResultBytes             int64 = 131072    // 128 KiB
+	DefaultMaxEventValueBytes         int64 = 262144    // 256 KiB
 
 	// Safe configuration ceilings.
-	MaxAllowedDBConns           int32 = 100
-	MaxAllowedWorkerSlots       int   = 64
-	MaxAllowedReapBatchSize     int   = 500
-	MaxAllowedProcessingAttempt int   = 20
-	MaxAllowedActiveJobs        int64 = 1_000_000
-	MaxAllowedLogicalBytes      int64 = 1 << 40 // 1 TiB logical cap ceiling
-	MaxAllowedResultBytes       int64 = 10 << 20
-	MaxAllowedEventValueBytes   int64 = 10 << 20
+	MaxAllowedDBConns            int32 = 100
+	MaxAllowedWorkerSlots        int   = 64
+	MaxAllowedRelaySlots         int   = 64
+	MaxAllowedReapBatchSize      int   = 500
+	MaxAllowedProcessingAttempt  int   = 20
+	MaxAllowedPublicationAttempt int   = 20
+	MaxAllowedActiveJobs         int64 = 1_000_000
+	MaxAllowedLogicalBytes       int64 = 1 << 40 // 1 TiB logical cap ceiling
+	MaxAllowedResultBytes        int64 = 10 << 20
+	MaxAllowedEventValueBytes    int64 = 10 << 20
 )
 
 // PostgresConfig holds bounded PostgreSQL pool and timeout configuration.
@@ -149,48 +159,64 @@ func validatePostgresDSNPolicy(dsn string, requireTLS, allowInsecureTest bool) e
 	return nil
 }
 
-// DurableRuntimeConfig holds Decision L worker, lease, retry, and logical
-// capacity settings for durable processing and atomic outbox creation.
+// DurableRuntimeConfig holds Decision L & Q worker, relay, lease, retry, shutdown,
+// and logical capacity settings for durable processing and outbox publication.
 type DurableRuntimeConfig struct {
-	Postgres              PostgresConfig
-	WorkerSlots           int
-	ClaimBatchSize        int
-	PollInterval          time.Duration
-	AttemptTimeout        time.Duration
-	LeaseDuration         time.Duration
-	RenewalInterval       time.Duration
-	ReapInterval          time.Duration
-	ReapBatchSize         int
-	MaxProcessingAttempts int
-	ProcessingDeadline    time.Duration
-	RetryBaseDelay        time.Duration
-	RetryMaxDelay         time.Duration
-	MaxActiveJobs         int64
-	MaxLogicalBytes       int64
-	MaxResultBytes        int64
-	MaxEventValueBytes    int64
+	Postgres                   PostgresConfig
+	WorkerSlots                int
+	ClaimBatchSize             int
+	PollInterval               time.Duration
+	AttemptTimeout             time.Duration
+	LeaseDuration              time.Duration
+	RenewalInterval            time.Duration
+	ReapInterval               time.Duration
+	ReapBatchSize              int
+	MaxProcessingAttempts      int
+	ProcessingDeadline         time.Duration
+	RelaySlots                 int
+	RelayClaimBatchSize        int
+	PublishDeliveryTimeout     time.Duration
+	PublicationLeaseDuration   time.Duration
+	PublicationRenewalInterval time.Duration
+	MaxPublicationAttempts     int
+	PublicationDeadline        time.Duration
+	ShutdownTimeout            time.Duration
+	RetryBaseDelay             time.Duration
+	RetryMaxDelay              time.Duration
+	MaxActiveJobs              int64
+	MaxLogicalBytes            int64
+	MaxResultBytes             int64
+	MaxEventValueBytes         int64
 }
 
-// DefaultDurableRuntimeConfig returns the approved Decision L development defaults.
+// DefaultDurableRuntimeConfig returns the approved Decision L & Q development defaults.
 func DefaultDurableRuntimeConfig() DurableRuntimeConfig {
 	return DurableRuntimeConfig{
-		Postgres:              DefaultPostgresConfig(),
-		WorkerSlots:           DefaultWorkerSlots,
-		ClaimBatchSize:        DefaultClaimBatchSize,
-		PollInterval:          DefaultPollInterval,
-		AttemptTimeout:        DefaultAttemptTimeout,
-		LeaseDuration:         DefaultLeaseDuration,
-		RenewalInterval:       DefaultRenewalInterval,
-		ReapInterval:          DefaultReapInterval,
-		ReapBatchSize:         DefaultReapBatchSize,
-		MaxProcessingAttempts: DefaultMaxProcessingAttempts,
-		ProcessingDeadline:    DefaultProcessingDeadline,
-		RetryBaseDelay:        DefaultRetryBaseDelay,
-		RetryMaxDelay:         DefaultRetryMaxDelay,
-		MaxActiveJobs:         DefaultMaxActiveJobs,
-		MaxLogicalBytes:       DefaultMaxLogicalBytes,
-		MaxResultBytes:        DefaultMaxResultBytes,
-		MaxEventValueBytes:    DefaultMaxEventValueBytes,
+		Postgres:                   DefaultPostgresConfig(),
+		WorkerSlots:                DefaultWorkerSlots,
+		ClaimBatchSize:             DefaultClaimBatchSize,
+		PollInterval:               DefaultPollInterval,
+		AttemptTimeout:             DefaultAttemptTimeout,
+		LeaseDuration:              DefaultLeaseDuration,
+		RenewalInterval:            DefaultRenewalInterval,
+		ReapInterval:               DefaultReapInterval,
+		ReapBatchSize:              DefaultReapBatchSize,
+		MaxProcessingAttempts:      DefaultMaxProcessingAttempts,
+		ProcessingDeadline:         DefaultProcessingDeadline,
+		RelaySlots:                 DefaultRelaySlots,
+		RelayClaimBatchSize:        DefaultRelayClaimBatchSize,
+		PublishDeliveryTimeout:     DefaultPublishDeliveryTimeout,
+		PublicationLeaseDuration:   DefaultPublicationLeaseDuration,
+		PublicationRenewalInterval: DefaultPublicationRenewalInterval,
+		MaxPublicationAttempts:     DefaultMaxPublicationAttempts,
+		PublicationDeadline:        DefaultPublicationDeadline,
+		ShutdownTimeout:            DefaultShutdownTimeout,
+		RetryBaseDelay:             DefaultRetryBaseDelay,
+		RetryMaxDelay:              DefaultRetryMaxDelay,
+		MaxActiveJobs:              DefaultMaxActiveJobs,
+		MaxLogicalBytes:            DefaultMaxLogicalBytes,
+		MaxResultBytes:             DefaultMaxResultBytes,
+		MaxEventValueBytes:         DefaultMaxEventValueBytes,
 	}
 }
 
@@ -229,6 +255,37 @@ func (c DurableRuntimeConfig) Validate() error {
 	}
 	if c.ProcessingDeadline < c.AttemptTimeout || c.ProcessingDeadline > 24*time.Hour {
 		return fmt.Errorf("ProcessingDeadline (%s) must be >= AttemptTimeout (%s) and <= 24h", c.ProcessingDeadline, c.AttemptTimeout)
+	}
+	if c.RelaySlots < 1 || c.RelaySlots > MaxAllowedRelaySlots {
+		return fmt.Errorf("RelaySlots must be between 1 and %d", MaxAllowedRelaySlots)
+	}
+	if c.RelayClaimBatchSize < 1 || c.RelayClaimBatchSize > c.RelaySlots {
+		return fmt.Errorf("RelayClaimBatchSize must be between 1 and RelaySlots (%d)", c.RelaySlots)
+	}
+	if c.PublishDeliveryTimeout < 100*time.Millisecond || c.PublishDeliveryTimeout > 10*time.Minute {
+		return fmt.Errorf("PublishDeliveryTimeout must be between 100ms and 10m")
+	}
+	if c.PublicationRenewalInterval <= c.Postgres.OperationTimeout || c.PublicationRenewalInterval > 10*time.Minute {
+		return fmt.Errorf("PublicationRenewalInterval (%s) must exceed Postgres.OperationTimeout (%s) and be <= 10m", c.PublicationRenewalInterval, c.Postgres.OperationTimeout)
+	}
+	if c.PublicationLeaseDuration < 3*c.PublicationRenewalInterval || c.PublicationLeaseDuration > 30*time.Minute {
+		return fmt.Errorf("PublicationLeaseDuration (%s) must be at least 3x PublicationRenewalInterval (%s) and <= 30m", c.PublicationLeaseDuration, c.PublicationRenewalInterval)
+	}
+	if c.MaxPublicationAttempts < 1 || c.MaxPublicationAttempts > MaxAllowedPublicationAttempt {
+		return fmt.Errorf("MaxPublicationAttempts must be between 1 and %d", MaxAllowedPublicationAttempt)
+	}
+	if c.PublicationDeadline < c.PublishDeliveryTimeout || c.PublicationDeadline > 24*time.Hour {
+		return fmt.Errorf("PublicationDeadline (%s) must be >= PublishDeliveryTimeout (%s) and <= 24h", c.PublicationDeadline, c.PublishDeliveryTimeout)
+	}
+	if c.ShutdownTimeout < 5*time.Second || c.ShutdownTimeout > 120*time.Second || c.ShutdownTimeout <= c.Postgres.OperationTimeout {
+		return fmt.Errorf("ShutdownTimeout must be between 5s and 120s and exceed Postgres.OperationTimeout")
+	}
+	// Combined concurrency DB pool headroom check (Decision Q):
+	// active workers + active relays + HTTP/reaper baseline headroom must fit in MaxConns.
+	minRequiredConns := c.WorkerSlots + c.RelaySlots + 2
+	if int(c.Postgres.MaxConns) < minRequiredConns {
+		return fmt.Errorf("Postgres.MaxConns (%d) must be >= WorkerSlots (%d) + RelaySlots (%d) + 2 headroom (%d)",
+			c.Postgres.MaxConns, c.WorkerSlots, c.RelaySlots, minRequiredConns)
 	}
 	if c.RetryBaseDelay < 10*time.Millisecond || c.RetryBaseDelay > 5*time.Minute {
 		return fmt.Errorf("RetryBaseDelay must be between 10ms and 5m")

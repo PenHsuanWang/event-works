@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	// CurrentSchemaVersion is the expected eventworks.schema_migrations version for EW-PR04.
-	CurrentSchemaVersion = 2
+	// CurrentSchemaVersion is the expected eventworks.schema_migrations version for EW-PR05 (Decision R).
+	CurrentSchemaVersion = 4
 
 	maxTxRetries = 3
 )
@@ -121,6 +121,16 @@ type FaultHooks struct {
 	AfterT4CommitAmbiguous                func(ctx context.Context) error
 	AfterT1BeforeCommit                   func(ctx context.Context) error
 	AfterT1CommitAmbiguous                func(ctx context.Context) error
+	BeforeT7ReceiptUpdate                 func(ctx context.Context) error
+	AfterT7ReceiptUpdate                  func(ctx context.Context) error
+	AfterT7JobComplete                    func(ctx context.Context) error
+	AfterT7HistoryInsert                  func(ctx context.Context) error
+	AfterT7CapacityUpdateBeforeCommit     func(ctx context.Context) error
+	AfterT7CommitAmbiguous                func(ctx context.Context) error
+	BeforeCorruptIsolation                func(ctx context.Context) error
+	AfterCorruptGateUpdateBeforeCommit    func(ctx context.Context) error
+	AfterCorruptIsolationCommitAmbiguous  func(ctx context.Context) error
+	BeforeCorruptIsolationReconcile       func(ctx context.Context) error
 }
 
 // Store implements EventWorks PostgreSQL persistence ports with bounded pools,

@@ -17,46 +17,131 @@ import (
 
 var (
 	_ application.JobExecutionStore = (*Store)(nil)
+	_ application.ScopedJobClaimer  = (*Store)(nil)
 	_ application.CapacityStore     = (*Store)(nil)
 )
 
-// ClaimJobs atomically leases up to limit eligible jobs using FOR UPDATE SKIP LOCKED,
-// DB-authoritative clock_timestamp() lease expiry, and monotonically increasing fences.
+// ClaimJobs is the explicit unscoped direct-store/test seam for T2 job claiming.
+// Production business runtimes must use ClaimJobsScoped with exact compiled
+// processor keys (Decision R / F09).
 func (s *Store) ClaimJobs(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration) ([]application.JobClaim, error) {
+	return s.ClaimJobsScoped(ctx, leaseOwner, limit, leaseDuration, application.JobClaimEligibility{
+		AllowUnscopedForTest: true,
+	})
+}
+
+// ClaimJobsScoped atomically leases up to limit eligible jobs using FOR UPDATE SKIP LOCKED,
+// DB-authoritative clock_timestamp() lease expiry, and monotonically increasing fences.
+// When !eligibility.AllowUnscopedForTest, filters strictly by exact compiled
+// (processor_id, processor_version) pairs BEFORE applying LIMIT and BEFORE mutating
+// attempt counters or leases, and rechecks eligibility inside the transaction (Decision R / F09).
+func (s *Store) ClaimJobsScoped(
+	ctx context.Context,
+	leaseOwner string,
+	limit int,
+	leaseDuration time.Duration,
+	eligibility application.JobClaimEligibility,
+) ([]application.JobClaim, error) {
 	if len(leaseOwner) == 0 || len(leaseOwner) > 128 || strings.TrimSpace(leaseOwner) != leaseOwner {
 		return nil, fmt.Errorf("invalid lease owner: %w", application.ErrInvalidConfig)
 	}
 	if limit < 1 || leaseDuration < 100*time.Millisecond {
 		return nil, fmt.Errorf("invalid claim limit or lease duration: %w", application.ErrInvalidConfig)
 	}
+	if err := eligibility.Validate(); err != nil {
+		return nil, err
+	}
+
+	var (
+		scoped     = !eligibility.AllowUnscopedForTest
+		procIDs    []string
+		procVers   []string
+		allowedSet map[domain.ProcessorKey]struct{}
+	)
+	if scoped {
+		procIDs = make([]string, 0, len(eligibility.Processors))
+		procVers = make([]string, 0, len(eligibility.Processors))
+		allowedSet = make(map[domain.ProcessorKey]struct{}, len(eligibility.Processors))
+		for _, k := range eligibility.Processors {
+			if _, dup := allowedSet[k]; dup {
+				continue
+			}
+			allowedSet[k] = struct{}{}
+			procIDs = append(procIDs, k.ID().String())
+			procVers = append(procVers, k.Version().String())
+		}
+	}
 
 	var claims []application.JobClaim
 	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT
-				id, principal_issuer, principal_subject,
-				pipeline_id, pipeline_revision,
-				input_bytes, metadata, correlation_id,
-				status,
-				process_attempt_total, process_generation, process_generation_attempt,
-				max_attempts, processing_deadline, lease_until
-			FROM eventworks.jobs
-			WHERE (
-				status IN ('ACCEPTED', 'PROCESS_RETRYING')
-				AND next_at <= clock_timestamp()
-				AND processing_deadline > clock_timestamp()
-				AND process_generation_attempt < max_attempts
-			) OR (
-				status = 'PROCESSING'
-				AND lease_until <= clock_timestamp()
-				AND processing_deadline > clock_timestamp()
-				AND process_generation_attempt < max_attempts
-			)
-			ORDER BY next_at ASC, created_at ASC, id ASC
-			LIMIT $1
-			FOR UPDATE SKIP LOCKED`,
-			limit,
+		var (
+			rows pgx.Rows
+			err  error
 		)
+		if scoped {
+			rows, err = tx.Query(ctx, `
+				SELECT
+					j.id, j.principal_issuer, j.principal_subject,
+					j.pipeline_id, j.pipeline_revision,
+					j.input_bytes, j.metadata, j.correlation_id,
+					j.status,
+					j.process_attempt_total, j.process_generation, j.process_generation_attempt,
+					j.max_attempts, j.processing_deadline, j.lease_until,
+					pr.processor_id, pr.processor_version
+				FROM eventworks.jobs j
+				JOIN eventworks.pipeline_revisions pr
+				  ON pr.pipeline_id = j.pipeline_id AND pr.revision = j.pipeline_revision
+				WHERE (pr.processor_id, pr.processor_version) IN (
+					SELECT * FROM unnest($2::text[], $3::text[])
+				)
+				  AND (
+					(
+						j.status IN ('ACCEPTED', 'PROCESS_RETRYING')
+						AND j.next_at <= clock_timestamp()
+						AND j.processing_deadline > clock_timestamp()
+						AND j.process_generation_attempt < j.max_attempts
+					) OR (
+						j.status = 'PROCESSING'
+						AND j.lease_until <= clock_timestamp()
+						AND j.processing_deadline > clock_timestamp()
+						AND j.process_generation_attempt < j.max_attempts
+					)
+				)
+				ORDER BY j.next_at ASC, j.created_at ASC, j.id ASC
+				LIMIT $1
+				FOR UPDATE OF j SKIP LOCKED`,
+				limit, procIDs, procVers,
+			)
+		} else {
+			rows, err = tx.Query(ctx, `
+				SELECT
+					j.id, j.principal_issuer, j.principal_subject,
+					j.pipeline_id, j.pipeline_revision,
+					j.input_bytes, j.metadata, j.correlation_id,
+					j.status,
+					j.process_attempt_total, j.process_generation, j.process_generation_attempt,
+					j.max_attempts, j.processing_deadline, j.lease_until,
+					pr.processor_id, pr.processor_version
+				FROM eventworks.jobs j
+				JOIN eventworks.pipeline_revisions pr
+				  ON pr.pipeline_id = j.pipeline_id AND pr.revision = j.pipeline_revision
+				WHERE (
+					j.status IN ('ACCEPTED', 'PROCESS_RETRYING')
+					AND j.next_at <= clock_timestamp()
+					AND j.processing_deadline > clock_timestamp()
+					AND j.process_generation_attempt < j.max_attempts
+				) OR (
+					j.status = 'PROCESSING'
+					AND j.lease_until <= clock_timestamp()
+					AND j.processing_deadline > clock_timestamp()
+					AND j.process_generation_attempt < j.max_attempts
+				)
+				ORDER BY j.next_at ASC, j.created_at ASC, j.id ASC
+				LIMIT $1
+				FOR UPDATE OF j SKIP LOCKED`,
+				limit,
+			)
+		}
 		if err != nil {
 			return err
 		}
@@ -75,6 +160,8 @@ func (s *Store) ClaimJobs(ctx context.Context, leaseOwner string, limit int, lea
 			maxAtt       int
 			deadline     time.Time
 			prevLeaseEnd *time.Time
+			procID       string
+			procVer      string
 		}
 		var candidates []lockedRow
 		for rows.Next() {
@@ -86,6 +173,7 @@ func (s *Store) ClaimJobs(ctx context.Context, leaseOwner string, limit int, lea
 				&r.prevStatus,
 				new(int), &r.gen, new(int),
 				&r.maxAtt, &r.deadline, &r.prevLeaseEnd,
+				&r.procID, &r.procVer,
 			); err != nil {
 				rows.Close()
 				return err
@@ -102,6 +190,17 @@ func (s *Store) ClaimJobs(ctx context.Context, leaseOwner string, limit int, lea
 		claims = claims[:0]
 
 		for _, cand := range candidates {
+			if scoped {
+				pID, err1 := domain.ParseProcessorID(cand.procID)
+				pVer, err2 := domain.ParseProcessorVersion(cand.procVer)
+				pKey, err3 := domain.NewProcessorKey(pID, pVer)
+				if err1 != nil || err2 != nil || err3 != nil {
+					continue
+				}
+				if _, ok := allowedSet[pKey]; !ok {
+					continue
+				}
+			}
 			// Re-verify fresh DB-time eligibility after row lock acquisition.
 			var (
 				newFence int64
@@ -1226,6 +1325,14 @@ func (s *Store) ReconcileCapacity(ctx context.Context) (application.CapacityDrif
 					   )
 					   OR (j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING', 'PROCESSING_FAILED') AND (r.job_id IS NOT NULL OR p.job_id IS NOT NULL))
 					   OR (j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING', 'PUBLISH_FAILED', 'COMPLETED') AND (r.job_id IS NULL OR p.job_id IS NULL))
+					   OR (j.status = 'COMPLETED' AND (p.state IS DISTINCT FROM 'ACKED' OR p.ack_topic IS NULL OR p.ack_topic <> p.topic OR p.ack_partition IS NULL OR p.ack_partition < 0 OR p.ack_offset IS NULL OR p.ack_offset < 0 OR p.ack_at IS NULL))
+					   OR (p.state = 'ACKED' AND j.status <> 'COMPLETED')
+					   OR (p.state IS NOT NULL AND p.state <> 'ACKED' AND (p.ack_topic IS NOT NULL OR p.ack_partition IS NOT NULL OR p.ack_offset IS NOT NULL OR p.ack_at IS NOT NULL))
+					   OR (j.status = 'PUBLISH_FAILED' AND p.state IS DISTINCT FROM 'FAILED')
+					   OR (p.state = 'FAILED' AND j.status <> 'PUBLISH_FAILED')
+					   OR (j.status = 'PUBLISH_PENDING' AND p.state NOT IN ('PENDING', 'SENDING'))
+					   OR (j.status = 'PUBLISH_RETRYING' AND p.state NOT IN ('RETRYING', 'SENDING'))
+					   OR (p.failure_code = 'CORRUPT_PUBLICATION_ARTIFACT')
 				),
 				clock_timestamp()
 			FROM eventworks.jobs j

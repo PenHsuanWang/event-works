@@ -1,6 +1,6 @@
 # EW-PR05 — Kafka Producer, Relay & End-to-End Activation
 
-Status: planned candidate, not implemented. Use latest intended master only after prerequisites/owner decisions. Branch `feature/ew-pr05-kafka-outbox`. No permission to push, merge, tag or deploy inferred from this packet.
+Status: implemented candidate on `feature/ew-pr05-kafka-outbox` (base `1987892eb2379bdb5bc178951dacb28183470bcf`; Decisions M–Q approved for PR05 development scope; default business activation OFF; candidate Docker container rebuild pending host Docker VM disk headroom). No permission to merge, tag, or deploy inferred from this packet.
 
 ## Preconditions
 PR04 accepted; immutable outbox semantics; approved test Kafka; D-07/08 reviewed. Verify current git status and base; preserve local/ignored files. Read root AGENTS and task router; record blockers before changing code.

@@ -19,20 +19,22 @@ import (
 // WorkerPoolConfig defines bounded concurrency, lease renewal, reaper, and retry
 // parameters for the processing worker pool.
 type WorkerPoolConfig struct {
-	WorkerOwner      string
-	WorkerSlots      int
-	ClaimBatchSize   int
-	PollInterval     time.Duration
-	AttemptTimeout   time.Duration
-	LeaseDuration    time.Duration
-	RenewalInterval  time.Duration
-	ReapInterval     time.Duration
-	ReapBatchSize    int
-	RetryBaseDelay   time.Duration
-	RetryMaxDelay    time.Duration
-	MaxLogicalBytes  int64
-	EventIDGenerator func() (domain.EventID, error)
-	RandUnit         func() float64
+	WorkerOwner         string
+	WorkerSlots         int
+	ClaimBatchSize      int
+	PollInterval        time.Duration
+	AttemptTimeout      time.Duration
+	LeaseDuration       time.Duration
+	RenewalInterval     time.Duration
+	ReapInterval        time.Duration
+	ReapBatchSize       int
+	RetryBaseDelay      time.Duration
+	RetryMaxDelay       time.Duration
+	MaxLogicalBytes     int64
+	RequireScopedClaims bool
+	ClaimEligibility    application.JobClaimEligibility
+	EventIDGenerator    func() (domain.EventID, error)
+	RandUnit            func() float64
 }
 
 // Validate checks bounds and cross-field timing safety invariants.
@@ -63,6 +65,14 @@ func (c WorkerPoolConfig) Validate() error {
 	}
 	if c.RetryBaseDelay < 0 || c.RetryMaxDelay < c.RetryBaseDelay {
 		return fmt.Errorf("RetryMaxDelay must be >= RetryBaseDelay >= 0: %w", application.ErrInvalidConfig)
+	}
+	if c.RequireScopedClaims {
+		if c.ClaimEligibility.AllowUnscopedForTest {
+			return fmt.Errorf("RequireScopedClaims cannot use AllowUnscopedForTest: %w", application.ErrInvalidConfig)
+		}
+		if err := c.ClaimEligibility.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -115,14 +125,17 @@ func ComputeBackoff(base, capDelay time.Duration, attempt int, jitterUnit float6
 // WorkerPool runs a fixed-slot bounded processing worker loop and optional
 // bounded reaper loop backed strictly by consumer-owned application ports.
 type WorkerPool struct {
-	cfg       WorkerPoolConfig
-	store     application.JobExecutionStore
-	pipelines application.PipelineStore
-	registry  *application.ProcessorRegistry
-	schemas   application.SchemaCompiler
-	eventIDFn func() (domain.EventID, error)
-	randUnit  func() float64
-	slots     chan struct{}
+	cfg         WorkerPoolConfig
+	store       application.JobExecutionStore
+	scopedStore application.ScopedJobClaimer
+	eligibility application.JobClaimEligibility
+	useScoped   bool
+	pipelines   application.PipelineStore
+	registry    *application.ProcessorRegistry
+	schemas     application.SchemaCompiler
+	eventIDFn   func() (domain.EventID, error)
+	randUnit    func() float64
+	slots       chan struct{}
 }
 
 // NewWorkerPool validates configuration and dependencies and returns a WorkerPool.
@@ -139,6 +152,16 @@ func NewWorkerPool(
 	if store == nil || pipelines == nil || registry == nil || schemas == nil {
 		return nil, fmt.Errorf("WorkerPool requires non-nil store, pipelines, registry, and schemas: %w", application.ErrInvalidConfig)
 	}
+	scopedStore, hasScoped := store.(application.ScopedJobClaimer)
+	useScoped := cfg.RequireScopedClaims || len(cfg.ClaimEligibility.Processors) > 0
+	if useScoped {
+		if !hasScoped {
+			return nil, fmt.Errorf("WorkerPool requires store implementing ScopedJobClaimer: %w", application.ErrInvalidConfig)
+		}
+		if err := cfg.ClaimEligibility.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	eventIDFn := cfg.EventIDGenerator
 	if eventIDFn == nil {
 		eventIDFn = generateCryptoEventID
@@ -148,23 +171,44 @@ func NewWorkerPool(
 		randUnit = cryptoRandUnit
 	}
 	return &WorkerPool{
-		cfg:       cfg,
-		store:     store,
-		pipelines: pipelines,
-		registry:  registry,
-		schemas:   schemas,
-		eventIDFn: eventIDFn,
-		randUnit:  randUnit,
-		slots:     make(chan struct{}, cfg.WorkerSlots),
+		cfg:         cfg,
+		store:       store,
+		scopedStore: scopedStore,
+		eligibility: cfg.ClaimEligibility,
+		useScoped:   useScoped,
+		pipelines:   pipelines,
+		registry:    registry,
+		schemas:     schemas,
+		eventIDFn:   eventIDFn,
+		randUnit:    randUnit,
+		slots:       make(chan struct{}, cfg.WorkerSlots),
 	}, nil
+}
+
+func (w *WorkerPool) claimBatch(ctx context.Context, batch int) ([]application.JobClaim, error) {
+	if w.useScoped {
+		return w.scopedStore.ClaimJobsScoped(ctx, w.cfg.WorkerOwner, batch, w.cfg.LeaseDuration, w.eligibility)
+	}
+	return w.store.ClaimJobs(ctx, w.cfg.WorkerOwner, batch, w.cfg.LeaseDuration)
 }
 
 // Run polls for eligible work and runs bounded expiration reaping until ctx is
 // canceled, then stops claiming immediately and waits for all active worker
 // slots and their renewal goroutines to finish cleanly.
 func (w *WorkerPool) Run(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
+	return w.RunWithDrain(ctx, ctx)
+}
+
+// RunWithDrain separates the stop-claim barrier (claimCtx) from active-attempt
+// cancellation (workCtx) so graceful shutdown stops claiming new jobs immediately
+// while allowing already-claimed cooperative processing attempts to finish cleanly
+// (with active lease renewal) until workCtx is canceled at the grace deadline (F03).
+func (w *WorkerPool) RunWithDrain(claimCtx, workCtx context.Context) error {
+	if claimCtx == nil {
+		claimCtx = context.Background()
+	}
+	if workCtx == nil {
+		workCtx = context.Background()
 	}
 	var wg sync.WaitGroup
 
@@ -176,10 +220,10 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 			defer ticker.Stop()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-claimCtx.Done():
 					return
 				case <-ticker.C:
-					_, _ = w.store.ReapExpiredAndExhausted(ctx, w.cfg.ReapBatchSize)
+					_, _ = w.store.ReapExpiredAndExhausted(claimCtx, w.cfg.ReapBatchSize)
 				}
 			}
 		}()
@@ -189,7 +233,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 	defer pollTicker.Stop()
 
 	claimAndDispatch := func() {
-		if ctx.Err() != nil {
+		if claimCtx.Err() != nil {
 			return
 		}
 		free := cap(w.slots) - len(w.slots)
@@ -197,7 +241,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 			return
 		}
 		batch := min(free, w.cfg.ClaimBatchSize)
-		claims, err := w.store.ClaimJobs(ctx, w.cfg.WorkerOwner, batch, w.cfg.LeaseDuration)
+		claims, err := w.claimBatch(claimCtx, batch)
 		if err != nil || len(claims) == 0 {
 			return
 		}
@@ -210,7 +254,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 					<-w.slots
 					wg.Done()
 				}()
-				_ = w.ProcessClaim(ctx, c)
+				_ = w.ProcessClaim(workCtx, c)
 			}()
 		}
 	}
@@ -220,7 +264,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-claimCtx.Done():
 			wg.Wait()
 			return nil
 		case <-pollTicker.C:
@@ -232,7 +276,7 @@ func (w *WorkerPool) Run(ctx context.Context) error {
 // ProcessOnce performs a single bounded poll-and-process cycle synchronously,
 // returning the number of claimed jobs processed. Useful for deterministic tests.
 func (w *WorkerPool) ProcessOnce(ctx context.Context) (int, error) {
-	claims, err := w.store.ClaimJobs(ctx, w.cfg.WorkerOwner, w.cfg.ClaimBatchSize, w.cfg.LeaseDuration)
+	claims, err := w.claimBatch(ctx, w.cfg.ClaimBatchSize)
 	if err != nil {
 		return 0, err
 	}
