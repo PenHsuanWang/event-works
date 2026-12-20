@@ -53,6 +53,7 @@ type AdmissionService struct {
 	allowedTopics map[string]struct{}
 	configGen     int64
 	configDigest  string
+	metrics       application.MetricsRecorder
 }
 
 var _ application.AdmissionPort = (*AdmissionService)(nil)
@@ -116,6 +117,19 @@ func (s *AdmissionService) WithConfigFence(generation int64, digest string) *Adm
 	s.configGen = generation
 	s.configDigest = digest
 	return s
+}
+
+// WithMetrics attaches an optional MetricsRecorder for confirmed T1 admission metrics.
+func (s *AdmissionService) WithMetrics(m application.MetricsRecorder) *AdmissionService {
+	s.metrics = m
+	return s
+}
+
+func (s *AdmissionService) recordAccepted(pipeline string) {
+	if s != nil && s.metrics != nil {
+		s.metrics.IncJobAccepted(pipeline)
+		s.metrics.IncJobStateTransition("admission", "accepted")
+	}
 }
 
 // Admit executes the canonical durable T1 admission and idempotency contract.
@@ -233,6 +247,7 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 		Payload:                  cmd.Payload(),
 		Metadata:                 cmd.Metadata(),
 		CorrelationID:            corrID,
+		TraceParent:              cmd.TraceParent(),
 		MaxAttempts:              snap.MaxProcessingAttempts,
 		ProcessingDeadline:       snap.ProcessingDeadline,
 		ReservedBytes:            reservedBytes,
@@ -249,6 +264,7 @@ func (s *AdmissionService) Admit(ctx context.Context, cmd application.AdmissionC
 		return application.AdmissionOutcome{}, s.wrapRetryAfter(err)
 	}
 	if res.Created {
+		s.recordAccepted(snap.Pipeline.String())
 		return application.AdmissionOutcome{
 			Status: application.AdmissionStatusCreated,
 			Job:    res.Record.Job,
@@ -323,6 +339,7 @@ func (s *AdmissionService) reconcileAmbiguousAdmission(
 		res.Record.Job.ProcessingAttempts == 0 &&
 		res.Record.Job.PublicationAttempts == 0 &&
 		res.Record.Job.FailureCode == nil {
+		s.recordAccepted(res.Record.Pipeline.String())
 		return application.AdmissionOutcome{
 			Status: application.AdmissionStatusCreated,
 			Job:    res.Record.Job,

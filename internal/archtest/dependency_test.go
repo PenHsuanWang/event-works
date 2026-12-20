@@ -127,7 +127,8 @@ func hasPrefixOrEqual(path, prefix string) bool {
 func isApplicationBase(path string) bool {
 	return hasPrefixOrEqual(path, "internal/application") &&
 		!hasPrefixOrEqual(path, "internal/application/execution") &&
-		!hasPrefixOrEqual(path, "internal/application/publication")
+		!hasPrefixOrEqual(path, "internal/application/publication") &&
+		!hasPrefixOrEqual(path, "internal/application/operations")
 }
 
 func familyChild(path, root string) (string, bool) {
@@ -197,6 +198,24 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 				})
 				continue
 			}
+			if hasPrefixOrEqual(imp, "github.com/prometheus/client_golang") &&
+				!hasPrefixOrEqual(importer, "internal/adapter/outbound/telemetry") {
+				violations = append(violations, violation{
+					Importer: importer,
+					Imported: imp,
+					Rule:     "Q-ARCH-03: github.com/prometheus/client_golang may be imported only by internal/adapter/outbound/telemetry",
+				})
+				continue
+			}
+			if hasPrefixOrEqual(imp, "go.opentelemetry.io/otel") &&
+				!hasPrefixOrEqual(importer, "internal/adapter/outbound/telemetry") {
+				violations = append(violations, violation{
+					Importer: importer,
+					Imported: imp,
+					Rule:     "Q-ARCH-03: go.opentelemetry.io/otel may be imported only by internal/adapter/outbound/telemetry",
+				})
+				continue
+			}
 
 			imported, impInternal := relPkg(imp)
 
@@ -249,31 +268,28 @@ func checkDependencyPolicy(pkgs []pkgInfo) []violation {
 					continue
 				}
 				if hasPrefixOrEqual(imported, "internal/application") {
-					// Application base and its non-execution/publication descendants must not import execution or publication.
+					// Application base and its non-execution/publication/operations descendants must not import those subpackages.
 					if isApplicationBase(importer) &&
 						(hasPrefixOrEqual(imported, "internal/application/execution") ||
-							hasPrefixOrEqual(imported, "internal/application/publication")) {
+							hasPrefixOrEqual(imported, "internal/application/publication") ||
+							hasPrefixOrEqual(imported, "internal/application/operations")) {
 						violations = append(violations, violation{
 							Importer: importer,
 							Imported: imported,
-							Rule:     "Q-ARCH-02: application base packages must not import execution or publication",
+							Rule:     "Q-ARCH-02: application base packages must not import execution, publication, or operations",
 						})
 					}
-					// Execution and publication must not import each other.
-					if hasPrefixOrEqual(importer, "internal/application/execution") &&
-						hasPrefixOrEqual(imported, "internal/application/publication") {
+					// Execution, publication, and operations must not cross-import each other.
+					if (hasPrefixOrEqual(importer, "internal/application/execution") &&
+						(hasPrefixOrEqual(imported, "internal/application/publication") || hasPrefixOrEqual(imported, "internal/application/operations"))) ||
+						(hasPrefixOrEqual(importer, "internal/application/publication") &&
+							(hasPrefixOrEqual(imported, "internal/application/execution") || hasPrefixOrEqual(imported, "internal/application/operations"))) ||
+						(hasPrefixOrEqual(importer, "internal/application/operations") &&
+							(hasPrefixOrEqual(imported, "internal/application/execution") || hasPrefixOrEqual(imported, "internal/application/publication"))) {
 						violations = append(violations, violation{
 							Importer: importer,
 							Imported: imported,
-							Rule:     "Q-ARCH-02: execution must not import publication",
-						})
-					}
-					if hasPrefixOrEqual(importer, "internal/application/publication") &&
-						hasPrefixOrEqual(imported, "internal/application/execution") {
-						violations = append(violations, violation{
-							Importer: importer,
-							Imported: imported,
-							Rule:     "Q-ARCH-02: publication must not import execution",
+							Rule:     "Q-ARCH-02: execution, publication, and operations must not cross-import each other",
 						})
 					}
 					continue
@@ -818,6 +834,34 @@ func TestDependencyPolicyPositiveAndNegativeFixtures(t *testing.T) {
 		{
 			name: "cmd_imports_processor",
 			pkg:  pkgInfo{ImportPath: modulePath + "/cmd/eventworks", Imports: []string{modulePath + "/internal/processor/transform"}},
+		},
+		{
+			name: "domain_imports_prometheus",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/domain", Imports: []string{"github.com/prometheus/client_golang/prometheus"}},
+		},
+		{
+			name: "application_imports_otel",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application", Imports: []string{"go.opentelemetry.io/otel/trace"}},
+		},
+		{
+			name: "operations_imports_execution",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/operations", Imports: []string{modulePath + "/internal/application/execution"}},
+		},
+		{
+			name: "operations_imports_publication",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/application/operations", Imports: []string{modulePath + "/internal/application/publication"}},
+		},
+		{
+			name: "bootstrap_imports_prometheus_directly",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/bootstrap", Imports: []string{"github.com/prometheus/client_golang/prometheus"}},
+		},
+		{
+			name: "httpapi_imports_otel_directly",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/inbound/httpapi", Imports: []string{"go.opentelemetry.io/otel"}},
+		},
+		{
+			name: "postgres_imports_telemetry_adapter",
+			pkg:  pkgInfo{ImportPath: modulePath + "/internal/adapter/outbound/postgres", Imports: []string{modulePath + "/internal/adapter/outbound/telemetry"}},
 		},
 	}
 

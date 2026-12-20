@@ -117,6 +117,8 @@ func TestBusinessConfigStrictJSONParsingAndEnvOverrides(t *testing.T) {
 		"EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS": "kafka-a.internal:9093, kafka-b.internal:9093",
 		"EVENTWORKS_KAFKA_CLIENT_ID":         "ew-override",
 		"EVENTWORKS_KAFKA_SASL_PASSWORD":     "override-secret",
+		"EVENTWORKS_CURSOR_HMAC_SECRET":      "sentinel-cursor-hmac-secret-0123456789abcdef",
+		"EVENTWORKS_DIAGNOSTICS_AUTH_TOKEN":  "sentinel-diag-auth-token-0123456789abcdef",
 	}
 	cfg, err := config.Load(func(k string) (string, bool) {
 		v, ok := env[k]
@@ -134,9 +136,15 @@ func TestBusinessConfigStrictJSONParsingAndEnvOverrides(t *testing.T) {
 	if len(cfg.Business.Kafka.BootstrapBrokers) != 2 || cfg.Business.Kafka.ClientID != "ew-override" {
 		t.Fatalf("env overrides not applied to Kafka config: %+v", cfg.Business.Kafka)
 	}
-	// Redaction check.
+	// Redaction check (including PR06 cursor HMAC secret and diagnostic auth token).
 	redacted := cfg.Business.String()
-	for _, secret := range []string{"top-secret-db", "top-secret-kafka-password", "override-secret"} {
+	for _, secret := range []string{
+		"top-secret-db",
+		"top-secret-kafka-password",
+		"override-secret",
+		"sentinel-cursor-hmac-secret",
+		"sentinel-diag-auth-token",
+	} {
 		if strings.Contains(redacted, secret) {
 			t.Fatalf("BusinessConfig.String leaked secret %q: %s", secret, redacted)
 		}
@@ -281,7 +289,12 @@ func TestF06StrictConfigNullTypesOverflowAndEnvOverrides(t *testing.T) {
 
 func TestDocumentedBusinessConfigExampleIsValid(t *testing.T) {
 	examplePath := filepath.Join("..", "..", "docs", "design", "draft", "business-config.example.json")
-	cfg, err := config.LoadBusinessConfigFile(examplePath, nil)
+	cfg, err := config.LoadBusinessConfigFile(examplePath, func(k string) (string, bool) {
+		if k == "EVENTWORKS_CURSOR_HMAC_SECRET" {
+			return "example-test-cursor-hmac-secret-32bytes!", true
+		}
+		return "", false
+	})
 	if err != nil {
 		t.Fatalf("LoadBusinessConfigFile(%s) failed: %v", examplePath, err)
 	}

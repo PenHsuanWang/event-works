@@ -35,6 +35,8 @@ type WorkerPoolConfig struct {
 	ClaimEligibility    application.JobClaimEligibility
 	EventIDGenerator    func() (domain.EventID, error)
 	RandUnit            func() float64
+	Metrics             application.MetricsRecorder
+	Tracer              application.Tracer
 }
 
 // Validate checks bounds and cross-field timing safety invariants.
@@ -135,6 +137,9 @@ type WorkerPool struct {
 	schemas     application.SchemaCompiler
 	eventIDFn   func() (domain.EventID, error)
 	randUnit    func() float64
+	metrics     application.MetricsRecorder
+	tracer      application.Tracer
+	activeCount atomic.Int32
 	slots       chan struct{}
 }
 
@@ -170,6 +175,14 @@ func NewWorkerPool(
 	if randUnit == nil {
 		randUnit = cryptoRandUnit
 	}
+	metrics := cfg.Metrics
+	if metrics == nil {
+		metrics = application.NopMetricsRecorder{}
+	}
+	tracer := cfg.Tracer
+	if tracer == nil {
+		tracer = application.NopTracer{}
+	}
 	return &WorkerPool{
 		cfg:         cfg,
 		store:       store,
@@ -181,8 +194,18 @@ func NewWorkerPool(
 		schemas:     schemas,
 		eventIDFn:   eventIDFn,
 		randUnit:    randUnit,
+		metrics:     metrics,
+		tracer:      tracer,
 		slots:       make(chan struct{}, cfg.WorkerSlots),
 	}, nil
+}
+
+// ActiveWorkers returns the current number of occupied processing worker slots.
+func (w *WorkerPool) ActiveWorkers() int {
+	if w == nil {
+		return 0
+	}
+	return int(w.activeCount.Load())
 }
 
 func (w *WorkerPool) claimBatch(ctx context.Context, batch int) ([]application.JobClaim, error) {
@@ -307,6 +330,22 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	startTime := time.Now()
+	nActive := int(w.activeCount.Add(1))
+	w.metrics.SetActiveWorkers(nActive)
+	defer func() {
+		nLeft := int(w.activeCount.Add(-1))
+		w.metrics.SetActiveWorkers(nLeft)
+	}()
+
+	procSpanCtx, procSpan, procTP := w.tracer.StartAsyncSpan(
+		ctx,
+		"worker.process_job",
+		application.SpanLink{TraceParent: claim.TraceParent},
+		"processing",
+	)
+	defer procSpan.End()
+	ctx = procSpanCtx
 
 	// Step 1: Resolve pinned historical pipeline revision (never reinterpret under newer active config).
 	snap, err := w.pipelines.GetRevision(ctx, claim.Pipeline, claim.Revision)
@@ -349,6 +388,7 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 				_, rErr := w.store.RenewLease(renewCtx, claim.JobID, claim.LeaseOwner, claim.LeaseFence, w.cfg.LeaseDuration)
 				if errors.Is(rErr, application.ErrStaleLease) {
 					leaseLost.Store(true)
+					w.metrics.IncLeaseLost("processing", "stale_fence")
 					cancelAttempt()
 					return
 				}
@@ -442,6 +482,20 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 		return w.handleAttemptInterruption(ctx, claim, err)
 	}
 
+	// Freeze approved W3C traceparent into immutable publication headers at initial T4 creation ONLY (Decision V).
+	eventHeaders := map[string]string{
+		"event_id":       eventID.String(),
+		"event_type":     snap.EventType,
+		"correlation_id": claim.CorrelationID.String(),
+	}
+	frozenTP := claim.TraceParent
+	if frozenTP.IsZero() && !procTP.IsZero() {
+		frozenTP = procTP
+	}
+	if !frozenTP.IsZero() {
+		eventHeaders["traceparent"] = frozenTP.String()
+	}
+
 	// Step 7: Atomic T4 commit under attempt-bounded context (F01) with exact reconciliation (F06).
 	commit := application.ResultAndOutboxCommit{
 		JobID:                  claim.JobID,
@@ -454,31 +508,43 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 		Topic:                  snap.Topic,
 		PartitionKey:           partKey,
 		EventValueBytes:        eventBytes,
-		EventHeaders:           map[string]string{"event_id": eventID.String(), "event_type": snap.EventType, "correlation_id": claim.CorrelationID.String()},
+		EventHeaders:           eventHeaders,
 		MaxPublicationAttempts: snap.MaxPublicationAttempts,
 		PublicationDeadline:    snap.PublicationDeadline,
 		MaxLogicalBytes:        w.cfg.MaxLogicalBytes,
 	}
 
 	t4Err := w.store.CommitResultAndOutbox(attemptCtx, commit)
+	if t4Err == nil {
+		w.metrics.ObserveProcessingDuration(snap.Processor.ID().String(), "processed", time.Since(startTime))
+		w.metrics.IncJobStateTransition("processing", "processed")
+		return nil
+	}
 	if errors.Is(t4Err, application.ErrAmbiguousCommit) {
 		recCtx, recCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer recCancel()
 		rec, recErr := w.store.ReconcileResultCommit(recCtx, claim.JobID, eventID, outBytes)
 		if recErr != nil {
+			procSpan.SetStatusError("AMBIGUOUS_T4")
 			return t4Err
 		}
 		switch rec.Status {
 		case application.ResultReconcileConfirmedSameAttempt:
+			w.metrics.ObserveProcessingDuration(snap.Processor.ID().String(), "processed", time.Since(startTime))
+			w.metrics.IncJobStateTransition("processing", "processed")
 			return nil
 		case application.ResultReconcileCommittedByOtherAttempt:
 			// Another valid attempt committed; never generate a replacement event or apply stale T5.
+			w.metrics.IncLeaseLost("processing", "stale_fence")
 			return application.ErrStaleLease
 		default:
 			// Unresolved ambiguous outcome: never apply stale T5 failure mutation.
+			procSpan.SetStatusError("AMBIGUOUS_T4")
 			return t4Err
 		}
 	}
+	procSpan.SetStatusError("T4_FAILED")
+	w.metrics.ObserveProcessingDuration(snap.Processor.ID().String(), "retryable_failure", time.Since(startTime))
 	return t4Err
 }
 

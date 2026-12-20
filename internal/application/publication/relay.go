@@ -43,6 +43,8 @@ type RelayPoolConfig struct {
 	// ClaimErrorReportInterval bounds repeated OnClaimError invocations in RunWithDrain
 	// to prevent log storms or unbounded volume (defaults to 1s when 0).
 	ClaimErrorReportInterval time.Duration
+	Metrics                  application.MetricsRecorder
+	Tracer                   application.Tracer
 }
 
 // Validate enforces bounded concurrency and cross-field timing safety invariants.
@@ -104,6 +106,9 @@ type RelayPool struct {
 	randUnit                 func() float64
 	onClaimError             func(err error, committedClaims int)
 	claimErrorReportInterval time.Duration
+	metrics                  application.MetricsRecorder
+	tracer                   application.Tracer
+	activeCount              atomic.Int32
 	slots                    chan struct{}
 }
 
@@ -141,6 +146,14 @@ func NewRelayPool(
 	if claimErrInterval == 0 {
 		claimErrInterval = defaultClaimErrorReportInterval
 	}
+	metrics := cfg.Metrics
+	if metrics == nil {
+		metrics = application.NopMetricsRecorder{}
+	}
+	tracer := cfg.Tracer
+	if tracer == nil {
+		tracer = application.NopTracer{}
+	}
 	return &RelayPool{
 		cfg:                      cfg,
 		store:                    store,
@@ -152,8 +165,18 @@ func NewRelayPool(
 		randUnit:                 randUnit,
 		onClaimError:             cfg.OnClaimError,
 		claimErrorReportInterval: claimErrInterval,
+		metrics:                  metrics,
+		tracer:                   tracer,
 		slots:                    make(chan struct{}, cfg.RelaySlots),
 	}, nil
+}
+
+// ActivePublishers returns the current number of occupied publication relay slots.
+func (r *RelayPool) ActivePublishers() int {
+	if r == nil {
+		return 0
+	}
+	return int(r.activeCount.Load())
 }
 
 func (r *RelayPool) claimBatch(ctx context.Context, batch int) ([]application.PublicationClaim, error) {
@@ -312,6 +335,28 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	startTime := time.Now()
+	nActive := int(r.activeCount.Add(1))
+	r.metrics.SetActivePublishers(nActive)
+	defer func() {
+		nLeft := int(r.activeCount.Add(-1))
+		r.metrics.SetActivePublishers(nLeft)
+	}()
+
+	var linkTP application.TraceParent
+	if rawTP, ok := claim.Record.Headers()["traceparent"]; ok {
+		if parsed, tpErr := application.ParseTraceParent(rawTP); tpErr == nil {
+			linkTP = parsed
+		}
+	}
+	pubSpanCtx, pubSpan, _ := r.tracer.StartAsyncSpan(
+		ctx,
+		"relay.publish_event",
+		application.SpanLink{TraceParent: linkTP},
+		"publication",
+	)
+	defer pubSpan.End()
+	ctx = pubSpanCtx
 
 	// Step 1: Enforce DB-authoritative publication deadline before attempting publish.
 	remaining := claim.Deadline.Sub(claim.DBNow)
@@ -346,6 +391,7 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 				)
 				if errors.Is(rErr, application.ErrStaleLease) {
 					leaseLost.Store(true)
+					r.metrics.IncLeaseLost("publication", "stale_fence")
 					cancelAttempt()
 					return
 				}
@@ -401,9 +447,11 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 		Receipt:    receipt,
 	})
 	if commitErr == nil {
+		r.recordConfirmedCompletion(claim, receipt, time.Since(startTime))
 		return nil
 	}
 	if errors.Is(commitErr, application.ErrStaleLease) {
+		r.metrics.IncLeaseLost("publication", "stale_fence")
 		return application.ErrStaleLease
 	}
 
@@ -419,11 +467,22 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 		rec, recErr := r.store.ReconcilePublicationReceipt(recCtx, claim.Record.JobID(), claim.Record.EventID(), receipt)
 		if recErr == nil && (rec.Status == application.PublicationReconcileConfirmedSameReceipt ||
 			rec.Status == application.PublicationReconcileCommittedByOtherReceipt) {
+			r.recordConfirmedCompletion(claim, receipt, time.Since(startTime))
 			return nil
 		}
+		pubSpan.SetStatusError("AMBIGUOUS_T7")
 		return application.ErrAmbiguousCommit
 	}
+	pubSpan.SetStatusError("T7_FAILED")
 	return commitErr
+}
+
+func (r *RelayPool) recordConfirmedCompletion(claim application.PublicationClaim, receipt application.PublishReceipt, attemptDur time.Duration) {
+	r.metrics.ObservePublicationDuration("completed", attemptDur)
+	r.metrics.IncJobStateTransition("publication", "completed")
+	if !claim.JobCreatedAt.IsZero() && !receipt.AckedAt.IsZero() {
+		r.metrics.ObserveJobEndToEndDuration(claim.Pipeline.String(), "completed", receipt.AckedAt.Sub(claim.JobCreatedAt))
+	}
 }
 
 func (r *RelayPool) recordFailure(

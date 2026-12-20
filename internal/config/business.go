@@ -71,6 +71,9 @@ type BusinessConfig struct {
 	Authz                 AuthzConfig
 	Runtime               DurableRuntimeConfig
 	Kafka                 KafkaConfig
+	Operations            OperationsConfig
+	Telemetry             TelemetryConfig
+	Diagnostics           DiagnosticsConfig
 	Pipelines             []PipelineConfig
 	BaseDir               string
 }
@@ -78,8 +81,10 @@ type BusinessConfig struct {
 // String redacts all secret-bearing fields so logging never leaks credentials.
 func (c BusinessConfig) String() string {
 	return fmt.Sprintf(
-		"BusinessConfig{ConfigGeneration:%d, HTTPAddr:%q, AuthIssuer:%q, Pipelines:%d, Postgres:%s, Kafka:%s}",
-		c.ConfigGeneration, c.HTTPAddr, c.Auth.Issuer, len(c.Pipelines), c.Runtime.Postgres.String(), c.Kafka.String(),
+		"BusinessConfig{ConfigGeneration:%d, HTTPAddr:%q, AuthIssuer:%q, Pipelines:%d, Postgres:%s, Kafka:%s, Operations:%s, Telemetry:%s, Diagnostics:%s}",
+		c.ConfigGeneration, c.HTTPAddr, c.Auth.Issuer, len(c.Pipelines),
+		c.Runtime.Postgres.String(), c.Kafka.String(),
+		c.Operations.String(), c.Telemetry.String(), c.Diagnostics.String(),
 	)
 }
 
@@ -113,6 +118,26 @@ func (c BusinessConfig) Validate() error {
 	if c.Kafka.DeliveryTimeout > c.Runtime.PublishDeliveryTimeout {
 		return fmt.Errorf("kafka.delivery_timeout (%s) must not exceed runtime.publish_delivery_timeout (%s)",
 			c.Kafka.DeliveryTimeout, c.Runtime.PublishDeliveryTimeout)
+	}
+	ops := c.Operations
+	if ops.BacklogProbeInterval == 0 {
+		ops.BacklogProbeInterval = DefaultOperationsConfig().BacklogProbeInterval
+	}
+	if ops.KafkaProbeInterval == 0 {
+		ops.KafkaProbeInterval = DefaultOperationsConfig().KafkaProbeInterval
+	}
+	if err := ops.Validate(c.Runtime.Postgres.RequireTLS); err != nil {
+		return err
+	}
+	tel := c.Telemetry
+	if tel.MaxQueueSize == 0 && tel.MaxExportBatchSize == 0 && tel.ExportTimeout == 0 && strings.TrimSpace(tel.OTLPEndpoint) == "" {
+		tel = DefaultTelemetryConfig()
+	}
+	if err := tel.Validate(); err != nil {
+		return err
+	}
+	if err := c.Diagnostics.Validate(); err != nil {
+		return err
 	}
 	if len(c.Pipelines) == 0 || len(c.Pipelines) > MaxConfiguredPipelines {
 		return fmt.Errorf("pipelines must contain 1..%d entries", MaxConfiguredPipelines)
@@ -190,17 +215,21 @@ func ParseBusinessConfigJSON(raw []byte, baseDir string, lookup func(string) (st
 	}
 	root, err := decodeStrictObjectMap(raw, "config", keySet(
 		"config_generation", "allow_revision_rollback",
-		"http_addr", "http_limits", "auth", "authz", "postgres", "kafka", "runtime", "pipelines",
+		"http_addr", "http_limits", "auth", "authz", "postgres", "kafka", "runtime",
+		"operations", "telemetry", "diagnostics", "pipelines",
 	))
 	if err != nil {
 		return nil, err
 	}
 
 	cfg := &BusinessConfig{
-		HTTPLimits: DefaultHTTPAdmissionLimits(),
-		Runtime:    DefaultDurableRuntimeConfig(),
-		Kafka:      DefaultKafkaConfig(),
-		BaseDir:    baseDir,
+		HTTPLimits:  DefaultHTTPAdmissionLimits(),
+		Runtime:     DefaultDurableRuntimeConfig(),
+		Kafka:       DefaultKafkaConfig(),
+		Operations:  DefaultOperationsConfig(),
+		Telemetry:   DefaultTelemetryConfig(),
+		Diagnostics: DefaultDiagnosticsConfig(),
+		BaseDir:     baseDir,
 	}
 
 	gen, hasGen, err := decodeInt64BoundedField(root, "config_generation", 1, MaxConfigGeneration)
@@ -261,6 +290,21 @@ func ParseBusinessConfigJSON(raw []byte, baseDir string, lookup func(string) (st
 			return nil, err
 		}
 	}
+	if rawOps, ok := root["operations"]; ok {
+		if err := parseOperationsSection(rawOps, &cfg.Operations, lookup); err != nil {
+			return nil, err
+		}
+	}
+	if rawTel, ok := root["telemetry"]; ok {
+		if err := parseTelemetrySection(rawTel, &cfg.Telemetry); err != nil {
+			return nil, err
+		}
+	}
+	if rawDiag, ok := root["diagnostics"]; ok {
+		if err := parseDiagnosticsSection(rawDiag, &cfg.Diagnostics, lookup); err != nil {
+			return nil, err
+		}
+	}
 
 	rawPipelines, ok := root["pipelines"]
 	if !ok {
@@ -317,6 +361,24 @@ func ParseBusinessConfigJSON(raw []byte, baseDir string, lookup func(string) (st
 				return nil, fmt.Errorf("EVENTWORKS_KAFKA_SASL_PASSWORD override must not be empty")
 			}
 			cfg.Kafka.SASLPassword = v
+		}
+		if v, ok := lookup("EVENTWORKS_CURSOR_HMAC_SECRET"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_CURSOR_HMAC_SECRET override must not be empty")
+			}
+			cfg.Operations.CursorHMACSecret = v
+		}
+		if v, ok := lookup("EVENTWORKS_DIAGNOSTICS_AUTH_TOKEN"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_DIAGNOSTICS_AUTH_TOKEN override must not be empty")
+			}
+			cfg.Diagnostics.AuthToken = v
+		}
+		if v, ok := lookup("EVENTWORKS_OTLP_ENDPOINT"); ok {
+			if strings.TrimSpace(v) == "" {
+				return nil, fmt.Errorf("EVENTWORKS_OTLP_ENDPOINT override must not be empty")
+			}
+			cfg.Telemetry.OTLPEndpoint = v
 		}
 	}
 

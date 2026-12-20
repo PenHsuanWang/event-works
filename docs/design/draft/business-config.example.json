@@ -35,8 +35,36 @@
         "allowed_pipelines": [
           "transform-demo"
         ]
+      },
+      "operator": {
+        "capabilities": [
+          "jobs:read:all",
+          "jobs:read:payload",
+          "jobs:retry:processing",
+          "jobs:retry:publication",
+          "ops:overview:read",
+          "ops:runtime:read"
+        ],
+        "allow_all_pipelines": true
       }
     }
+  },
+  "operations": {
+    "cursor_hmac_secret_env": "EVENTWORKS_CURSOR_HMAC_SECRET",
+    "backlog_probe_interval_ms": 5000,
+    "kafka_probe_interval_ms": 10000
+  },
+  "telemetry": {
+    "build_version": "0.6.0-dev",
+    "require_tls": true,
+    "sample_ratio": 0.1,
+    "max_queue_size": 2048,
+    "max_export_batch_size": 512,
+    "export_timeout_ms": 3000
+  },
+  "diagnostics": {
+    "addr": "",
+    "enable_pprof": false
   },
   "postgres": {
     "dsn": "postgres://ew_runtime:CHANGE_ME_VIA_EVENTWORKS_DATABASE_DSN@db.example.invalid:5432/eventworks?sslmode=verify-full",

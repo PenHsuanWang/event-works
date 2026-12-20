@@ -245,6 +245,15 @@ func (p *Producer) Publish(ctx context.Context, record application.PublicationRe
 	return receipt, nil
 }
 
+// Ping performs a bounded, read-only broker connectivity check (zero topic administration)
+// for cached runtime diagnostics (Decision W).
+func (p *Producer) Ping(ctx context.Context) error {
+	if p == nil || p.client == nil {
+		return fmt.Errorf("kafka producer closed: %w", application.ErrDependencyUnavailable)
+	}
+	return p.client.Ping(ctx)
+}
+
 // Close flushes/closes the underlying reusable franz-go client safely.
 // Callers must stop new relay claims and await active Publish calls before calling Close.
 func (p *Producer) Close() {
