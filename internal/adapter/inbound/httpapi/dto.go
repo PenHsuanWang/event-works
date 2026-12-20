@@ -21,17 +21,19 @@ type ErrorResponse struct {
 // JobResponse is the bounded transport DTO returned for 202 Created and 200 Replayed
 // admission outcomes as well as minimal job status queries.
 type JobResponse struct {
-	JobID               string  `json:"job_id"`
-	Status              string  `json:"status"`
-	StatusURL           string  `json:"status_url"`
-	Pipeline            string  `json:"pipeline,omitempty"`
-	Revision            string  `json:"revision,omitempty"`
-	CorrelationID       string  `json:"correlation_id,omitempty"`
-	CreatedAt           string  `json:"created_at,omitempty"`
-	UpdatedAt           string  `json:"updated_at,omitempty"`
-	ProcessingAttempts  *int    `json:"processing_attempts,omitempty"`
-	PublicationAttempts *int    `json:"publication_attempts,omitempty"`
-	FailureCode         *string `json:"failure_code,omitempty"`
+	JobID                 string  `json:"job_id"`
+	Status                string  `json:"status"`
+	StatusURL             string  `json:"status_url"`
+	Pipeline              string  `json:"pipeline,omitempty"`
+	Revision              string  `json:"revision,omitempty"`
+	CorrelationID         string  `json:"correlation_id,omitempty"`
+	CreatedAt             string  `json:"created_at,omitempty"`
+	UpdatedAt             string  `json:"updated_at,omitempty"`
+	ProcessingAttempts    *int    `json:"processing_attempts,omitempty"`
+	PublicationAttempts   *int    `json:"publication_attempts,omitempty"`
+	ProcessingGeneration  *int    `json:"processing_generation,omitempty"`
+	PublicationGeneration *int    `json:"publication_generation,omitempty"`
+	FailureCode           *string `json:"failure_code,omitempty"`
 }
 
 func jobResponseFromSnapshot(s application.JobSnapshot) JobResponse {
@@ -57,6 +59,14 @@ func jobResponseFromSnapshot(s application.JobSnapshot) JobResponse {
 	if s.PublicationAttempts > 0 || !s.CreatedAt.IsZero() {
 		puba := s.PublicationAttempts
 		resp.PublicationAttempts = &puba
+	}
+	if s.ProcessingGeneration > 0 {
+		pg := s.ProcessingGeneration
+		resp.ProcessingGeneration = &pg
+	}
+	if s.PublicationGeneration > 0 {
+		pubg := s.PublicationGeneration
+		resp.PublicationGeneration = &pubg
 	}
 	return resp
 }
