@@ -1,6 +1,6 @@
 # Operations API, observability and diagnostic design
 
-Status: proposed PR06, read-only core and explicit retry controls. HTTP paths/status contract in [HTTP](../contracts/http-api.md); UI deferred in [operations UX](../product/operations-ui.md). Do not conflate UI with observability system.
+Status: implemented in EW-PR06 (`feature/ew-pr06-operations`, Decisions S–W, gated behind `EVENTWORKS_BUSINESS_ENABLED=true`; default Foundation runtime remains health-only). HTTP paths/status contract in [active OpenAPI](../../api/openapi.yaml) and [HTTP](../contracts/http-api.md); UI remains deferred in [operations UX](../product/operations-ui.md). Physical retention purge and production SLO/alert thresholds remain PR07+.
 
 ## Query surfaces
 | View | Required data | Authorization |
@@ -16,7 +16,7 @@ Status: proposed PR06, read-only core and explicit retry controls. HTTP paths/st
 
 Use keyset pagination and bounded date ranges, SQL indexed projection; no `SELECT *` or payload in list results. Status age/observed_at surfaced, not false real-time certainty. No direct UI DB/Kafka. Polling first; SSE optional later, no pod-local durable notifications. Request correlation ID generated/validated, returned in errors/logs, propagates in worker context via persisted bounded metadata. Trace across async job using links or safe stored context; no secret headers, no raw payload, no unbounded baggage. Use slog JSON, severity, event/action, component, sanitized code, job/event IDs only in logs (not metrics), duration, version, attempt. No debug payload by default. Logging volume rate limited for repetitive outage; never sample away required audit.
 
-## Metrics candidate names (not implemented)
+## Metrics implemented (PR06, `internal/adapter/outbound/telemetry`)
 | Metric | Type / labels | Meaning |
 |---|---|---|
 | eventworks_http_requests_total | counter route template, method, status class | admission/query outcome |

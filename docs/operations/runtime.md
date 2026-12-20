@@ -1,6 +1,6 @@
 # Deployment, observability and operations
 
-Status: current foundation commands and proposed production design. See [verification](../verification.md).
+Status: Foundation health-only commands default ON; PR05 durable business pipeline and PR06 operations API, Prometheus metrics, OpenTelemetry tracing, and separate protected diagnostic listener implemented behind explicit `EVENTWORKS_BUSINESS_ENABLED=true` + `EVENTWORKS_CONFIG_FILE` (`feature/ew-pr06-operations`). Production VM/Kubernetes deployment and SLOs remain PR07. See [verification](../verification.md).
 
 Current: `make check`, `make race`, `make run`; `docker compose config --quiet`, `docker compose up -d --build`, curl health/ready, inspect logs and stop/down. Compose only app container, loopback host exposure. No Kafka/PG infrastructure deployed. Go version from `.go-version`, CGO-disabled binary, non-root image. Exact Docker execution still pending at baseline.
 

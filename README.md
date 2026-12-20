@@ -4,7 +4,7 @@
 
 EventWorks is a domain-agnostic Go backend designed to let external applications submit structured JSON, execute approved business logic and publish reliable business events to an externally managed Kafka cluster. The application is designed to own execution, persistence, retry policy and delivery evidence, so callers do not need Kafka credentials or knowledge of its transport details.
 
-**Current status: Foundation default ON; PR02–PR05 end-to-end durable business pipeline implemented behind explicit opt-in (`EVENTWORKS_BUSINESS_ENABLED=true`, default `false`).** Running the binary with default settings starts only the health/readiness HTTP server (`POST/GET /api/v1/jobs*` return `404`). Under explicit configuration (`EVENTWORKS_BUSINESS_ENABLED=true` + `EVENTWORKS_CONFIG_FILE`), authenticated REST admission, PostgreSQL durable execution/outbox, and Kafka publication relay are active. Operations/list APIs (PR06), production deployment/SLOs (PR07), and web UI (PR08) remain planned/deferred. See [implementation status](docs/implementation-status.md) and [verification evidence](docs/verification.md). No production-readiness claim.
+**Current status: Foundation default ON; PR02–PR06 durable business pipeline, operations APIs, and observability implemented behind explicit opt-in (`EVENTWORKS_BUSINESS_ENABLED=true`, default `false`).** Running the binary with default settings starts only the health/readiness HTTP server (`/api/v1/*`, `/metrics`, and `/debug/pprof/*` return `404`). Under explicit configuration (`EVENTWORKS_BUSINESS_ENABLED=true` + `EVENTWORKS_CONFIG_FILE`), authenticated REST admission, PostgreSQL durable execution/outbox, Kafka publication relay, scoped operations query/retry APIs, Prometheus metrics, OpenTelemetry tracing, and a separate protected diagnostic listener are available. Production deployment/SLOs (PR07) and web UI (PR08) remain planned/deferred. See [implementation status](docs/implementation-status.md) and [verification evidence](docs/verification.md). No production-readiness claim.
 
 ## Contents
 
@@ -34,12 +34,11 @@ The table is a navigation summary, not release certification. Implemented means 
 | Make build/test tooling, basic GitHub Actions CI, documentation checker | Available | PR01 / DOC01 |
 | Non-root Docker image definition and loopback-only Compose | Configured; runtime qualification pending | PR01 |
 | Domain invariants, versioned processor registry, reference pass-through and transform | Implemented (merged PR #6) | PR02 |
-| Architecture import/conformance tests (`Q-ARCH-01`–`07`) | Implemented across domain, application, processors, HTTP/auth/schema, PostgreSQL, and Kafka | PR02–05 |
+| Architecture import/conformance tests (`Q-ARCH-01`–`07`) | Implemented across domain, application, processors, HTTP/auth/schema, PostgreSQL, Kafka, and telemetry | PR02–06 |
 | Authenticated REST, authorization, strict JSON and Draft 2020-12 schema validation | Implemented (merged PR #7; gated activation in PR05, default OFF => `404`) | PR03–05 |
 | Durable job admission, scoped idempotency, PostgreSQL, worker leases/fencing and atomic result/outbox | Implemented (merged PR #8; real PG 16.13 verified) | PR04 |
-| Kafka producer (`franz-go`), immutable event, ACK receipt, publication retry/recovery and gated activation | Implemented (PR05 candidate; real PG 16.13 + Kafka 3.9.0 verified; default OFF; container rebuild pending) | PR05 |
-| Minimal authenticated `GET /api/v1/jobs/{id}` status query | Implemented (PR05 candidate; gated with business activation) | PR05 |
-| Richer operations APIs (lists, payloads, operator retry HTTP), metrics, traces and private diagnostics | Planned | PR06 |
+| Kafka producer (`franz-go`), immutable event, ACK receipt, publication retry/recovery and gated activation | Implemented (merged PR #9 `ad22238`; real Kafka 3.9.0 verified at `29640a4`; default OFF; latest-HEAD Kafka rerun & container rebuild pending) | PR05 |
+| Scoped operations query/payload/timeline/pipeline/publication/overview/runtime APIs, audited retries, Prometheus metrics, OTel tracing, and separate protected diagnostics | Implemented (PR06 candidate; real PG 16.13 + HTTP + Prometheus/OTLP Q-06A/B verified; default OFF; latest-HEAD Kafka & container rebuild pending) | PR06 |
 | Retention, capacity limits, redaction and access control | Core admission capacity/redaction/authz implemented (PR03–05); retention/prod sizing planned | PR03–07 |
 | VM/Kubernetes qualification, security, fault recovery and load tests | Planned | PR07 |
 | Browser operations UI | Deferred | PR08 |
@@ -140,12 +139,12 @@ See [job persistence](docs/contracts/job-persistence.md), [execution/recovery](d
 |---|---|
 | Runtime | Go, exact version in [.go-version](.go-version); stdlib HTTP and slog |
 | Build | GNU Make, Go toolchain, CGO-disabled application binary |
-| Interface | REST JSON; [active OpenAPI](api/openapi.yaml) 3.1 (Foundation health default; gated `POST /api/v1/jobs` & minimal `GET /api/v1/jobs/{id}`) |
+| Interface | REST JSON; [active OpenAPI](api/openapi.yaml) 3.1 (`v0.3.0`: Foundation health default; 12 gated `/api/v1/*` admission, operations query, and audited retry routes) |
 | Auth & Schema | `golang-jwt/jwt/v5` (JWT/JWKS) and `santhosh-tekuri/jsonschema/v6` (local Draft 2020-12) |
-| Persistence | PostgreSQL 16+ with `jackc/pgx/v5` (`pgxpool`) and reviewed versioned SQL migrations (`migrations/0001–0004`) |
+| Persistence | PostgreSQL 16+ with `jackc/pgx/v5` (`pgxpool`) and reviewed versioned SQL migrations (`migrations/0001–0005`) |
 | Publication | External Kafka (producer-only) with `twmb/franz-go` (`pkg/kgo`, `pkg/sasl/{plain,scram}`) |
 | Deployment | Docker/Compose definition exists; VM/Kubernetes app-only deployment planned (PR07) |
-| Telemetry | JSON logs (`slog`) and dependency-aware business `/readyz` now; metrics/tracing planned (PR06) |
+| Telemetry | JSON logs (`slog`), Prometheus (`client_golang v1.25.0`), OpenTelemetry (`otel v1.48.0` OTLP/HTTP), separate protected diagnostics listener (`internal/adapter/outbound/telemetry`) |
 | UI | Deferred, separate design approval (PR08) |
 | Engineering | GitHub PRs, Actions, doccheck, specification-driven work packages |
 
@@ -222,6 +221,9 @@ Compose starts only EventWorks, not PostgreSQL or Kafka. The container is config
 | `EVENTWORKS_KAFKA_BOOTSTRAP_SERVERS` | *(from config file)* | Optional explicit comma-separated Kafka bootstrap broker override. |
 | `EVENTWORKS_KAFKA_CLIENT_ID` | *(from config file)* | Optional explicit Kafka client ID override. |
 | `EVENTWORKS_KAFKA_SASL_USERNAME` / `EVENTWORKS_KAFKA_SASL_PASSWORD` | *(from config file)* | Optional explicit Kafka SASL credential overrides (secrets). |
+| `EVENTWORKS_CURSOR_SIGNING_SECRET` | *(from config file)* | Optional explicit `>= 32B` HMAC-SHA256 cursor signing secret override (secret). |
+| `EVENTWORKS_DIAGNOSTICS_AUTH_TOKEN` | *(from config file)* | Optional explicit `>= 32B` diagnostic listener Bearer token override (secret). |
+| `EVENTWORKS_OTLP_ENDPOINT` | *(from config file)* | Optional explicit OTLP/HTTP trace exporter endpoint override. |
 
 ```bash
 EVENTWORKS_HTTP_ADDR=127.0.0.1:9090 make run
@@ -242,7 +244,8 @@ The current transport contract is [api/openapi.yaml](api/openapi.yaml).
 | GET | `/readyz` | 200 ready or 503 not_ready (business mode reflects PostgreSQL & shared capacity gate) |
 | HEAD | `/readyz` | Same status as GET, no response body |
 | POST | `/api/v1/jobs` | 404 in default Foundation mode; authenticated durable admission (202/200/409) when `EVENTWORKS_BUSINESS_ENABLED=true` |
-| GET | `/api/v1/jobs/{id}` | 404 in default Foundation mode; authenticated minimal job status when `EVENTWORKS_BUSINESS_ENABLED=true` |
+| GET | `/api/v1/jobs`, `/api/v1/jobs/{id}`, `/input`, `/result`, `/events`, `/pipelines`, `/publications`, `/publications/{id}`, `/overview`, `/runtime/status` | 404 in default Foundation mode; authenticated scoped operations queries when `EVENTWORKS_BUSINESS_ENABLED=true` (see [api/openapi.yaml](api/openapi.yaml)) |
+| POST | `/api/v1/jobs/{id}/retry`, `/api/v1/publications/{id}/retry` | 404 in default Foundation mode; authenticated audited phase-specific retries when `EVENTWORKS_BUSINESS_ENABLED=true` |
 
 ### Future business submission (illustrative contract only)
 
@@ -266,19 +269,20 @@ Current major paths (not an exhaustive tree):
 cmd/eventworks/main.go               Process entry, signals, exit
 internal/bootstrap/                  Composition root, Foundation & gated business runtime, E2E/drain/isolation tests
 internal/config/                     Typed env/strict-JSON config & HTTP/JWT/PG/Kafka/runtime validation
-internal/adapter/inbound/httpapi/    Health/readiness router, admission & minimal job-query handlers
+internal/adapter/inbound/httpapi/    Health/readiness router, admission, operations query & audited retry handlers
 internal/adapter/inbound/authjwt/    JWT Bearer verifier & bounded HTTPS JWKS adapter
 internal/adapter/outbound/schema/    Local-only JSON Schema Draft 2020-12 compiler & validator
-internal/adapter/outbound/postgres/  PostgreSQL 16+ persistence, migrations & T1–T9 store
+internal/adapter/outbound/postgres/  PostgreSQL 16+ persistence, migrations, T1–T9 store & scoped operations projections
 internal/adapter/outbound/kafka/     Producer-only franz-go Kafka outbound adapter
+internal/adapter/outbound/telemetry/ Prometheus metrics, OpenTelemetry OTLP/HTTP tracer & separate protected diagnostics listener
 internal/domain/                     Pure identities, errors, job/publication state machine
-internal/application/                Ports, strict JSON, immutable ProcessorRegistry, execution/ worker, publication/ relay
+internal/application/                Ports, strict JSON, immutable ProcessorRegistry, execution/, publication/, operations/
 internal/processor/passthrough/      Reference pass-through processor and tests
 internal/processor/transform/        Reference transform processor and tests
 internal/archtest/                   Executable ADR-009 dependency conformance tests
-migrations/                          Embedded versioned PostgreSQL SQL migrations (0001–0004)
+migrations/                          Embedded versioned PostgreSQL SQL migrations (0001–0005)
 schemas/                             Approved synthetic reference JSON Schemas (Draft 2020-12)
-api/openapi.yaml                     Active HTTP contract (Foundation health + gated PR05 business routes)
+api/openapi.yaml                     Active HTTP contract v0.3.0 (Foundation health + 12 gated PR05–PR06 business/ops routes)
 tools/doccheck/                      Documentation checker/tests
 docs/                                Canonical engineering knowledge
 .github/workflows/                   Basic CI and manual qualification
@@ -288,7 +292,6 @@ Makefile, Dockerfile, compose.yaml   Build / runtime configuration
 Target additions (not present yet; create only when needed):
 
 ```text
-internal/observability/              Boundary instrumentation (PR06)
 deploy/kubernetes/                   App-only deployment (PR07)
 web/                                 Deferred operations UI (PR08)
 ```
@@ -393,7 +396,7 @@ If editing checker code, separately check its formatting with `gofmt -l tools/do
 | M3 Operations | PR06–07 | Observability, ops API, VM/K8s and production qualification |
 | Optional UI | PR08 | Deferred browser operations portal |
 
-Next implementation after EW-PR05 review/merge is [EW-PR06](docs/engineering/work-packages/ew-pr06.md) (observability and operations APIs). No production release until actual governed integration, container qualification, and agreed security, recovery and performance gates; no invented capacity or SLO claims. The [roadmap](docs/roadmap.md) is authoritative for sequencing and [decision register](docs/design/decisions.md) for open decisions.
+Next implementation after EW-PR06 review/merge is [EW-PR07](docs/engineering/work-packages/ew-pr07.md) (VM/Kubernetes deployment, physical retention, and production qualification), subject to closing outstanding container and real Kafka qualification gates. No production release until actual governed integration, container qualification, and agreed security, recovery and performance gates; no invented capacity or SLO claims. The [roadmap](docs/roadmap.md) is authoritative for sequencing and [decision register](docs/design/decisions.md) for open decisions.
 
 ## Documentation and governance
 
