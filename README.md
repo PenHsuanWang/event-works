@@ -139,7 +139,7 @@ See [job persistence](docs/contracts/job-persistence.md), [execution/recovery](d
 |---|---|
 | Runtime | Go, exact version in [.go-version](.go-version); stdlib HTTP and slog |
 | Build | GNU Make, Go toolchain, CGO-disabled application binary |
-| Interface | REST JSON; [active OpenAPI](api/openapi.yaml) 3.1 (`v0.3.0`: Foundation health default; 12 gated `/api/v1/*` admission, operations query, and audited retry routes) |
+| Interface | REST JSON; [active OpenAPI](api/openapi.yaml) 3.1 (`v0.3.0`: Foundation health default; 13 gated `/api/v1/*` method+path routes across 12 paths) |
 | Auth & Schema | `golang-jwt/jwt/v5` (JWT/JWKS) and `santhosh-tekuri/jsonschema/v6` (local Draft 2020-12) |
 | Persistence | PostgreSQL 16+ with `jackc/pgx/v5` (`pgxpool`) and reviewed versioned SQL migrations (`migrations/0001–0005`) |
 | Publication | External Kafka (producer-only) with `twmb/franz-go` (`pkg/kgo`, `pkg/sasl/{plain,scram}`) |
@@ -282,7 +282,7 @@ internal/processor/transform/        Reference transform processor and tests
 internal/archtest/                   Executable ADR-009 dependency conformance tests
 migrations/                          Embedded versioned PostgreSQL SQL migrations (0001–0005)
 schemas/                             Approved synthetic reference JSON Schemas (Draft 2020-12)
-api/openapi.yaml                     Active HTTP contract v0.3.0 (Foundation health + 12 gated PR05–PR06 business/ops routes)
+api/openapi.yaml                     Active HTTP contract v0.3.0 (Foundation health + 13 gated PR05–PR06 method+path routes across 12 /api/v1/* paths)
 tools/doccheck/                      Documentation checker/tests
 docs/                                Canonical engineering knowledge
 .github/workflows/                   Basic CI and manual qualification

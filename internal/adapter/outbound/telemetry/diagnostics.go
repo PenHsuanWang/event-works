@@ -19,8 +19,10 @@ import (
 const (
 	// MinDiagnosticTokenBytes enforces minimum entropy length for static diagnostic bearer tokens.
 	MinDiagnosticTokenBytes = 32
-	// MaxPprofSeconds caps CPU/trace profiling duration on the protected diagnostic listener (Decision W).
+	// MaxPprofSeconds caps CPU/trace/delta profiling duration on the protected diagnostic listener (Decision W / F06).
 	MaxPprofSeconds = 30
+	// MaxPprofDebug caps pprof debug verbosity level (0..2) on named profile handlers (F06).
+	MaxPprofDebug = 2
 )
 
 // DiagnosticsServerConfig configures the separate protected diagnostic HTTP listener (Decision W).
@@ -84,14 +86,20 @@ func (c DiagnosticsServerConfig) Validate() error {
 
 // DiagnosticsServer wraps the dedicated protected diagnostics listener.
 type DiagnosticsServer struct {
-	server *http.Server
-	useTLS bool
-	cert   string
-	key    string
+	server       *http.Server
+	useTLS       bool
+	hasAuthToken bool
 }
 
-// NewDiagnosticsServer validates configuration and builds a dedicated http.ServeMux
-// with bounded timeouts, constant-time bearer auth, and concurrency/duration-capped pprof.
+type pprofParamPolicy struct {
+	allowSeconds bool
+	allowDebug   bool
+}
+
+// NewDiagnosticsServer validates configuration, eagerly loads and validates any
+// configured TLS certificate/key pair BEFORE startup activation (F03), and builds
+// a dedicated http.ServeMux with bounded timeouts, constant-time bearer auth, and
+// strictly allowlisted concurrency/duration-capped pprof endpoints (F06).
 func NewDiagnosticsServer(cfg DiagnosticsServerConfig) (*DiagnosticsServer, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -100,47 +108,90 @@ func NewDiagnosticsServer(cfg DiagnosticsServerConfig) (*DiagnosticsServer, erro
 		return nil, nil
 	}
 
+	useTLS := strings.TrimSpace(cfg.TLSCertFile) != ""
+	var tlsCfg *tls.Config
+	if useTLS {
+		pair, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load diagnostics TLS key pair: %w", application.ErrInvalidConfig)
+		}
+		tlsCfg = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{pair},
+		}
+	}
+
 	mux := http.NewServeMux()
-	requireAuthForMetrics := len(cfg.AuthToken) > 0
+	hasToken := len(cfg.AuthToken) > 0
 	metricsHandler := cfg.MetricsHandler
-	if requireAuthForMetrics {
+	if hasToken {
 		metricsHandler = requireStaticBearer(cfg.AuthToken, metricsHandler)
 	}
 	mux.Handle("GET /metrics", noStoreMiddleware(metricsHandler))
 
 	if cfg.EnablePprof {
 		pprofSem := make(chan struct{}, 1)
-		wrapPprof := func(next http.Handler, capSeconds bool) http.Handler {
-			return noStoreMiddleware(requireStaticBearer(cfg.AuthToken, boundPprof(pprofSem, capSeconds, next)))
+		wrapPprof := func(next http.Handler, policy pprofParamPolicy) http.Handler {
+			return noStoreMiddleware(requireStaticBearer(cfg.AuthToken, boundPprof(pprofSem, policy, next)))
 		}
-		mux.Handle("GET /debug/pprof/", wrapPprof(http.HandlerFunc(pprof.Index), false))
-		mux.Handle("GET /debug/pprof/cmdline", wrapPprof(http.HandlerFunc(pprof.Cmdline), false))
-		mux.Handle("GET /debug/pprof/profile", wrapPprof(http.HandlerFunc(pprof.Profile), true))
-		mux.Handle("GET /debug/pprof/symbol", wrapPprof(http.HandlerFunc(pprof.Symbol), false))
-		mux.Handle("GET /debug/pprof/trace", wrapPprof(http.HandlerFunc(pprof.Trace), true))
+		// F06: Exact root match "{$}" prevents subtree routing from bypassing restrictions
+		// via pprof.Index dynamic runtime/pprof.Lookup dispatch. /debug/pprof/cmdline is
+		// intentionally omitted to avoid disclosing process command-line flags/paths.
+		mux.Handle("GET /debug/pprof/{$}", wrapPprof(http.HandlerFunc(pprof.Index), pprofParamPolicy{}))
+		mux.Handle("GET /debug/pprof/profile", wrapPprof(http.HandlerFunc(pprof.Profile), pprofParamPolicy{allowSeconds: true}))
+		mux.Handle("GET /debug/pprof/trace", wrapPprof(http.HandlerFunc(pprof.Trace), pprofParamPolicy{allowSeconds: true}))
+		mux.Handle("GET /debug/pprof/symbol", wrapPprof(http.HandlerFunc(pprof.Symbol), pprofParamPolicy{}))
 		for _, prof := range []string{"heap", "goroutine", "allocs", "block", "mutex", "threadcreate"} {
-			mux.Handle("GET /debug/pprof/"+prof, wrapPprof(pprof.Handler(prof), false))
+			mux.Handle("GET /debug/pprof/"+prof, wrapPprof(pprof.Handler(prof), pprofParamPolicy{
+				allowSeconds: true,
+				allowDebug:   true,
+			}))
 		}
 	}
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           mux,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      35 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
-	useTLS := strings.TrimSpace(cfg.TLSCertFile) != ""
-	if useTLS {
-		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	}
 	return &DiagnosticsServer{
-		server: srv,
-		useTLS: useTLS,
-		cert:   cfg.TLSCertFile,
-		key:    cfg.TLSKeyFile,
+		server:       srv,
+		useTLS:       useTLS,
+		hasAuthToken: hasToken,
 	}, nil
+}
+
+// ValidateListener verifies that the actual effective bound listener satisfies the
+// Decision W exposure policy (non-loopback or unspecified interfaces strictly require
+// BOTH TLS and a >= 32-byte Bearer auth token) (F03).
+func (d *DiagnosticsServer) ValidateListener(ln net.Listener) error {
+	if d == nil || d.server == nil {
+		return nil
+	}
+	if ln == nil || ln.Addr() == nil {
+		return fmt.Errorf("diagnostics listener is nil: %w", application.ErrInvalidConfig)
+	}
+	var host string
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
+		if !tcpAddr.IP.IsLoopback() {
+			if !d.useTLS || !d.hasAuthToken {
+				return fmt.Errorf("effective non-loopback diagnostics listener requires BOTH TLS and auth token: %w", application.ErrInvalidConfig)
+			}
+		}
+		return nil
+	}
+	var err error
+	host, _, err = net.SplitHostPort(ln.Addr().String())
+	if err != nil || !isLoopbackHost(host) {
+		if !d.useTLS || !d.hasAuthToken {
+			return fmt.Errorf("effective non-loopback diagnostics listener requires BOTH TLS and auth token: %w", application.ErrInvalidConfig)
+		}
+	}
+	return nil
 }
 
 // Handler exposes the dedicated ServeMux for isolated unit tests.
@@ -151,13 +202,17 @@ func (d *DiagnosticsServer) Handler() http.Handler {
 	return d.server.Handler
 }
 
-// Serve accepts connections on listener ln until Shutdown is called.
+// Serve verifies effective listener exposure policy and accepts connections until Shutdown.
 func (d *DiagnosticsServer) Serve(ln net.Listener) error {
 	if d == nil || d.server == nil {
 		return nil
 	}
+	if err := d.ValidateListener(ln); err != nil {
+		return err
+	}
 	if d.useTLS {
-		return d.server.ServeTLS(ln, d.cert, d.key)
+		// Certificate pair was eagerly validated and loaded into server.TLSConfig in NewDiagnosticsServer.
+		return d.server.ServeTLS(ln, "", "")
 	}
 	return d.server.Serve(ln)
 }
@@ -168,6 +223,14 @@ func (d *DiagnosticsServer) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	return d.server.Shutdown(ctx)
+}
+
+// Close immediately closes the diagnostics listener and active connections as a bounded fallback.
+func (d *DiagnosticsServer) Close() error {
+	if d == nil || d.server == nil {
+		return nil
+	}
+	return d.server.Close()
 }
 
 func noStoreMiddleware(next http.Handler) http.Handler {
@@ -194,14 +257,11 @@ func requireStaticBearer(expectedToken string, next http.Handler) http.Handler {
 	})
 }
 
-func boundPprof(sem chan struct{}, capSeconds bool, next http.Handler) http.Handler {
+func boundPprof(sem chan struct{}, policy pprofParamPolicy, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if capSeconds && r.URL.Query().Has("seconds") {
-			secs, err := strconv.Atoi(r.URL.Query().Get("seconds"))
-			if err != nil || secs < 1 || secs > MaxPprofSeconds {
-				writeDiagError(w, http.StatusBadRequest, "INVALID_QUERY", fmt.Sprintf("pprof seconds must be 1..%d", MaxPprofSeconds))
-				return
-			}
+		if err := validatePprofQuery(r.URL.Query(), policy); err != nil {
+			writeDiagError(w, http.StatusBadRequest, "INVALID_QUERY", err.Error())
+			return
 		}
 		select {
 		case sem <- struct{}{}:
@@ -212,6 +272,35 @@ func boundPprof(sem chan struct{}, capSeconds bool, next http.Handler) http.Hand
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func validatePprofQuery(vals map[string][]string, policy pprofParamPolicy) error {
+	for k, v := range vals {
+		if len(v) != 1 {
+			return fmt.Errorf("duplicate pprof query parameter %q", k)
+		}
+		switch k {
+		case "seconds":
+			if !policy.allowSeconds {
+				return fmt.Errorf("unsupported pprof query parameter %q", k)
+			}
+			secs, err := strconv.Atoi(v[0])
+			if err != nil || secs < 1 || secs > MaxPprofSeconds {
+				return fmt.Errorf("pprof seconds must be integer 1..%d", MaxPprofSeconds)
+			}
+		case "debug":
+			if !policy.allowDebug {
+				return fmt.Errorf("unsupported pprof query parameter %q", k)
+			}
+			dbg, err := strconv.Atoi(v[0])
+			if err != nil || dbg < 0 || dbg > MaxPprofDebug {
+				return fmt.Errorf("pprof debug must be integer 0..%d", MaxPprofDebug)
+			}
+		default:
+			return fmt.Errorf("unsupported pprof query parameter %q", k)
+		}
+	}
+	return nil
 }
 
 func writeDiagError(w http.ResponseWriter, status int, code, msg string) {

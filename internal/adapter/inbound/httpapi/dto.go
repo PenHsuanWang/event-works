@@ -44,7 +44,7 @@ func jobResponseFromSnapshot(s application.JobSnapshot) JobResponse {
 		Pipeline:      s.Pipeline.String(),
 		Revision:      s.Revision.String(),
 		CorrelationID: s.CorrelationID.String(),
-		FailureCode:   s.FailureCode,
+		FailureCode:   NormalizePublicFailureCode(s.FailureCode),
 	}
 	if !s.CreatedAt.IsZero() {
 		resp.CreatedAt = s.CreatedAt.UTC().Format(time.RFC3339)
@@ -198,4 +198,27 @@ func trimJSONSpace(raw []byte) []byte {
 
 func isJSONSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// NormalizePublicFailureCode ensures only strictly formatted uppercase failure codes
+// ([A-Z0-9_]{1,64}) are ever disclosed in public HTTP responses (F02). Any non-conforming
+// or arbitrary internal string maps to "INTERNAL_FAILURE".
+func NormalizePublicFailureCode(raw *string) *string {
+	if raw == nil {
+		return nil
+	}
+	s := *raw
+	if len(s) == 0 || len(s) > 64 {
+		fallback := "INTERNAL_FAILURE"
+		return &fallback
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			fallback := "INTERNAL_FAILURE"
+			return &fallback
+		}
+	}
+	cp := s
+	return &cp
 }

@@ -8,10 +8,11 @@ info:
     Foundation health-only profile exposing /healthz and /readyz only (requests
     to /api/v1/* return HTTP 404). When explicitly activated via
     EVENTWORKS_BUSINESS_ENABLED=true with a validated EVENTWORKS_CONFIG_FILE,
-    the authenticated admission, scoped operations query, and audited retry
-    routes below are mounted. Diagnostic endpoints (/metrics, /debug/pprof/*)
-    are never mounted on the public business listener; when enabled, they run on
-    a separate protected diagnostic listener.
+    all 13 authenticated business and operations method+path routes across
+    12 /api/v1/* paths are mounted (17 total method+path combinations including
+    GET/HEAD /healthz and /readyz). Diagnostic endpoints (/metrics and strictly
+    allowlisted /debug/pprof/*) are never mounted on the public business
+    listener; when enabled, they run on a separate protected diagnostic listener.
 paths:
   /healthz:
     get:
@@ -67,7 +68,10 @@ paths:
       description: >-
         Mounted only when EVENTWORKS_BUSINESS_ENABLED=true; returns HTTP 404 in
         the default Foundation health-only profile. Authorization filtering is
-        enforced in PostgreSQL before LIMIT.
+        enforced in PostgreSQL before LIMIT. When created_from and created_to
+        are both omitted, unfiltered historical keyset pagination is supported
+        (bounded to <= 200 rows per page via keyset indexes). When either date
+        filter is supplied, both must be present and span <= 31 days.
       security:
         - bearerAuth: []
       parameters:
@@ -240,8 +244,11 @@ paths:
       summary: Retrieve exact retained job input JSON payload (requires jobs:read:payload)
       description: >-
         Requires resource visibility and separate jobs:read:payload capability
-        within the same authorized scope. Returns HTTP 410 only after
-        authorization and authoritative input_purged_at tombstone evidence.
+        within the same authorized scope. Retained JSON bytes are validated
+        against strict JSON and response-size bounds before sending HTTP 200 and
+        spliced verbatim into the "data" field (preserving exact whitespace,
+        64-bit integer precision, and unescaped characters). Returns HTTP 410
+        only after authorization and authoritative input_purged_at tombstone evidence.
       security:
         - bearerAuth: []
       parameters:
@@ -310,8 +317,10 @@ paths:
       summary: List append-only job lifecycle timeline transitions
       description: >-
         Ordered by sequence ID ascending with signed exclusive keyset cursors
-        bound to the specific job ID. Operator actor subjects are redacted to
-        "operator" unless the caller holds jobs:read:all covering the pipeline.
+        bound to the specific job ID. Operator actor subjects and free-form
+        operator retry reasons are redacted (actor="operator",
+        actor_redacted=true, reason="", reason_redacted=true) unless the caller
+        holds jobs:read:all covering the pipeline.
       security:
         - bearerAuth: []
       parameters:
@@ -418,6 +427,10 @@ paths:
     get:
       operationId: listPublications
       summary: List authorized publication metadata records (no raw values or partition keys)
+      description: >-
+        Supports unfiltered historical keyset pagination (<= 200 rows/page) when
+        both created_from and created_to are omitted; if either date filter is
+        provided, both are required and must span <= 31 days.
       security:
         - bearerAuth: []
       parameters:
@@ -794,6 +807,7 @@ components:
         actor: {type: string}
         actor_redacted: {type: boolean}
         reason: {type: string}
+        reason_redacted: {type: boolean}
         audit_id: {type: string}
         generation: {type: [integer, 'null']}
         attempt: {type: [integer, 'null']}
@@ -918,6 +932,7 @@ components:
       required:
         - job_id
         - phase
+        - accepted_transition
         - status
         - previous_generation
         - new_generation
@@ -928,7 +943,10 @@ components:
         event_id: {type: [string, 'null']}
         phase:
           type: string
-          enum: [processing, publication]
+          enum: [PROCESSING, PUBLICATION]
+        accepted_transition:
+          type: string
+          enum: [PROCESS_RETRYING, PUBLISH_RETRYING]
         status:
           $ref: '#/components/schemas/JobState'
         previous_generation: {type: integer, minimum: 1}

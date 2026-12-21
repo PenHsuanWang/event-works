@@ -67,8 +67,8 @@ type MetricsRecorder interface {
 	ObserveProcessingDuration(processorID, outcome string, dur time.Duration)
 	ObservePublicationDuration(outcome string, dur time.Duration)
 	ObserveJobEndToEndDuration(pipeline, outcome string, dur time.Duration)
-	SetActiveWorkers(n int)
-	SetActivePublishers(n int)
+	AddActiveWorkers(delta int)
+	AddActivePublishers(delta int)
 	IncRetry(phase, reason string)
 	IncLeaseLost(phase, reason string)
 	SetDependencyUp(dependency string, up bool, observedAt time.Time)
@@ -108,8 +108,8 @@ func (NopMetricsRecorder) IncJobStateTransition(string, string)                 
 func (NopMetricsRecorder) ObserveProcessingDuration(string, string, time.Duration)  {}
 func (NopMetricsRecorder) ObservePublicationDuration(string, time.Duration)         {}
 func (NopMetricsRecorder) ObserveJobEndToEndDuration(string, string, time.Duration) {}
-func (NopMetricsRecorder) SetActiveWorkers(int)                                     {}
-func (NopMetricsRecorder) SetActivePublishers(int)                                  {}
+func (NopMetricsRecorder) AddActiveWorkers(int)                                     {}
+func (NopMetricsRecorder) AddActivePublishers(int)                                  {}
 func (NopMetricsRecorder) IncRetry(string, string)                                  {}
 func (NopMetricsRecorder) IncLeaseLost(string, string)                              {}
 func (NopMetricsRecorder) SetDependencyUp(string, bool, time.Time)                  {}

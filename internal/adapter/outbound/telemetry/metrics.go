@@ -24,6 +24,12 @@ const (
 	MaxPipelineMetricBuckets = 32
 	// MaxProcessorMetricBuckets caps distinct processor metric label values; overflow maps to "other".
 	MaxProcessorMetricBuckets = 32
+	// MaxApplicationMetricSeries documents the finite upper bound on total Prometheus time series
+	// across all 18 EventWorks application-defined metric families (including histogram _bucket,
+	// _sum, _count expansions across 15 routes x 8 methods x 5 status classes, 33 pipelines,
+	// 33 processors, 5 phases, 15 outcomes, 11 reasons, and 4 dependencies; ~18,900 series ceiling;
+	// typical active runtime populates < 400 series).
+	MaxApplicationMetricSeries = 20000
 )
 
 // PoolStatsSnapshot carries bounded PostgreSQL pool counters without importing pgxpool.
@@ -231,18 +237,12 @@ func (m *PrometheusMetrics) ObserveJobEndToEndDuration(pipeline, outcome string,
 	m.e2eDuration.WithLabelValues(m.normalizePipeline(pipeline), normalizeOutcome(outcome)).Observe(nonNegSeconds(dur))
 }
 
-func (m *PrometheusMetrics) SetActiveWorkers(n int) {
-	if n < 0 {
-		n = 0
-	}
-	m.activeWorkers.Set(float64(n))
+func (m *PrometheusMetrics) AddActiveWorkers(delta int) {
+	m.activeWorkers.Add(float64(delta))
 }
 
-func (m *PrometheusMetrics) SetActivePublishers(n int) {
-	if n < 0 {
-		n = 0
-	}
-	m.activePubs.Set(float64(n))
+func (m *PrometheusMetrics) AddActivePublishers(delta int) {
+	m.activePubs.Add(float64(delta))
 }
 
 func (m *PrometheusMetrics) IncRetry(phase, reason string) {
@@ -366,7 +366,7 @@ func normalizeOutcome(o string) string {
 	switch o {
 	case "accepted", "replayed", "processed", "completed",
 		"retryable_failure", "permanent_failure", "timeout",
-		"canceled", "stale_lease", "operator_requeued",
+		"canceled", "ambiguous", "stale_lease", "operator_requeued",
 		"reaped_recovered", "reaped_failed", "corrupt_isolated":
 		return o
 	default:
@@ -377,8 +377,8 @@ func normalizeOutcome(o string) string {
 func normalizeReason(r string) string {
 	switch r {
 	case "transient_error", "broker_timeout", "broker_unavailable",
-		"lease_expired", "operator_retry", "attempt_timeout",
-		"reaper_recovery", "stale_fence":
+		"broker_ambiguous", "lease_expired", "operator_retry",
+		"attempt_timeout", "reaper_recovery", "stale_fence", "deadline_exhausted":
 		return r
 	default:
 		return "other"

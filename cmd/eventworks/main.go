@@ -20,7 +20,7 @@ func main() {
 		err = bootstrap.Run(ctx, cfg, logger)
 	}
 	if err != nil {
-		logger.Error("application stopped", "error", err)
+		logger.Error("application stopped", "error_code", bootstrap.ClassifyRuntimeErrorCode(err))
 		os.Exit(1)
 	}
 }

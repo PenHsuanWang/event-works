@@ -403,19 +403,20 @@ func (f *TimelineFilter) Validate() error {
 
 // TimelineEntry is one authoritative append-only job_history transition record.
 type TimelineEntry struct {
-	SeqID         int64
-	JobID         domain.JobID
-	EventID       *domain.EventID
-	Transition    string
-	ActorIssuer   string
-	ActorSubject  string
-	ActorRedacted bool
-	Reason        string
-	AuditID       string
-	Generation    *int
-	Attempt       *int
-	Fence         *int64
-	At            time.Time
+	SeqID          int64
+	JobID          domain.JobID
+	EventID        *domain.EventID
+	Transition     string
+	ActorIssuer    string
+	ActorSubject   string
+	ActorRedacted  bool
+	Reason         string
+	ReasonRedacted bool
+	AuditID        string
+	Generation     *int
+	Attempt        *int
+	Fence          *int64
+	At             time.Time
 }
 
 // TimelinePage is one keyset page of authoritative job_history entries ordered by SeqID ASC.
@@ -625,11 +626,15 @@ func (c RetryCommand) Validate() error {
 	return ValidateExpectedGeneration(c.ExpectedGeneration)
 }
 
-// RetryOutcome reports a durably confirmed audited retry transition.
+// RetryOutcome reports a durably confirmed audited retry transition (Decision U / F05).
+// AcceptedTransition records the exact historical retry transition committed under AuditID
+// (PROCESS_RETRYING or PUBLISH_RETRYING), while Status reflects the current observed job
+// state at response or ambiguous-commit reconciliation time (which may have already advanced).
 type RetryOutcome struct {
 	JobID              domain.JobID
 	EventID            *domain.EventID
 	Phase              RetryPhase
+	AcceptedTransition string
 	Status             domain.JobState
 	PreviousGeneration int
 	NewGeneration      int

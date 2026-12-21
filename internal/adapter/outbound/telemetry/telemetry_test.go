@@ -1,21 +1,37 @@
 package telemetry_test
 
 import (
+	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	otlpcoltracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/telemetry"
 	"github.com/PenHsuanWang/event-works/internal/application"
 )
 
-func TestPrometheusMetricsCardinalityAndInventory(t *testing.T) {
+func TestPrometheusMetricsCardinalityConcurrencyAndSeriesBudget(t *testing.T) {
 	// Configure 40 pipelines to verify fixed 32-bucket cap + "other" fallback.
 	var pipes []string
 	for i := 0; i < 40; i++ {
@@ -41,9 +57,8 @@ func TestPrometheusMetricsCardinalityAndInventory(t *testing.T) {
 	m.ObserveProcessingDuration("transform", "processed", 15*time.Millisecond)
 	m.ObserveProcessingDuration("unknown_proc_secret", "other", 15*time.Millisecond)
 	m.ObservePublicationDuration("completed", 20*time.Millisecond)
+	m.ObservePublicationDuration("ambiguous", 30*time.Millisecond)
 	m.ObserveJobEndToEndDuration("pipe-00", "completed", 100*time.Millisecond)
-	m.SetActiveWorkers(2)
-	m.SetActivePublishers(1)
 	m.IncRetry("processing", "operator_retry")
 	m.IncLeaseLost("publication", "lease_expired")
 	now := time.Now().UTC()
@@ -56,6 +71,52 @@ func TestPrometheusMetricsCardinalityAndInventory(t *testing.T) {
 		OldestPendingProcessingSeconds:  4.5,
 		OldestPendingPublicationSeconds: 2.0,
 	}, true)
+
+	// F04: Concurrent active-slot gauge increments/decrements under concurrent scrapes (race-free).
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				m.AddActiveWorkers(1)
+				m.AddActivePublishers(1)
+				if i%10 == 0 {
+					rec := httptest.NewRecorder()
+					m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+				}
+				m.AddActiveWorkers(-1)
+				m.AddActivePublishers(-1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Verify active gauges returned cleanly to exact 0 after balanced concurrent updates!
+	fams, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	totalAppSeries := 0
+	for _, fam := range fams {
+		if strings.HasPrefix(fam.GetName(), "eventworks_") {
+			for _, met := range fam.GetMetric() {
+				if h := met.GetHistogram(); h != nil {
+					totalAppSeries += len(h.GetBucket()) + 2 // buckets + sum + count
+				} else {
+					totalAppSeries++
+				}
+			}
+		}
+		if fam.GetName() == "eventworks_active_workers" || fam.GetName() == "eventworks_active_publishers" {
+			if got := fam.GetMetric()[0].GetGauge().GetValue(); got != 0 {
+				t.Fatalf("%s after balanced concurrent inc/dec = %v, want 0", fam.GetName(), got)
+			}
+		}
+	}
+	if totalAppSeries == 0 || totalAppSeries > telemetry.MaxApplicationMetricSeries {
+		t.Fatalf("total application metric series = %d, want 1..%d", totalAppSeries, telemetry.MaxApplicationMetricSeries)
+	}
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -90,7 +151,6 @@ func TestPrometheusMetricsCardinalityAndInventory(t *testing.T) {
 			t.Fatalf("missing required metric %q in /metrics scrape", name)
 		}
 	}
-	// Verify malicious/high-cardinality/overflow values NEVER appear as metric labels!
 	forbiddenStrings := []string{
 		"job_secret_12345",
 		"token=evil",
@@ -108,7 +168,7 @@ func TestPrometheusMetricsCardinalityAndInventory(t *testing.T) {
 	}
 }
 
-func TestOTelTracerRealProtocolFailureIsolationAndBoundedShutdown(t *testing.T) {
+func TestOTelTracerDecodedSpansLinksAttributesGovernedTLSAndFailureIsolation(t *testing.T) {
 	// 1. Validate TLS & credential endpoint rejections.
 	for _, badCfg := range []telemetry.TracingConfig{
 		{Endpoint: "http://collector.internal:4318", RequireTLS: true},
@@ -122,18 +182,45 @@ func TestOTelTracerRealProtocolFailureIsolationAndBoundedShutdown(t *testing.T) 
 		}
 	}
 
-	// 2. Real OTLP/HTTP export against isolated local collector endpoint + async span links.
-	var received atomic.Int32
+	// 2. Real OTLP/HTTP export: decode actual protobuf ExportTraceServiceRequest and verify
+	//    exact span names, span links, attributes, resource metadata, and secret redaction (F02/F07).
+	var (
+		mu       sync.Mutex
+		requests []*otlpcoltracev1.ExportTraceServiceRequest
+		rawDump  strings.Builder
+	)
 	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.ReadAll(r.Body)
-		received.Add(1)
+		var bodyReader io.Reader = r.Body
+		if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+			gz, err := gzip.NewReader(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer gz.Close()
+			bodyReader = gz
+		}
+		raw, err := io.ReadAll(bodyReader)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var reqMsg otlpcoltracev1.ExportTraceServiceRequest
+		if err := proto.Unmarshal(raw, &reqMsg); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, &reqMsg)
+		rawDump.Write(raw)
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer collector.Close()
 
 	tr, err := telemetry.NewOTelTracer(context.Background(), telemetry.TracingConfig{
 		ServiceName:           "event-works-test",
-		ServiceVersion:        "test",
+		ServiceVersion:        "v0.6.0-fix",
 		Endpoint:              collector.URL + "/v1/traces",
 		RequireTLS:            false,
 		AllowInsecureTestMode: true,
@@ -150,9 +237,11 @@ func TestOTelTracerRealProtocolFailureIsolationAndBoundedShutdown(t *testing.T) 
 	if serverTP.IsZero() {
 		t.Fatal("expected valid server-generated traceparent")
 	}
+	// Inject a secret-bearing error string into SetStatusError -> MUST normalize to "other", never leak!
+	httpSpan.SetStatusError("postgres://user:SENTINEL_TRACE_SECRET_999@db.internal/prod")
 	httpSpan.End()
 
-	_, asyncSpan, _ := tr.StartAsyncSpan(context.Background(), "process_job", application.SpanLink{TraceParent: serverTP}, "processing")
+	_, asyncSpan, _ := tr.StartAsyncSpan(context.Background(), "worker.process_job", application.SpanLink{TraceParent: serverTP}, "processing")
 	asyncSpan.End()
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -160,15 +249,105 @@ func TestOTelTracerRealProtocolFailureIsolationAndBoundedShutdown(t *testing.T) 
 	if err := tr.Shutdown(shutCtx); err != nil {
 		t.Fatalf("OTelTracer.Shutdown: %v", err)
 	}
-	if received.Load() < 1 {
-		t.Fatalf("expected OTLP HTTP collector to receive >= 1 export request, got %d", received.Load())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) == 0 {
+		t.Fatal("expected decoded OTLP ExportTraceServiceRequest")
+	}
+	if strings.Contains(rawDump.String(), "SENTINEL_TRACE_SECRET_999") {
+		t.Fatal("secret leaked into exported OTLP protobuf payload!")
+	}
+	foundHTTP := false
+	foundAsync := false
+	for _, req := range requests {
+		for _, rs := range req.GetResourceSpans() {
+			for _, ss := range rs.GetScopeSpans() {
+				for _, sp := range ss.GetSpans() {
+					switch sp.GetName() {
+					case "POST /api/v1/jobs":
+						foundHTTP = true
+						if len(sp.GetLinks()) != 1 || fmt.Sprintf("%x", sp.GetLinks()[0].GetTraceId()) != incoming.TraceID() {
+							t.Fatalf("HTTP span missing expected incoming trace link: %+v", sp.GetLinks())
+						}
+						if strings.Contains(sp.GetStatus().GetMessage(), "SENTINEL_TRACE_SECRET_999") {
+							t.Fatalf("HTTP span status leaked secret: %q", sp.GetStatus().GetMessage())
+						}
+					case "worker.process_job":
+						foundAsync = true
+						if len(sp.GetLinks()) != 1 || fmt.Sprintf("%x", sp.GetLinks()[0].GetTraceId()) != serverTP.TraceID() {
+							t.Fatalf("async span missing expected server traceparent link: %+v", sp.GetLinks())
+						}
+						hasPhaseAttr := false
+						for _, attr := range sp.GetAttributes() {
+							if attr.GetKey() == "eventworks.phase" && attr.GetValue().GetStringValue() == "processing" {
+								hasPhaseAttr = true
+							}
+						}
+						if !hasPhaseAttr {
+							t.Fatalf("async span missing eventworks.phase=processing attribute: %+v", sp.GetAttributes())
+						}
+					}
+				}
+			}
+		}
+	}
+	if !foundHTTP || !foundAsync {
+		t.Fatalf("decoded spans missing expected entries: foundHTTP=%v foundAsync=%v", foundHTTP, foundAsync)
 	}
 	obs := tr.DependencyObservation(time.Minute)
 	if obs.Status != application.DependencyHealthy || obs.ObservedAt == nil {
 		t.Fatalf("telemetry observation after successful export = %+v, want healthy with timestamp", obs)
 	}
 
-	// 3. Slow/failing collector: nonblocking queue saturation + bounded shutdown never hangs business work.
+	// 3. Server-governed sampling: SampleRatio=0.0 MUST ignore untrusted remote sampled flag "-01".
+	var unsampledReqs atomic.Int32
+	unsampledCol := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		unsampledReqs.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer unsampledCol.Close()
+	trZero, err := telemetry.NewOTelTracer(context.Background(), telemetry.TracingConfig{
+		Endpoint:              unsampledCol.URL + "/v1/traces",
+		AllowInsecureTestMode: true,
+		SampleRatio:           0.0,
+		ExportTimeout:         time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, spZero, _ := trZero.StartHTTPSpan(context.Background(), "POST /api/v1/jobs", incoming)
+	spZero.End()
+	_ = trZero.Shutdown(context.Background())
+	if unsampledReqs.Load() != 0 {
+		t.Fatalf("SampleRatio=0.0 exported %d batches despite server-governed sampling policy", unsampledReqs.Load())
+	}
+
+	// 4. Governed TLS verification: RequireTLS=true against untrusted self-signed HTTPS collector
+	//    MUST fail TLS verification (never skip cert check) and report DependencyUnavailable without blocking.
+	untrustedTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer untrustedTLS.Close()
+	trTLS, err := telemetry.NewOTelTracer(context.Background(), telemetry.TracingConfig{
+		Endpoint:           untrustedTLS.URL + "/v1/traces",
+		RequireTLS:         true,
+		SampleRatio:        1.0,
+		MaxQueueSize:       16,
+		MaxExportBatchSize: 4,
+		ExportTimeout:      500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewOTelTracer governed TLS: %v", err)
+	}
+	_, spTLS, _ := trTLS.StartHTTPSpan(context.Background(), "POST /api/v1/jobs", "")
+	spTLS.End()
+	_ = trTLS.Shutdown(context.Background())
+	if obsTLS := trTLS.DependencyObservation(time.Minute); obsTLS.Status != application.DependencyUnavailable {
+		t.Fatalf("untrusted self-signed TLS OTLP collector observation = %+v, want unavailable (strict TLS verify)", obsTLS)
+	}
+
+	// 5. Slow/failing collector: nonblocking queue saturation + bounded shutdown never hangs business work.
 	slowCollector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-time.After(5 * time.Second):
@@ -190,7 +369,6 @@ func TestOTelTracerRealProtocolFailureIsolationAndBoundedShutdown(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Flood > MaxQueueSize spans synchronously: MUST return immediately (nonblocking drop).
 	floodStart := time.Now()
 	for i := 0; i < 100; i++ {
 		_, sp, _ := trSlow.StartHTTPSpan(context.Background(), "flood", "")
@@ -208,7 +386,7 @@ func TestOTelTracerRealProtocolFailureIsolationAndBoundedShutdown(t *testing.T) 
 	}
 }
 
-func TestProtectedDiagnosticsServerPolicy(t *testing.T) {
+func TestProtectedDiagnosticsServerPolicyTLSAndCompletePprofBounds(t *testing.T) {
 	m := telemetry.NewPrometheusMetrics(telemetry.MetricsConfig{BuildVersion: "test"})
 	goodToken := strings.Repeat("a", 32)
 
@@ -239,60 +417,228 @@ func TestProtectedDiagnosticsServerPolicy(t *testing.T) {
 		t.Fatal("enable_pprof without auth token must be rejected even on loopback")
 	}
 
-	// Loopback with AuthToken + EnablePprof=false -> /metrics requires token, /debug/pprof/ returns 404.
-	srv, err := telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
+	// F03: Eager TLS certificate/key loading rejects missing, malformed, and mismatched pairs BEFORE Serve!
+	tmpDir := t.TempDir()
+	cert1, key1, caPool1 := writeSelfSignedTestCert(t, tmpDir, "pair1")
+	_, key2, _ := writeSelfSignedTestCert(t, tmpDir, "pair2")
+	badFile := filepath.Join(tmpDir, "malformed.pem")
+	_ = os.WriteFile(badFile, []byte("not-a-valid-pem"), 0o600)
+
+	for _, tc := range []struct {
+		name string
+		cert string
+		key  string
+	}{
+		{"missing_files", filepath.Join(tmpDir, "missing.crt"), filepath.Join(tmpDir, "missing.key")},
+		{"malformed_pem", badFile, badFile},
+		{"mismatched_keypair", cert1, key2},
+	} {
+		if _, err := telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
+			Addr:           "127.0.0.1:0",
+			AuthToken:      goodToken,
+			TLSCertFile:    tc.cert,
+			TLSKeyFile:     tc.key,
+			MetricsHandler: m.Handler(),
+		}); err == nil {
+			t.Fatalf("F03 %s: invalid TLS key pair must fail eagerly in NewDiagnosticsServer", tc.name)
+		}
+	}
+
+	// F03: Effective listener validation rejects non-loopback listener on plaintext server.
+	plainSrv, err := telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
 		Addr:           "127.0.0.1:0",
 		AuthToken:      goodToken,
-		EnablePprof:    false,
 		MetricsHandler: m.Handler(),
 	})
 	if err != nil {
 		t.Fatalf("valid loopback diagnostics server rejected: %v", err)
 	}
-
-	// Unauthenticated /metrics -> 401.
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated /metrics status = %d, want 401", rec.Code)
-	}
-	// Authenticated /metrics -> 200.
-	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-	req2.Header.Set("Authorization", "Bearer "+goodToken)
-	srv.Handler().ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "eventworks_build_info") {
-		t.Fatalf("authenticated /metrics status=%d", rec2.Code)
-	}
-	// pprof disabled by default -> 404.
-	rec3 := httptest.NewRecorder()
-	req3 := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
-	req3.Header.Set("Authorization", "Bearer "+goodToken)
-	srv.Handler().ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusNotFound {
-		t.Fatalf("disabled pprof status = %d, want 404", rec3.Code)
+	if err := plainSrv.ValidateListener(fakeAddrListener{addr: &net.TCPAddr{IP: net.ParseIP("0.0.0.0"), Port: 9090}}); err == nil {
+		t.Fatal("F03 ValidateListener must reject non-loopback effective listener when TLS is disabled")
 	}
 
-	// pprof explicitly enabled with auth token: rejects unauth (401) and excessive seconds (400).
-	srvPprof, err := telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
+	// F03: Real TLS diagnostics listener serves /metrics over HTTPS with Bearer auth and drains cleanly.
+	tlsSrv, err := telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
 		Addr:           "127.0.0.1:0",
 		AuthToken:      goodToken,
+		TLSCertFile:    cert1,
+		TLSKeyFile:     key1,
 		EnablePprof:    true,
 		MetricsHandler: m.Handler(),
 	})
 	if err != nil {
-		t.Fatalf("pprof diagnostics server: %v", err)
+		t.Fatalf("valid TLS diagnostics server rejected: %v", err)
 	}
-	recUnauth := httptest.NewRecorder()
-	srvPprof.Handler().ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/debug/pprof/cmdline", nil))
-	if recUnauth.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated pprof status = %d, want 401", recUnauth.Code)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	recBadSec := httptest.NewRecorder()
-	reqBadSec := httptest.NewRequest(http.MethodGet, "/debug/pprof/profile?seconds=999", nil)
-	reqBadSec.Header.Set("Authorization", "Bearer "+goodToken)
-	srvPprof.Handler().ServeHTTP(recBadSec, reqBadSec)
-	if recBadSec.Code != http.StatusBadRequest {
-		t.Fatalf("pprof seconds=999 status = %d, want 400", recBadSec.Code)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- tlsSrv.Serve(ln) }()
+
+	tlsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: caPool1, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: 5 * time.Second,
 	}
+	baseURL := "https://" + ln.Addr().String()
+
+	// Unauthenticated TLS /metrics -> 401.
+	resp, err := tlsClient.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("TLS GET /metrics unauth: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated TLS /metrics = %d, want 401", resp.StatusCode)
+	}
+	// Authenticated TLS /metrics -> 200.
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+goodToken)
+	resp2, err := tlsClient.Do(req)
+	if err != nil {
+		t.Fatalf("TLS GET /metrics auth: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(body2), "eventworks_build_info") {
+		t.Fatalf("authenticated TLS /metrics = %d", resp2.StatusCode)
+	}
+
+	// F06: Complete pprof resource bounds, exact allowlist, and subtree bypass rejection.
+	doAuthed := func(path string) int {
+		r, _ := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		r.Header.Set("Authorization", "Bearer "+goodToken)
+		res, err := tlsClient.Do(r)
+		if err != nil {
+			t.Fatalf("TLS GET %s: %v", path, err)
+		}
+		_, _ = io.ReadAll(res.Body)
+		res.Body.Close()
+		return res.StatusCode
+	}
+	// /debug/pprof/cmdline omitted (404), arbitrary subtree bypass rejected (404).
+	if code := doAuthed("/debug/pprof/cmdline"); code != http.StatusNotFound {
+		t.Fatalf("F06 /debug/pprof/cmdline status = %d, want 404 (no cmdline disclosure)", code)
+	}
+	if code := doAuthed("/debug/pprof/custom_subtree_bypass?seconds=99999"); code != http.StatusNotFound {
+		t.Fatalf("F06 subtree bypass status = %d, want 404", code)
+	}
+	// Unauthenticated allowed pprof endpoint -> 401.
+	respUnauth, err := tlsClient.Get(baseURL + "/debug/pprof/goroutine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated pprof goroutine = %d, want 401", respUnauth.StatusCode)
+	}
+	// Parameter bounds enforced on ALL profiling endpoints (heap, goroutine, allocs, block, mutex, threadcreate, profile, trace, index, symbol).
+	badPprofPaths := []string{
+		"/debug/pprof/profile?seconds=999",
+		"/debug/pprof/profile?seconds=0",
+		"/debug/pprof/profile?seconds=1&seconds=2",
+		"/debug/pprof/trace?seconds=31",
+		"/debug/pprof/heap?seconds=999",
+		"/debug/pprof/heap?gc=1",
+		"/debug/pprof/goroutine?seconds=31",
+		"/debug/pprof/goroutine?debug=9",
+		"/debug/pprof/allocs?unknown=1",
+		"/debug/pprof/block?seconds=-1",
+		"/debug/pprof/mutex?debug=1&debug=2",
+		"/debug/pprof/?seconds=1",
+		"/debug/pprof/symbol?foo=1",
+	}
+	for _, p := range badPprofPaths {
+		if code := doAuthed(p); code != http.StatusBadRequest {
+			t.Fatalf("F06 invalid pprof %s status = %d, want 400", p, code)
+		}
+	}
+	// Valid bounded goroutine capture -> 200.
+	if code := doAuthed("/debug/pprof/goroutine?debug=0"); code != http.StatusOK {
+		t.Fatalf("F06 valid /debug/pprof/goroutine?debug=0 status = %d, want 200", code)
+	}
+
+	// F06: Active profiling capture blocks concurrent capture (429) AND drains cleanly on Shutdown!
+	traceStarted := make(chan struct{})
+	traceDone := make(chan int, 1)
+	go func() {
+		r, _ := http.NewRequest(http.MethodGet, baseURL+"/debug/pprof/trace?seconds=1", nil)
+		r.Header.Set("Authorization", "Bearer "+goodToken)
+		close(traceStarted)
+		res, err := tlsClient.Do(r)
+		if err != nil {
+			traceDone <- -1
+			return
+		}
+		_, _ = io.ReadAll(res.Body)
+		res.Body.Close()
+		traceDone <- res.StatusCode
+	}()
+	<-traceStarted
+	time.Sleep(100 * time.Millisecond)
+	if busyCode := doAuthed("/debug/pprof/goroutine?debug=0"); busyCode != http.StatusTooManyRequests {
+		t.Fatalf("F06 concurrent pprof capture while trace active = %d, want 429", busyCode)
+	}
+
+	// Initiate graceful Shutdown while active 1s trace is still running -> MUST drain cleanly!
+	shutCtx, cancelShut := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelShut()
+	if err := tlsSrv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("F06 TLS diagnostics Shutdown while active pprof running: %v", err)
+	}
+	if code := <-traceDone; code != http.StatusOK {
+		t.Fatalf("F06 active pprof request during graceful Shutdown = %d, want 200", code)
+	}
+	if err := <-serveDone; err != nil && err != http.ErrServerClosed {
+		t.Fatalf("TLS diagnostics Serve exit error: %v", err)
+	}
+}
+
+type fakeAddrListener struct {
+	net.Listener
+	addr net.Addr
+}
+
+func (f fakeAddrListener) Addr() net.Addr { return f.addr }
+
+func writeSelfSignedTestCert(t *testing.T, dir, prefix string) (certPath, keyPath string, caPool *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	certPath = filepath.Join(dir, prefix+".crt")
+	keyPath = filepath.Join(dir, prefix+".key")
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(certPEM)
+	return certPath, keyPath, pool
 }

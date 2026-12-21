@@ -57,7 +57,8 @@
         "TestPR05F12DirectActiveHTTPAndKafkaACKDrainAndProduceStall",
         "TestF11KafkaDialerRejectsMetadataAdvertisedEndpoints",
         "TestF04IntegrationTestIsolationGuards",
-        "TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry"
+        "TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry",
+        "TestPR06F03DiagnosticsTLSStartupActivationAtomicityAndLifecycle"
       ],
       "target_paths": [],
       "contract": "docs/agent/code-navigation.md",

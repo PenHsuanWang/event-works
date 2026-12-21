@@ -85,3 +85,14 @@ CREATE INDEX IF NOT EXISTS idx_job_history_job_id_seq
 
 CREATE INDEX IF NOT EXISTS idx_job_history_at_transition
     ON eventworks.job_history (at DESC, transition);
+
+-- 5. Narrow partial indexes for bounded active processing/publication backlog queries (F01).
+--    Exclude accumulated historical terminal rows (COMPLETED / PROCESSING_FAILED / PUBLISH_FAILED / ACKED)
+--    so periodic GetBacklogSnapshot probes and GetOverviewSnapshot never full-scan retained history.
+CREATE INDEX IF NOT EXISTS idx_jobs_active_processing_backlog
+    ON eventworks.jobs (created_at ASC, pipeline_id)
+    WHERE status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING');
+
+CREATE INDEX IF NOT EXISTS idx_publications_active_backlog
+    ON eventworks.publications (created_at ASC, job_id)
+    WHERE state IN ('PENDING', 'RETRYING', 'SENDING');

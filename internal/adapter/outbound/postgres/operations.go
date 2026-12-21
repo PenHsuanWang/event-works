@@ -817,7 +817,30 @@ func (s *Store) GetOverviewSnapshot(
 		pipeArg = pipelineStrings(scope.AllowedPipelines)
 	}
 
-	// 1. Bounded window distinct-job counts and current-state backlog counts in one scan over scoped jobs.
+	// 1A. Bounded time-window accepted jobs count using idx_jobs_created_id_desc /
+	//     idx_jobs_pipeline_created_id_desc (WHERE j.created_at >= $1; never full-scans history).
+	if scope.AllPipelines {
+		err = tx.QueryRow(opCtx, `
+			SELECT COUNT(*)
+			FROM eventworks.jobs j
+			WHERE j.created_at >= $1`,
+			since,
+		).Scan(&out.AcceptedJobsInWindow)
+	} else {
+		err = tx.QueryRow(opCtx, `
+			SELECT COUNT(*)
+			FROM eventworks.jobs j
+			WHERE j.pipeline_id = ANY($1::text[])
+			  AND j.created_at >= $2`,
+			pipeArg, since,
+		).Scan(&out.AcceptedJobsInWindow)
+	}
+	if err != nil {
+		return application.OverviewSnapshot{}, mapPgError(err)
+	}
+
+	// 1B. Active processing backlog & true oldest pending processing age (from job created_at)
+	//     using partial index idx_jobs_active_processing_backlog (excludes terminal history).
 	var (
 		oldestProcAge *float64
 		oldestPubAge  *float64
@@ -825,26 +848,50 @@ func (s *Store) GetOverviewSnapshot(
 	if scope.AllPipelines {
 		err = tx.QueryRow(opCtx, `
 			SELECT
-				COUNT(*) FILTER (WHERE j.created_at >= $1),
-				COUNT(*) FILTER (WHERE j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')),
-				COUNT(*) FILTER (WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')),
-				EXTRACT(EPOCH FROM ($2 - MIN(j.created_at) FILTER (WHERE j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING'))))::double precision,
-				EXTRACT(EPOCH FROM ($2 - MIN(j.updated_at) FILTER (WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING'))))::double precision
-			FROM eventworks.jobs j`,
-			since, dbNow,
-		).Scan(&out.AcceptedJobsInWindow, &out.BacklogProcessing, &out.BacklogPublication, &oldestProcAge, &oldestPubAge)
+				COUNT(*),
+				EXTRACT(EPOCH FROM ($1 - MIN(j.created_at)))::double precision
+			FROM eventworks.jobs j
+			WHERE j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')`,
+			dbNow,
+		).Scan(&out.BacklogProcessing, &oldestProcAge)
 	} else {
 		err = tx.QueryRow(opCtx, `
 			SELECT
-				COUNT(*) FILTER (WHERE j.created_at >= $1),
-				COUNT(*) FILTER (WHERE j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')),
-				COUNT(*) FILTER (WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')),
-				EXTRACT(EPOCH FROM ($2 - MIN(j.created_at) FILTER (WHERE j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING'))))::double precision,
-				EXTRACT(EPOCH FROM ($2 - MIN(j.updated_at) FILTER (WHERE j.status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING'))))::double precision
+				COUNT(*),
+				EXTRACT(EPOCH FROM ($1 - MIN(j.created_at)))::double precision
 			FROM eventworks.jobs j
-			WHERE j.pipeline_id = ANY($3::text[])`,
-			since, dbNow, pipeArg,
-		).Scan(&out.AcceptedJobsInWindow, &out.BacklogProcessing, &out.BacklogPublication, &oldestProcAge, &oldestPubAge)
+			WHERE j.status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')
+			  AND j.pipeline_id = ANY($2::text[])`,
+			dbNow, pipeArg,
+		).Scan(&out.BacklogProcessing, &oldestProcAge)
+	}
+	if err != nil {
+		return application.OverviewSnapshot{}, mapPgError(err)
+	}
+
+	// 1C. Active publication backlog & true oldest pending publication age (from immutable
+	//     publications.created_at recorded at T4 outbox creation, never reset by retries)
+	//     using partial index idx_publications_active_backlog.
+	if scope.AllPipelines {
+		err = tx.QueryRow(opCtx, `
+			SELECT
+				COUNT(*),
+				EXTRACT(EPOCH FROM ($1 - MIN(p.created_at)))::double precision
+			FROM eventworks.publications p
+			WHERE p.state IN ('PENDING', 'RETRYING', 'SENDING')`,
+			dbNow,
+		).Scan(&out.BacklogPublication, &oldestPubAge)
+	} else {
+		err = tx.QueryRow(opCtx, `
+			SELECT
+				COUNT(*),
+				EXTRACT(EPOCH FROM ($1 - MIN(p.created_at)))::double precision
+			FROM eventworks.publications p
+			JOIN eventworks.jobs j ON j.id = p.job_id
+			WHERE p.state IN ('PENDING', 'RETRYING', 'SENDING')
+			  AND j.pipeline_id = ANY($2::text[])`,
+			dbNow, pipeArg,
+		).Scan(&out.BacklogPublication, &oldestPubAge)
 	}
 	if err != nil {
 		return application.OverviewSnapshot{}, mapPgError(err)
@@ -921,10 +968,23 @@ func (s *Store) GetOverviewSnapshot(
 }
 
 // GetBacklogSnapshot returns a bounded DB-derived backlog & oldest-pending age snapshot
-// for periodic background caching into Prometheus gauges (never queried unbounded per scrape).
+// inside a single READ ONLY REPEATABLE READ transaction using narrow partial active-state
+// indexes (idx_jobs_active_processing_backlog & idx_publications_active_backlog) so
+// periodic metrics probes never full-scan accumulated historical terminal rows (F01).
+// Oldest processing age is measured from jobs.created_at; oldest publication age is
+// measured from immutable publications.created_at (T4 outbox creation), never updated_at.
 func (s *Store) GetBacklogSnapshot(ctx context.Context) (application.BacklogSnapshot, error) {
 	opCtx, cancel := s.withOpTimeout(ctx)
 	defer cancel()
+
+	tx, err := s.pool.BeginTx(opCtx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return application.BacklogSnapshot{}, mapPgError(err)
+	}
+	defer func() { _ = tx.Rollback(opCtx) }()
 
 	var (
 		dbNow         time.Time
@@ -933,16 +993,27 @@ func (s *Store) GetBacklogSnapshot(ctx context.Context) (application.BacklogSnap
 		oldestProcAge *float64
 		oldestPubAge  *float64
 	)
-	err := s.pool.QueryRow(opCtx, `
+	if err := tx.QueryRow(opCtx, `SELECT clock_timestamp()`).Scan(&dbNow); err != nil {
+		return application.BacklogSnapshot{}, mapPgError(err)
+	}
+	if err := tx.QueryRow(opCtx, `
 		SELECT
-			clock_timestamp(),
-			COUNT(*) FILTER (WHERE status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')),
-			COUNT(*) FILTER (WHERE status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING')),
-			EXTRACT(EPOCH FROM (clock_timestamp() - MIN(created_at) FILTER (WHERE status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING'))))::double precision,
-			EXTRACT(EPOCH FROM (clock_timestamp() - MIN(updated_at) FILTER (WHERE status IN ('PUBLISH_PENDING', 'PUBLISH_RETRYING'))))::double precision
-		FROM eventworks.jobs`,
-	).Scan(&dbNow, &procBacklog, &pubBacklog, &oldestProcAge, &oldestPubAge)
-	if err != nil {
+			COUNT(*),
+			EXTRACT(EPOCH FROM ($1 - MIN(created_at)))::double precision
+		FROM eventworks.jobs
+		WHERE status IN ('ACCEPTED', 'PROCESSING', 'PROCESS_RETRYING')`,
+		dbNow,
+	).Scan(&procBacklog, &oldestProcAge); err != nil {
+		return application.BacklogSnapshot{}, mapPgError(err)
+	}
+	if err := tx.QueryRow(opCtx, `
+		SELECT
+			COUNT(*),
+			EXTRACT(EPOCH FROM ($1 - MIN(created_at)))::double precision
+		FROM eventworks.publications
+		WHERE state IN ('PENDING', 'RETRYING', 'SENDING')`,
+		dbNow,
+	).Scan(&pubBacklog, &oldestPubAge); err != nil {
 		return application.BacklogSnapshot{}, mapPgError(err)
 	}
 	clampNonNegAge(&oldestProcAge)
@@ -1017,6 +1088,8 @@ func (s *Store) ReconcileRetryAudit(
 		if evIDStr == nil || *evIDStr != expectedEventID.String() {
 			return application.RetryAuditReconciliation{Confirmed: false}, nil
 		}
+	} else if evIDStr != nil {
+		return application.RetryAuditReconciliation{Confirmed: false}, nil
 	}
 	curStatus, err := domain.ParseJobState(jobStatusStr)
 	if err != nil {
@@ -1028,6 +1101,7 @@ func (s *Store) ReconcileRetryAudit(
 			JobID:              expectedJobID,
 			EventID:            expectedEventID,
 			Phase:              expectedPhase,
+			AcceptedTransition: transition,
 			Status:             curStatus,
 			PreviousGeneration: expectedNewGen - 1,
 			NewGeneration:      expectedNewGen,

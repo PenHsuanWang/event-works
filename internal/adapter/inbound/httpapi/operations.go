@@ -18,24 +18,28 @@ import (
 const (
 	// MaxRetryBodyBytes bounds POST /retry request bodies (Decision U).
 	MaxRetryBodyBytes int64 = 4096
+	// DefaultMaxPayloadResponseBytes bounds retained input/result payload responses (F05).
+	DefaultMaxPayloadResponseBytes int64 = 512 << 10
 )
 
 // OperationsHandlerConfig injects dependencies for the PR06 operations HTTP handlers.
 type OperationsHandlerConfig struct {
-	Verifier              application.PrincipalVerifier
-	Query                 application.OperationsQueryPort
-	Retry                 application.RetryControlPort
-	MaxAuthHeaderBytes    int
-	GenerateCorrelationID func() application.CorrelationID
+	Verifier                application.PrincipalVerifier
+	Query                   application.OperationsQueryPort
+	Retry                   application.RetryControlPort
+	MaxAuthHeaderBytes      int
+	MaxPayloadResponseBytes int64
+	GenerateCorrelationID   func() application.CorrelationID
 }
 
 // OperationsHandlers exposes all PR06 authenticated operations query and retry HTTP handlers.
 type OperationsHandlers struct {
-	verifier   application.PrincipalVerifier
-	query      application.OperationsQueryPort
-	retry      application.RetryControlPort
-	maxAuthHdr int
-	genCorrID  func() application.CorrelationID
+	verifier        application.PrincipalVerifier
+	query           application.OperationsQueryPort
+	retry           application.RetryControlPort
+	maxAuthHdr      int
+	maxPayloadBytes int64
+	genCorrID       func() application.CorrelationID
 }
 
 // NewOperationsHandlers validates dependencies and constructs PR06 HTTP handlers.
@@ -50,16 +54,24 @@ func NewOperationsHandlers(cfg OperationsHandlerConfig) (*OperationsHandlers, er
 	if maxAuth < 64 || maxAuth > maxAllowedAuthHeaderBytes {
 		return nil, fmt.Errorf("MaxAuthHeaderBytes must be between 64 and %d: %w", maxAllowedAuthHeaderBytes, application.ErrInvalidConfig)
 	}
+	maxPayload := cfg.MaxPayloadResponseBytes
+	if maxPayload == 0 {
+		maxPayload = DefaultMaxPayloadResponseBytes
+	}
+	if maxPayload < 64 || maxPayload > 4<<20 {
+		return nil, fmt.Errorf("MaxPayloadResponseBytes out of bounds: %w", application.ErrInvalidConfig)
+	}
 	genCorr := cfg.GenerateCorrelationID
 	if genCorr == nil {
 		genCorr = defaultCorrelationID
 	}
 	return &OperationsHandlers{
-		verifier:   cfg.Verifier,
-		query:      cfg.Query,
-		retry:      cfg.Retry,
-		maxAuthHdr: maxAuth,
-		genCorrID:  genCorr,
+		verifier:        cfg.Verifier,
+		query:           cfg.Query,
+		retry:           cfg.Retry,
+		maxAuthHdr:      maxAuth,
+		maxPayloadBytes: maxPayload,
+		genCorrID:       genCorr,
 	}, nil
 }
 
@@ -117,17 +129,18 @@ type PayloadResponse struct {
 
 // TimelineEntryResponse represents one authoritative append-only job_history record.
 type TimelineEntryResponse struct {
-	SeqID         int64   `json:"seq_id"`
-	Transition    string  `json:"transition"`
-	EventID       *string `json:"event_id,omitempty"`
-	Actor         string  `json:"actor,omitempty"`
-	ActorRedacted bool    `json:"actor_redacted,omitempty"`
-	Reason        string  `json:"reason,omitempty"`
-	AuditID       string  `json:"audit_id,omitempty"`
-	Generation    *int    `json:"generation,omitempty"`
-	Attempt       *int    `json:"attempt,omitempty"`
-	Fence         *int64  `json:"fence,omitempty"`
-	At            string  `json:"at"`
+	SeqID          int64   `json:"seq_id"`
+	Transition     string  `json:"transition"`
+	EventID        *string `json:"event_id,omitempty"`
+	Actor          string  `json:"actor,omitempty"`
+	ActorRedacted  bool    `json:"actor_redacted,omitempty"`
+	Reason         string  `json:"reason,omitempty"`
+	ReasonRedacted bool    `json:"reason_redacted,omitempty"`
+	AuditID        string  `json:"audit_id,omitempty"`
+	Generation     *int    `json:"generation,omitempty"`
+	Attempt        *int    `json:"attempt,omitempty"`
+	Fence          *int64  `json:"fence,omitempty"`
+	At             string  `json:"at"`
 }
 
 // TimelinePageResponse is the paginated response for GET /api/v1/jobs/{id}/events.
@@ -187,11 +200,15 @@ type PublicationPageResponse struct {
 	NextCursor *string               `json:"next_cursor"`
 }
 
-// RetryResponse confirms an atomic audited retry transition (HTTP 202).
+// RetryResponse confirms an atomic audited retry transition (HTTP 202, Decision U / F05).
+// AcceptedTransition reports the historical retry transition committed under AuditID
+// (PROCESS_RETRYING or PUBLISH_RETRYING), while Status reports the current observed job
+// state at response or ambiguous-commit reconciliation time.
 type RetryResponse struct {
 	JobID              string  `json:"job_id"`
 	EventID            *string `json:"event_id,omitempty"`
 	Phase              string  `json:"phase"`
+	AcceptedTransition string  `json:"accepted_transition"`
 	Status             string  `json:"status"`
 	PreviousGeneration int     `json:"previous_generation"`
 	NewGeneration      int     `json:"new_generation"`
@@ -323,14 +340,17 @@ func (h *OperationsHandlers) GetJobInput(w http.ResponseWriter, r *http.Request)
 		writeMappedError(w, err, corrID)
 		return
 	}
-	writeOKJSON(w, PayloadResponse{
+	if err := writeExactPayloadJSON(r.Context(), w, PayloadResponse{
 		JobID:      rec.JobID.String(),
 		Pipeline:   rec.Pipeline.String(),
 		Revision:   rec.Revision.String(),
 		Status:     rec.Status.String(),
 		Data:       rec.Data,
 		RecordedAt: rec.RecordedAt.UTC().Format(time.RFC3339),
-	})
+	}, h.maxPayloadBytes); err != nil {
+		writeMappedError(w, err, corrID)
+		return
+	}
 }
 
 // GetJobResult handles GET /api/v1/jobs/{id}/result.
@@ -359,7 +379,7 @@ func (h *OperationsHandlers) GetJobResult(w http.ResponseWriter, r *http.Request
 		writeMappedError(w, err, corrID)
 		return
 	}
-	writeOKJSON(w, PayloadResponse{
+	if err := writeExactPayloadJSON(r.Context(), w, PayloadResponse{
 		JobID:            rec.JobID.String(),
 		Pipeline:         rec.Pipeline.String(),
 		Revision:         rec.Revision.String(),
@@ -369,7 +389,10 @@ func (h *OperationsHandlers) GetJobResult(w http.ResponseWriter, r *http.Request
 		ProcessorVersion: rec.ProcessorVersion.String(),
 		SchemaDigest:     rec.SchemaDigest,
 		RecordedAt:       rec.RecordedAt.UTC().Format(time.RFC3339),
-	})
+	}, h.maxPayloadBytes); err != nil {
+		writeMappedError(w, err, corrID)
+		return
+	}
 }
 
 // ListJobEvents handles GET /api/v1/jobs/{id}/events.
@@ -405,15 +428,16 @@ func (h *OperationsHandlers) ListJobEvents(w http.ResponseWriter, r *http.Reques
 	items := make([]TimelineEntryResponse, 0, len(page.Items))
 	for _, e := range page.Items {
 		dto := TimelineEntryResponse{
-			SeqID:         e.SeqID,
-			Transition:    e.Transition,
-			ActorRedacted: e.ActorRedacted,
-			Reason:        e.Reason,
-			AuditID:       e.AuditID,
-			Generation:    e.Generation,
-			Attempt:       e.Attempt,
-			Fence:         e.Fence,
-			At:            e.At.UTC().Format(time.RFC3339Nano),
+			SeqID:          e.SeqID,
+			Transition:     e.Transition,
+			ActorRedacted:  e.ActorRedacted,
+			Reason:         e.Reason,
+			ReasonRedacted: e.ReasonRedacted,
+			AuditID:        e.AuditID,
+			Generation:     e.Generation,
+			Attempt:        e.Attempt,
+			Fence:          e.Fence,
+			At:             e.At.UTC().Format(time.RFC3339Nano),
 		}
 		if e.EventID != nil {
 			s := e.EventID.String()
@@ -1015,7 +1039,7 @@ func publicationResponseFromView(p application.PublicationView) PublicationRespo
 		Partition:           p.AckPartition,
 		Offset:              p.AckOffset,
 		AckAt:               ackAtStr,
-		FailureCode:         p.FailureCode,
+		FailureCode:         NormalizePublicFailureCode(p.FailureCode),
 		FailureRetryable:    p.FailureRetryable,
 		CreatedAt:           p.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:           p.UpdatedAt.UTC().Format(time.RFC3339),
@@ -1032,12 +1056,96 @@ func retryResponseFromOutcome(o application.RetryOutcome) RetryResponse {
 		JobID:              o.JobID.String(),
 		EventID:            evStr,
 		Phase:              string(o.Phase),
+		AcceptedTransition: o.AcceptedTransition,
 		Status:             o.Status.String(),
 		PreviousGeneration: o.PreviousGeneration,
 		NewGeneration:      o.NewGeneration,
 		AuditID:            o.AuditID.String(),
 		ObservedAt:         o.ObservedAt.UTC().Format(time.RFC3339),
 	}
+}
+
+// writeExactPayloadJSON validates retained JSON object bytes and size bounds BEFORE
+// sending HTTP 200, then splices the exact retained raw bytes verbatim into the "data"
+// JSON member without encoding/json compaction or HTML escaping (F05).
+func writeExactPayloadJSON(ctx context.Context, w http.ResponseWriter, p PayloadResponse, maxPayloadBytes int64) error {
+	if int64(len(p.Data)) > maxPayloadBytes {
+		return fmt.Errorf("retained payload exceeds response size ceiling %d: %w", maxPayloadBytes, application.ErrArtifactCorrupt)
+	}
+	if err := application.ValidateJSONObject(ctx, p.Data); err != nil {
+		return fmt.Errorf("retained payload failed strict JSON validation: %w", application.ErrArtifactCorrupt)
+	}
+
+	var buf strings.Builder
+	buf.Grow(len(p.Data) + 256)
+	writeStringField := func(k, v string, comma bool) error {
+		if comma {
+			buf.WriteByte(',')
+		}
+		encK, err := marshalNoEscapeHTML(k)
+		if err != nil {
+			return err
+		}
+		encV, err := marshalNoEscapeHTML(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(encK)
+		buf.WriteByte(':')
+		buf.Write(encV)
+		return nil
+	}
+
+	buf.WriteByte('{')
+	if err := writeStringField("job_id", p.JobID, false); err != nil {
+		return err
+	}
+	if err := writeStringField("pipeline", p.Pipeline, true); err != nil {
+		return err
+	}
+	if err := writeStringField("revision", p.Revision, true); err != nil {
+		return err
+	}
+	if err := writeStringField("status", p.Status, true); err != nil {
+		return err
+	}
+	buf.WriteString(`,"data":`)
+	buf.Write(p.Data)
+	if p.ProcessorID != "" {
+		if err := writeStringField("processor_id", p.ProcessorID, true); err != nil {
+			return err
+		}
+	}
+	if p.ProcessorVersion != "" {
+		if err := writeStringField("processor_version", p.ProcessorVersion, true); err != nil {
+			return err
+		}
+	}
+	if p.SchemaDigest != "" {
+		if err := writeStringField("schema_digest", p.SchemaDigest, true); err != nil {
+			return err
+		}
+	}
+	if err := writeStringField("recorded_at", p.RecordedAt, true); err != nil {
+		return err
+	}
+	buf.WriteString("}\n")
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(buf.String()))
+	return nil
+}
+
+func marshalNoEscapeHTML(v string) ([]byte, error) {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return []byte(strings.TrimSuffix(b.String(), "\n")), nil
 }
 
 func writeOKJSON(w http.ResponseWriter, payload any) {

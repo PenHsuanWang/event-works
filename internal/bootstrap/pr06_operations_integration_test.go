@@ -4,16 +4,26 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +41,8 @@ import (
 	"github.com/PenHsuanWang/event-works/internal/application"
 	"github.com/PenHsuanWang/event-works/internal/application/execution"
 	"github.com/PenHsuanWang/event-works/internal/application/operations"
+	"github.com/PenHsuanWang/event-works/internal/bootstrap"
+	"github.com/PenHsuanWang/event-works/internal/config"
 	"github.com/PenHsuanWang/event-works/internal/domain"
 	"github.com/PenHsuanWang/event-works/internal/processor/passthrough"
 	"github.com/PenHsuanWang/event-works/internal/processor/transform"
@@ -679,6 +691,34 @@ func TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry(t *testing.T) {
 		if rMissing.StatusCode != http.StatusInternalServerError {
 			t.Fatalf("missing required result without purge marker = %d, want 500 (never 410)", rMissing.StatusCode)
 		}
+
+		// F05: Exact raw byte preservation for formatted multi-line JSON containing <tag>& and
+		// 64-bit integer 9007199254740993 (no encoding/json compaction or HTML escaping!).
+		formattedPayload := "{\n  \"entity_id\": \"e<1>&x\",\n  \"value\": 9007199254740993\n}"
+		fmtJobID, _ := admitJob(tokAlice, "pipe-a", "idem-f05-exact-bytes", formattedPayload, "")
+		rFmt, rawFmt := doReq(http.MethodGet, "/api/v1/jobs/"+fmtJobID+"/input", tokAlice, "", "", nil)
+		if rFmt.StatusCode != http.StatusOK {
+			t.Fatalf("F05 exact byte /input status = %d (%s)", rFmt.StatusCode, string(rawFmt))
+		}
+		wantExactNeedle := `"data":` + formattedPayload
+		if !strings.Contains(string(rawFmt), wantExactNeedle) {
+			t.Fatalf("F05 /input mutated retained JSON bytes:\ngot:  %s\nwant substring: %s", string(rawFmt), wantExactNeedle)
+		}
+
+		// F05: Corrupt stored BYTEA payload (same octet length as input_bytes_len) fails validation
+		// BEFORE writing HTTP 200 (returns 500 INTERNAL_ERROR).
+		corruptBytes := []byte("{" + strings.Repeat("x", len(formattedPayload)-1))
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET input_bytes = $2 WHERE id = $1`, fmtJobID, corruptBytes); err != nil {
+			t.Fatal(err)
+		}
+		rCorruptIn, rawCorruptIn := doReq(http.MethodGet, "/api/v1/jobs/"+fmtJobID+"/input", tokAlice, "", "", nil)
+		if rCorruptIn.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("F05 corrupt stored input_bytes = %d (%s), want 500", rCorruptIn.StatusCode, string(rawCorruptIn))
+		}
+		// Restore valid input bytes so subsequent capacity/integrity invariants stay clean.
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET input_bytes = $2 WHERE id = $1`, fmtJobID, []byte(formattedPayload)); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	// 6. Q-06A Audited Phase-Specific Retries, Concurrency, Stale Generation, Timeline Cursor & Actor Redaction,
@@ -704,11 +744,13 @@ func TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry(t *testing.T) {
 		}
 
 		// Concurrent operator retry requests with expected_generation=1 -> strictly ONE 202 and ONE 409!
+		const sensitiveOpReason = "INCIDENT_TICKET_9941_INTERNAL_HOST_DB01"
 		var (
 			wg        sync.WaitGroup
 			codes     [2]int
 			auditIDs  [2]string
-			retryBody = []byte(`{"reason":"dependency_recovered","expected_generation":1}`)
+			accTrans  [2]string
+			retryBody = []byte(fmt.Sprintf(`{"reason":%q,"expected_generation":1}`, sensitiveOpReason))
 		)
 		for i := 0; i < 2; i++ {
 			wg.Add(1)
@@ -720,25 +762,29 @@ func TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry(t *testing.T) {
 				var rr httpapi.RetryResponse
 				_ = json.Unmarshal(raw, &rr)
 				auditIDs[idx] = rr.AuditID
+				accTrans[idx] = rr.AcceptedTransition
 			}()
 		}
 		wg.Wait()
 		okCnt, confCnt := 0, 0
-		var winningAudit string
+		var winningAudit, winningTrans string
 		for i, c := range codes {
 			if c == http.StatusAccepted {
 				okCnt++
 				winningAudit = auditIDs[i]
+				winningTrans = accTrans[i]
 			} else if c == http.StatusConflict {
 				confCnt++
 			}
 		}
-		if okCnt != 1 || confCnt != 1 || winningAudit == "" {
-			t.Fatalf("concurrent processing retry codes=%v audits=%v, want strictly one 202 and one 409", codes, auditIDs)
+		if okCnt != 1 || confCnt != 1 || winningAudit == "" || winningTrans != "PROCESS_RETRYING" {
+			t.Fatalf("concurrent processing retry codes=%v audits=%v trans=%v, want strictly one 202 PROCESS_RETRYING and one 409", codes, auditIDs, accTrans)
 		}
 
-		// Timeline actor redaction: Alice (own reader) sees redacted "operator"; global-ops sees "global-ops";
-		// timeline cursor from failProcID rejected on aliceJobA!
+		// F02: Timeline disclosure separation: Alice (own reader without jobs:read:all) MUST see
+		// redacted actor ("operator") AND redacted operator retry reason (NO sensitiveOpReason leak!),
+		// while global-ops (with jobs:read:all) sees unredacted actor + full reason, and DB retains
+		// the complete unmodified audit row!
 		rTlAlice, rawTlAlice := doReq(http.MethodGet, "/api/v1/jobs/"+failProcID+"/events?limit=1", tokAlice, "", "", nil)
 		var tlAlice httpapi.TimelinePageResponse
 		_ = json.Unmarshal(rawTlAlice, &tlAlice)
@@ -750,30 +796,49 @@ func TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry(t *testing.T) {
 		if rCrossJobCur.StatusCode != http.StatusBadRequest {
 			t.Fatalf("cross-job timeline cursor status = %d, want 400", rCrossJobCur.StatusCode)
 		}
-		// Page 2 shows the operator retry entry with actor redacted for Alice, unredacted for global-ops.
 		_, rawTlAlice2 := doReq(http.MethodGet, "/api/v1/jobs/"+failProcID+"/events?limit=10&cursor="+*tlAlice.NextCursor, tokAlice, "", "", nil)
+		if strings.Contains(string(rawTlAlice2), sensitiveOpReason) {
+			t.Fatalf("F02 sensitive operator retry reason leaked to own-reader timeline: %s", string(rawTlAlice2))
+		}
 		var tlAlice2 httpapi.TimelinePageResponse
 		_ = json.Unmarshal(rawTlAlice2, &tlAlice2)
 		foundRedacted := false
 		for _, e := range tlAlice2.Items {
-			if e.AuditID == winningAudit && e.ActorRedacted && e.Actor == "operator" {
+			if e.AuditID == winningAudit && e.ActorRedacted && e.Actor == "operator" && e.ReasonRedacted && e.Reason == "" {
 				foundRedacted = true
 			}
 		}
 		if !foundRedacted {
-			t.Fatalf("expected redacted actor for own-reader timeline: %+v", tlAlice2.Items)
+			t.Fatalf("expected redacted actor AND reason for own-reader timeline: %+v", tlAlice2.Items)
 		}
 		_, rawTlOps := doReq(http.MethodGet, "/api/v1/jobs/"+failProcID+"/events?limit=10", tokGlobal, "", "", nil)
 		var tlOps httpapi.TimelinePageResponse
 		_ = json.Unmarshal(rawTlOps, &tlOps)
 		foundUnredacted := false
 		for _, e := range tlOps.Items {
-			if e.AuditID == winningAudit && !e.ActorRedacted && e.Actor == "global-ops" {
+			if e.AuditID == winningAudit && !e.ActorRedacted && e.Actor == "global-ops" && !e.ReasonRedacted && e.Reason == sensitiveOpReason {
 				foundUnredacted = true
 			}
 		}
 		if !foundUnredacted {
-			t.Fatalf("expected unredacted operator actor for global-ops timeline: %+v", tlOps.Items)
+			t.Fatalf("expected unredacted operator actor & reason for global-ops timeline: %+v", tlOps.Items)
+		}
+
+		// F02: Non-conforming raw DB failure_code MUST NEVER leak through HTTP responses:
+		// GET /api/v1/jobs normalizes it to "INTERNAL_FAILURE" and GET /api/v1/jobs/{id} never leaks raw text!
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET failure_code = 'raw_pg_secret_dsn://pw@host' WHERE id = $1`, failProcID); err != nil {
+			t.Fatal(err)
+		}
+		rNormList, rawNormList := doReq(http.MethodGet, "/api/v1/jobs?limit=50", tokAlice, "", "", nil)
+		if rNormList.StatusCode != http.StatusOK || strings.Contains(string(rawNormList), "raw_pg_secret") || !strings.Contains(string(rawNormList), `"INTERNAL_FAILURE"`) {
+			t.Fatalf("F02 list failure_code normalization failed: status=%d body=%s", rNormList.StatusCode, string(rawNormList))
+		}
+		rNormDetail, rawNormDetail := doReq(http.MethodGet, "/api/v1/jobs/"+failProcID, tokAlice, "", "", nil)
+		if strings.Contains(string(rawNormDetail), "raw_pg_secret") || (rNormDetail.StatusCode != http.StatusOK && rNormDetail.StatusCode != http.StatusInternalServerError) {
+			t.Fatalf("F02 detail failure_code leaked raw secret: status=%d body=%s", rNormDetail.StatusCode, string(rawNormDetail))
+		}
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET failure_code = NULL WHERE id = $1`, failProcID); err != nil {
+			t.Fatal(err)
 		}
 
 		// Publication retry on aliceEvtID: mark aliceJobA/aliceEvtID as retryable PUBLISH_FAILED/FAILED,
@@ -853,8 +918,8 @@ func TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry(t *testing.T) {
 		if !strings.Contains(metricsBody, `eventworks_http_requests_total{method="POST",route="/api/v1/jobs",status_class="2xx"}`) {
 			t.Fatalf("missing bounded route-template HTTP counter in /metrics")
 		}
-		if !strings.Contains(metricsBody, `eventworks_jobs_accepted_total{pipeline="pipe-a"} 4`) {
-			t.Fatalf("expected pipe-a accepted count == 4 (excluding 200 replay!), got metrics:\n%s", metricsBody)
+		if !strings.Contains(metricsBody, `eventworks_jobs_accepted_total{pipeline="pipe-a"} 5`) {
+			t.Fatalf("expected pipe-a accepted count == 5 (excluding 200 replay!), got metrics:\n%s", metricsBody)
 		}
 		if !strings.Contains(metricsBody, `eventworks_retries_total{phase="processing",reason="operator_retry"} 1`) ||
 			!strings.Contains(metricsBody, `eventworks_retries_total{phase="publication",reason="operator_retry"} 1`) {
@@ -880,4 +945,368 @@ func TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry(t *testing.T) {
 			t.Fatalf("expected real OTLP/HTTP collector to receive >= 1 span batch, got %d", otlpBatches.Load())
 		}
 	})
+}
+
+// TestPR06F03DiagnosticsTLSStartupActivationAtomicityAndLifecycle verifies F03 end-to-end
+// against real PostgreSQL 16.13 and real TLS listeners via bootstrap.RunBusinessWithOptions:
+//   - Invalid diagnostic TLS certificate/key fails Phase 1 BEFORE mutating shared pipeline activations.
+//   - Diagnostic bind failure fails BEFORE mutating shared pipeline activations.
+//   - Valid real TLS diagnostics listener serves authenticated /metrics over HTTPS while public
+//     business listener returns 404 on /metrics and /debug/pprof/.
+//   - Unexpected diagnostic server termination triggers coordinated graceful shutdown with non-nil error.
+func TestPR06F03DiagnosticsTLSStartupActivationAtomicityAndLifecycle(t *testing.T) {
+	env := loadPR06PGOnlyEnv(t)
+	ctx := context.Background()
+	migPool, err := pgxpool.New(ctx, env.migDSN)
+	if err != nil {
+		t.Fatalf("open migrator pool: %v", err)
+	}
+	defer migPool.Close()
+	if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
+		t.Fatalf("drop schema: %v", err)
+	}
+	if ver, err := postgres.Migrate(ctx, migPool, migrations.FS); err != nil || ver != postgres.CurrentSchemaVersion {
+		t.Fatalf("Migrate = (%d, %v), want (%d, nil)", ver, err, postgres.CurrentSchemaVersion)
+	}
+	grantSQL, err := postgres.GrantRuntimeRoleSQL(env.runRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migPool.Exec(ctx, grantSQL); err != nil {
+		t.Fatalf("grant runtime role: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	inSchema := filepath.Join(tmpDir, "in.json")
+	outSchema := filepath.Join(tmpDir, "out.json")
+	jwksFile := filepath.Join(tmpDir, "jwks.json")
+	_ = os.WriteFile(inSchema, []byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["entity_id","value"],"properties":{"entity_id":{"type":"string"},"value":{"type":"number"}}}`), 0o600)
+	_ = os.WriteFile(outSchema, []byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["entity_id","processed_value"],"properties":{"entity_id":{"type":"string"},"processed_value":{"type":"number"}}}`), 0o600)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksJSON := buildPR06SyntheticJWKS(t, &rsaKey.PublicKey, "f03-k1")
+	_ = os.WriteFile(jwksFile, jwksJSON, 0o600)
+
+	certPath, keyPath, caPool := writeBootstrapSelfSignedCert(t, tmpDir, "diag")
+	badCertPath := filepath.Join(tmpDir, "bad.crt")
+	_ = os.WriteFile(badCertPath, []byte("not-a-cert"), 0o600)
+
+	diagToken := strings.Repeat("t", 32)
+	cursorSec := strings.Repeat("c", 32)
+
+	makeCfg := func(gen int64, pipeID, httpAddr, diagAddr, cFile, kFile string) config.Config {
+		rt := config.DefaultDurableRuntimeConfig()
+		rt.Postgres = config.PostgresConfig{
+			DSN:                   env.runDSN,
+			MaxConns:              6,
+			MinConns:              1,
+			ConnectTimeout:        3 * time.Second,
+			OperationTimeout:      1 * time.Second,
+			LockTimeout:           500 * time.Millisecond,
+			StatementTimeout:      800 * time.Millisecond,
+			MaxConnLifetime:       5 * time.Minute,
+			MaxConnIdleTime:       time.Minute,
+			RequireTLS:            false,
+			AllowInsecureTestMode: true,
+		}
+		rt.WorkerSlots = 1
+		rt.ClaimBatchSize = 1
+		rt.RelaySlots = 1
+		rt.RelayClaimBatchSize = 1
+		rt.PollInterval = 50 * time.Millisecond
+		rt.AttemptTimeout = 2 * time.Second
+		rt.LeaseDuration = 6 * time.Second
+		rt.RenewalInterval = 1500 * time.Millisecond
+		rt.PublishDeliveryTimeout = 2 * time.Second
+		rt.PublicationLeaseDuration = 6 * time.Second
+		rt.PublicationRenewalInterval = 1500 * time.Millisecond
+		rt.ReapInterval = time.Second
+		rt.ReapBatchSize = 5
+		rt.RetryBaseDelay = 100 * time.Millisecond
+		rt.RetryMaxDelay = time.Second
+		rt.MaxActiveJobs = 100
+		rt.MaxLogicalBytes = 1 << 20
+		rt.ShutdownTimeout = 5 * time.Second
+
+		bcfg := &config.BusinessConfig{
+			ConfigGeneration: gen,
+			BaseDir:          tmpDir,
+			Auth: config.JWTAuthConfig{
+				Issuer:            "https://idp.f03.test",
+				Audience:          "event-works-api",
+				AllowedAlgorithms: []string{"RS256"},
+				AllowedTypes:      []string{"at+jwt"},
+				ClockSkew:         30 * time.Second,
+				RolesClaim:        "roles",
+				ScopesClaim:       "scope",
+			},
+			StaticJWKSFile: jwksFile,
+			Authz: config.AuthzConfig{
+				Roles: map[string]config.AuthzGrantConfig{
+					"ops": {Capabilities: []string{"jobs:submit", "jobs:read:all"}, AllowAllPipelines: true},
+				},
+			},
+			HTTPLimits: config.DefaultHTTPAdmissionLimits(),
+			Runtime:    rt,
+			Kafka: config.KafkaConfig{
+				BootstrapBrokers:      []string{"127.0.0.1:19092"},
+				ClientID:              "ew-f03-test",
+				AllowedTopics:         []string{"eventworks.test.processed.v1"},
+				DeliveryTimeout:       2 * time.Second,
+				RequestTimeout:        time.Second,
+				MaxClientRetries:      1,
+				MaxBufferedRecords:    16,
+				MaxBufferedBytes:      1 << 20,
+				MaxRecordBytes:        131072,
+				RequireTLS:            false,
+				AllowInsecureTestMode: true,
+			},
+			Operations: config.OperationsConfig{
+				CursorHMACSecret:     cursorSec,
+				BacklogProbeInterval: time.Second,
+				KafkaProbeInterval:   time.Second,
+			},
+			Telemetry: config.DefaultTelemetryConfig(),
+			Diagnostics: config.DiagnosticsConfig{
+				Addr:        diagAddr,
+				AuthToken:   diagToken,
+				TLSCertFile: cFile,
+				TLSKeyFile:  kFile,
+				EnablePprof: false,
+			},
+			Pipelines: []config.PipelineConfig{
+				{
+					ID:                     pipeID,
+					Revision:               "1",
+					Enabled:                true,
+					ProcessorID:            "transform",
+					ProcessorVersion:       "1.0.0",
+					InputSchemaID:          "in-v1",
+					InputSchemaFile:        inSchema,
+					OutputSchemaID:         "out-v1",
+					OutputSchemaFile:       outSchema,
+					EventType:              "demo.processed",
+					DestinationTopic:       "eventworks.test.processed.v1",
+					PartitionKeyMode:       "payload_field",
+					PartitionKeyField:      "entity_id",
+					MaxProcessingAttempts:  3,
+					ProcessingDeadline:     time.Minute,
+					MaxPublicationAttempts: 3,
+					PublicationDeadline:    time.Minute,
+					MaxResultBytes:         65536,
+					MaxEventValueBytes:     131072,
+				},
+			},
+		}
+		return config.Config{
+			HTTPAddr:        httpAddr,
+			BusinessEnabled: true,
+			Business:        bcfg,
+		}
+	}
+
+	readGen := func() int64 {
+		var g int64
+		if err := migPool.QueryRow(ctx, `SELECT generation FROM eventworks.config_activation_state WHERE id = 1`).Scan(&g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+	// 1. Invalid diagnostic TLS cert/key MUST fail Phase 1 BEFORE mutating shared config_activation_state!
+	cfgBadTLS := makeCfg(1, "pipe-bad-tls", "127.0.0.1:0", "127.0.0.1:0", badCertPath, keyPath)
+	if err := bootstrap.RunBusinessWithOptions(ctx, cfgBadTLS, logger, bootstrap.BusinessOptions{}); err == nil {
+		t.Fatal("F03 invalid diagnostic TLS cert/key must fail startup")
+	}
+	if gen := readGen(); gen != 0 {
+		t.Fatalf("F03 invalid diagnostic TLS mutated config_activation_state generation=%d, want 0", gen)
+	}
+
+	// 2. Occupied diagnostic bind address MUST fail BEFORE SyncPipelineActivations!
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	cfgBindFail := makeCfg(1, "pipe-bind-fail", "127.0.0.1:0", blocker.Addr().String(), certPath, keyPath)
+	if err := bootstrap.RunBusinessWithOptions(ctx, cfgBindFail, logger, bootstrap.BusinessOptions{}); err == nil {
+		t.Fatal("F03 diagnostic bind conflict must fail startup")
+	}
+	if gen := readGen(); gen != 0 {
+		t.Fatalf("F03 diagnostic bind conflict mutated config_activation_state generation=%d, want 0", gen)
+	}
+
+	// 3. Valid real TLS diagnostics listener + public business listener isolation + unexpected
+	//    diagnostic serve failure triggering coordinated graceful shutdown with non-nil error!
+	freeHTTP := reserveLoopbackAddr(t)
+	freeDiag := reserveLoopbackAddr(t)
+	var diagLnMu sync.Mutex
+	var capturedDiagLn net.Listener
+	cfgGood := makeCfg(1, "pipe-f03-tls", freeHTTP, freeDiag, certPath, keyPath)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- bootstrap.RunBusinessWithOptions(runCtx, cfgGood, logger, bootstrap.BusinessOptions{
+			ReadinessInterval: 200 * time.Millisecond,
+			WrapDiagnosticsListener: func(ln net.Listener) net.Listener {
+				diagLnMu.Lock()
+				capturedDiagLn = ln
+				diagLnMu.Unlock()
+				return ln
+			},
+		})
+	}()
+
+	// Wait for public business /readyz == 200.
+	plainClient := &http.Client{Timeout: 2 * time.Second}
+	ready := false
+	for i := 0; i < 40; i++ {
+		if resp, err := plainClient.Get("http://" + freeHTTP + "/readyz"); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		cancelRun()
+		t.Fatalf("business runtime did not become ready (err=%v)", <-runDone)
+	}
+
+	// Public business listener MUST return 404 on /metrics and /debug/pprof/.
+	for _, forbiddenPath := range []string{"/metrics", "/debug/pprof/"} {
+		resp, err := plainClient.Get("http://" + freeHTTP + forbiddenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("public business listener %s = %d, want 404", forbiddenPath, resp.StatusCode)
+		}
+	}
+
+	// Real TLS diagnostics listener MUST serve authenticated /metrics over HTTPS (200) and reject unauth (401).
+	tlsClient := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS12}},
+		Timeout:   2 * time.Second,
+	}
+	unauthResp, err := tlsClient.Get("https://" + freeDiag + "/metrics")
+	if err != nil {
+		t.Fatalf("real TLS diagnostics GET /metrics unauth: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("real TLS diagnostics unauth /metrics = %d, want 401", unauthResp.StatusCode)
+	}
+	authReq, _ := http.NewRequest(http.MethodGet, "https://"+freeDiag+"/metrics", nil)
+	authReq.Header.Set("Authorization", "Bearer "+diagToken)
+	authResp, err := tlsClient.Do(authReq)
+	if err != nil {
+		t.Fatalf("real TLS diagnostics GET /metrics auth: %v", err)
+	}
+	authBody, _ := io.ReadAll(authResp.Body)
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK || !strings.Contains(string(authBody), "eventworks_db_pool_acquired_conns") {
+		t.Fatalf("real TLS diagnostics auth /metrics = %d", authResp.StatusCode)
+	}
+
+	// Simulate unexpected diagnostic listener failure by closing its underlying net.Listener
+	// while runCtx is still active -> RunBusinessWithOptions MUST supervise diagDone, trigger
+	// coordinated graceful shutdown, and return a non-nil diagnostics serve error!
+	diagLnMu.Lock()
+	lnToBreak := capturedDiagLn
+	diagLnMu.Unlock()
+	if lnToBreak == nil {
+		t.Fatal("WrapDiagnosticsListener was not invoked")
+	}
+	_ = lnToBreak.Close()
+
+	select {
+	case runErr := <-runDone:
+		if runErr == nil || !strings.Contains(runErr.Error(), "diagnostics server serve") {
+			t.Fatalf("F03 unexpected diagnostic serve failure returned %v, want non-nil diagnostics server serve error", runErr)
+		}
+	case <-time.After(6 * time.Second):
+		cancelRun()
+		t.Fatal("F03 RunBusinessWithOptions did not supervise unexpected diagDone termination!")
+	}
+}
+
+func reserveLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func buildPR06SyntheticJWKS(t *testing.T, pub *rsa.PublicKey, kid string) []byte {
+	t.Helper()
+	nB64 := base64.RawURLEncoding.EncodeToString(pub.N.Bytes())
+	eBytes := big.NewInt(int64(pub.E)).Bytes()
+	eB64 := base64.RawURLEncoding.EncodeToString(eBytes)
+	doc := map[string]any{
+		"keys": []map[string]any{
+			{
+				"kty": "RSA",
+				"kid": kid,
+				"use": "sig",
+				"alg": "RS256",
+				"n":   nB64,
+				"e":   eB64,
+			},
+		},
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func writeBootstrapSelfSignedCert(t *testing.T, dir, prefix string) (string, string, *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	certPath := filepath.Join(dir, prefix+".crt")
+	keyPath := filepath.Join(dir, prefix+".key")
+	_ = os.WriteFile(certPath, certPEM, 0o600)
+	_ = os.WriteFile(keyPath, keyPEM, 0o600)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(certPEM)
+	return certPath, keyPath, pool
 }

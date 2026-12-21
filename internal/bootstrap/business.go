@@ -51,12 +51,36 @@ type BusinessOptions struct {
 	// WrapPublisher optionally wraps the real EventPublisher for deterministic
 	// ACK-before-T7 drain barrier and producer-close-timeout tests (F10/F12). Leave nil in production.
 	WrapPublisher func(application.EventPublisher) application.EventPublisher
+	// WrapDiagnosticsListener optionally wraps the bound diagnostics net.Listener
+	// for deterministic unexpected-serve-failure tests (F03). Leave nil in production.
+	WrapDiagnosticsListener func(net.Listener) net.Listener
 }
 
 // RunBusinessWithOptions launches the explicitly activated business runtime
 // with optional tuning hooks (used by tests to verify F01/F02/F03 deterministically).
 func RunBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, opts BusinessOptions) error {
 	return runBusinessWithOptions(ctx, cfg, logger, opts)
+}
+
+// ClassifyRuntimeErrorCode maps startup or shutdown errors strictly to allowlisted
+// operational codes so raw OS, TLS, DB, or broker error text is never logged at exit (F02).
+func ClassifyRuntimeErrorCode(err error) string {
+	switch {
+	case errors.Is(err, application.ErrInvalidConfig):
+		return "INVALID_CONFIG"
+	case errors.Is(err, application.ErrCapacityDrift):
+		return "CAPACITY_DRIFT"
+	case errors.Is(err, application.ErrRevisionConflict):
+		return "CONFIG_ACTIVATION_CONFLICT"
+	case errors.Is(err, application.ErrDependencyUnavailable):
+		return "DEPENDENCY_UNAVAILABLE"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "SHUTDOWN_OR_STARTUP_TIMEOUT"
+	case errors.Is(err, context.Canceled):
+		return "CANCELED"
+	default:
+		return "RUNTIME_FAILURE"
+	}
 }
 
 func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
@@ -334,14 +358,61 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		}
 	}()
 
-	// Validate diagnostics config offline BEFORE opening DB.
+	// Build dedicated non-global Prometheus metrics registry & eagerly load/validate
+	// diagnostics TLS certificates/keys offline BEFORE opening PostgreSQL or mutating
+	// shared pipeline activations (F03, Decisions V & W).
+	var pgStoreRef atomic.Pointer[postgres.Store]
+	pipeNames := make([]string, len(bcfg.Pipelines))
+	for i, p := range bcfg.Pipelines {
+		pipeNames[i] = p.ID
+	}
+	procKeys := registry.SupportedKeys()
+	procNames := make([]string, len(procKeys))
+	for i, k := range procKeys {
+		procNames[i] = k.ID().String()
+	}
+	promMetrics := telemetry.NewPrometheusMetrics(telemetry.MetricsConfig{
+		BuildVersion:         telCfg.BuildVersion,
+		ConfiguredPipelines:  pipeNames,
+		ConfiguredProcessors: procNames,
+		PoolStats: func() telemetry.PoolStatsSnapshot {
+			s := pgStoreRef.Load()
+			if s == nil {
+				return telemetry.PoolStatsSnapshot{}
+			}
+			st := s.Stats()
+			return telemetry.PoolStatsSnapshot{
+				AcquiredConns: st.AcquiredConns,
+				IdleConns:     st.IdleConns,
+				TotalConns:    st.TotalConns,
+				MaxConns:      st.MaxConns,
+			}
+		},
+	})
+
 	if err := bcfg.Diagnostics.Validate(); err != nil {
 		return fmt.Errorf("validate diagnostics config: %w", err)
 	}
+	var diagServer *telemetry.DiagnosticsServer
+	if bcfg.Diagnostics.Addr != "" {
+		diagServer, err = telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
+			Addr:                         bcfg.Diagnostics.Addr,
+			AllowUnauthenticatedLoopback: bcfg.Diagnostics.AllowUnauthenticatedLoopback,
+			AuthToken:                    bcfg.Diagnostics.AuthToken,
+			TLSCertFile:                  bcfg.ResolvePath(bcfg.Diagnostics.TLSCertFile),
+			TLSKeyFile:                   bcfg.ResolvePath(bcfg.Diagnostics.TLSKeyFile),
+			EnablePprof:                  bcfg.Diagnostics.EnablePprof,
+			MetricsHandler:               promMetrics.Handler(),
+		})
+		if err != nil {
+			return fmt.Errorf("build diagnostics server: %w", err)
+		}
+	}
 
 	// =========================================================================
-	// PHASE 2: Open PostgreSQL, verify schema v3, reconcile capacity, bind port,
-	// and atomically publish all revisions & activations in one transaction.
+	// PHASE 2: Open PostgreSQL, verify schema v5, reconcile capacity, bind ports
+	// (validating effective diagnostics listener exposure policy), and atomically
+	// publish all revisions & activations in one transaction.
 	// =========================================================================
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelStartup()
@@ -363,6 +434,7 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if err != nil {
 		return fmt.Errorf("open postgres store: %w", err)
 	}
+	pgStoreRef.Store(pgStore)
 	cleanupPG := true
 	defer func() {
 		if cleanupPG {
@@ -372,47 +444,6 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 
 	if _, err := pgStore.ReconcileCapacity(startupCtx); err != nil {
 		return fmt.Errorf("startup capacity reconciliation failed: %w", err)
-	}
-
-	// Build dedicated non-global Prometheus metrics registry (Decision V).
-	pipeNames := make([]string, len(bcfg.Pipelines))
-	for i, p := range bcfg.Pipelines {
-		pipeNames[i] = p.ID
-	}
-	procKeys := registry.SupportedKeys()
-	procNames := make([]string, len(procKeys))
-	for i, k := range procKeys {
-		procNames[i] = k.ID().String()
-	}
-	promMetrics := telemetry.NewPrometheusMetrics(telemetry.MetricsConfig{
-		BuildVersion:         telCfg.BuildVersion,
-		ConfiguredPipelines:  pipeNames,
-		ConfiguredProcessors: procNames,
-		PoolStats: func() telemetry.PoolStatsSnapshot {
-			st := pgStore.Stats()
-			return telemetry.PoolStatsSnapshot{
-				AcquiredConns: st.AcquiredConns,
-				IdleConns:     st.IdleConns,
-				TotalConns:    st.TotalConns,
-				MaxConns:      st.MaxConns,
-			}
-		},
-	})
-
-	var diagServer *telemetry.DiagnosticsServer
-	if bcfg.Diagnostics.Addr != "" {
-		diagServer, err = telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
-			Addr:                         bcfg.Diagnostics.Addr,
-			AllowUnauthenticatedLoopback: bcfg.Diagnostics.AllowUnauthenticatedLoopback,
-			AuthToken:                    bcfg.Diagnostics.AuthToken,
-			TLSCertFile:                  bcfg.ResolvePath(bcfg.Diagnostics.TLSCertFile),
-			TLSKeyFile:                   bcfg.ResolvePath(bcfg.Diagnostics.TLSKeyFile),
-			EnablePprof:                  bcfg.Diagnostics.EnablePprof,
-			MetricsHandler:               promMetrics.Handler(),
-		})
-		if err != nil {
-			return fmt.Errorf("build diagnostics server: %w", err)
-		}
 	}
 
 	// Wire narrow application services, worker pool, relay pool, operations service, and HTTP handlers
@@ -484,7 +515,8 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		OnClaimError: func(err error, committedClaims int) {
 			if logger != nil {
 				logger.Warn("publication relay claim error",
-					"error", err.Error(),
+					"error_code", publication.ClassifyClaimErrorCode(err),
+					"suppressed_count", publication.SuppressedClaimErrors(err),
 					"committed_claims_dispatched", committedClaims,
 					"ambiguous_commit", errors.Is(err, application.ErrAmbiguousCommit),
 				)
@@ -610,6 +642,13 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		if err != nil {
 			return fmt.Errorf("listen diagnostics addr: %w", err)
 		}
+		if opts.WrapDiagnosticsListener != nil {
+			diagListener = opts.WrapDiagnosticsListener(diagListener)
+		}
+		if err := diagServer.ValidateListener(diagListener); err != nil {
+			_ = diagListener.Close()
+			return fmt.Errorf("validate diagnostics listener: %w", err)
+		}
 		defer diagListener.Close()
 	}
 
@@ -712,10 +751,20 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		"readiness_probe_interval", probeInterval.String(),
 	)
 
-	// Wait for termination signal or unexpected HTTP server error.
-	var serveErr error
+	// Wait for termination signal, unexpected business HTTP server error, or
+	// unexpected configured diagnostics server termination (F03: locally owned
+	// diagnostic listener failure triggers coordinated graceful shutdown, unlike
+	// optional external OTLP collector outage which is non-blocking).
+	var (
+		serveErr     error
+		diagServeErr error
+		diagExited   bool
+	)
 	select {
 	case serveErr = <-httpDone:
+		readiness.lifecycleReady.Store(false)
+	case diagServeErr = <-diagDone:
+		diagExited = true
 		readiness.lifecycleReady.Store(false)
 	case <-ctx.Done():
 		readiness.lifecycleReady.Store(false)
@@ -822,17 +871,24 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		rErr = context.DeadlineExceeded
 	}
 
-	// Close optional diagnostics listener and telemetry exporter within remaining shutdown budget (Decisions V & W).
+	// Close optional diagnostics listener and telemetry exporter within remaining shutdown budget (F03, Decisions V & W).
 	var diagShutErr error
 	if diagServer != nil {
-		diagBudget := max(min(time.Second, time.Until(shutdownDeadline)/4), 50*time.Millisecond)
+		diagBudget := max(min(2*time.Second, time.Until(shutdownDeadline)/3), 50*time.Millisecond)
 		dCtx, dCancel := context.WithTimeout(context.Background(), diagBudget)
 		diagShutErr = diagServer.Shutdown(dCtx)
 		dCancel()
-		if diagDone != nil {
+		if diagShutErr != nil {
+			_ = diagServer.Close()
+		}
+		if diagDone != nil && !diagExited {
 			select {
-			case <-diagDone:
-			case <-time.After(min(200*time.Millisecond, max(time.Until(shutdownDeadline)/4, 20*time.Millisecond))):
+			case diagServeErr = <-diagDone:
+				diagExited = true
+			case <-time.After(max(min(500*time.Millisecond, time.Until(shutdownDeadline)/4), 50*time.Millisecond)):
+				if diagShutErr == nil {
+					diagShutErr = context.DeadlineExceeded
+				}
 			}
 		}
 	}
@@ -871,6 +927,9 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	}
 	if diagShutErr != nil {
 		errs = append(errs, fmt.Errorf("diagnostics server shutdown: %w", diagShutErr))
+	}
+	if diagServeErr != nil && !errors.Is(diagServeErr, http.ErrServerClosed) {
+		errs = append(errs, fmt.Errorf("diagnostics server serve: %w", diagServeErr))
 	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		errs = append(errs, fmt.Errorf("http server serve: %w", serveErr))

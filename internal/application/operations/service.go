@@ -259,12 +259,19 @@ func (s *Service) ListJobTimeline(ctx context.Context, principal application.Pri
 		return application.TimelinePage{}, err
 	}
 	for i := range items {
-		if items[i].ActorIssuer != "" || items[i].ActorSubject != "" {
+		isOperatorAudit := items[i].ActorIssuer != "" || items[i].ActorSubject != "" || items[i].AuditID != ""
+		if isOperatorAudit {
 			if !canSeeActor {
 				items[i].ActorIssuer = ""
 				items[i].ActorSubject = redactedActorMarker
 				items[i].ActorRedacted = true
+				if items[i].Reason != "" {
+					items[i].Reason = ""
+					items[i].ReasonRedacted = true
+				}
 			}
+		} else if items[i].Reason != "" {
+			items[i].Reason = normalizeSystemTransitionReason(items[i].Reason)
 		}
 	}
 	var nextCursor *string
@@ -480,6 +487,7 @@ func (s *Service) RetryProcessing(ctx context.Context, actor application.Princip
 		return application.RetryOutcome{
 			JobID:              updated.JobID,
 			Phase:              application.RetryPhaseProcessing,
+			AcceptedTransition: "PROCESS_RETRYING",
 			Status:             updated.Status,
 			PreviousGeneration: cmd.ExpectedGeneration,
 			NewGeneration:      cmd.ExpectedGeneration + 1,
@@ -552,6 +560,7 @@ func (s *Service) RetryPublication(ctx context.Context, actor application.Princi
 			JobID:              updated.JobID,
 			EventID:            &ev,
 			Phase:              application.RetryPhasePublication,
+			AcceptedTransition: "PUBLISH_RETRYING",
 			Status:             updated.Status,
 			PreviousGeneration: cmd.ExpectedGeneration,
 			NewGeneration:      cmd.ExpectedGeneration + 1,
@@ -582,4 +591,21 @@ func checkCtxAndPrincipal(ctx context.Context, principal application.Principal) 
 		return application.ErrUnauthenticated
 	}
 	return nil
+}
+
+// normalizeSystemTransitionReason guarantees that non-operator timeline reasons
+// are strictly bounded safe operational codes rather than arbitrary DB/broker text (F02).
+func normalizeSystemTransitionReason(raw string) string {
+	if len(raw) == 0 || len(raw) > 96 {
+		return "system_transition"
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == ':' || c == ' '
+		if !ok {
+			return "system_transition"
+		}
+	}
+	return raw
 }

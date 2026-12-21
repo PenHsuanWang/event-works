@@ -246,7 +246,10 @@ func (w *WorkerPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 				case <-claimCtx.Done():
 					return
 				case <-ticker.C:
-					_, _ = w.store.ReapExpiredAndExhausted(claimCtx, w.cfg.ReapBatchSize)
+					reaped, rErr := w.store.ReapExpiredAndExhausted(claimCtx, w.cfg.ReapBatchSize)
+					if rErr == nil {
+						w.recordReapMetrics(reaped)
+					}
 				}
 			}
 		}()
@@ -331,11 +334,11 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 		ctx = context.Background()
 	}
 	startTime := time.Now()
-	nActive := int(w.activeCount.Add(1))
-	w.metrics.SetActiveWorkers(nActive)
+	w.activeCount.Add(1)
+	w.metrics.AddActiveWorkers(1)
 	defer func() {
-		nLeft := int(w.activeCount.Add(-1))
-		w.metrics.SetActiveWorkers(nLeft)
+		w.activeCount.Add(-1)
+		w.metrics.AddActiveWorkers(-1)
 	}()
 
 	procSpanCtx, procSpan, procTP := w.tracer.StartAsyncSpan(
@@ -347,25 +350,28 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 	defer procSpan.End()
 	ctx = procSpanCtx
 
+	procLabel := "other"
+
 	// Step 1: Resolve pinned historical pipeline revision (never reinterpret under newer active config).
 	snap, err := w.pipelines.GetRevision(ctx, claim.Pipeline, claim.Revision)
 	if err != nil {
 		if errors.Is(err, application.ErrNotFound) || errors.Is(err, application.ErrInvalidConfig) {
-			return w.recordFailure(ctx, claim, false, "PIPELINE_REVISION_MISSING", "pinned pipeline revision unavailable")
+			return w.recordFailure(ctx, claim, procLabel, startTime, false, "PIPELINE_REVISION_MISSING", "pinned pipeline revision unavailable")
 		}
 		return err
 	}
+	procLabel = snap.Processor.ID().String()
 
 	// Step 2: Exact compiled processor lookup (never fallback to newer version).
 	proc, err := w.registry.Resolve(snap.Processor)
 	if err != nil {
-		return w.recordFailure(ctx, claim, false, "UNSUPPORTED_PROCESSOR", "pinned processor version not registered")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "UNSUPPORTED_PROCESSOR", "pinned processor version not registered")
 	}
 
 	// Step 3: Bound attempt context by min(AttemptTimeout, remaining DB-authoritative deadline).
 	remaining := claim.ProcessingDeadline.Sub(claim.DBNow)
 	if remaining <= 0 {
-		return w.recordFailure(ctx, claim, true, "PROCESSING_DEADLINE_EXHAUSTED", "processing deadline already elapsed")
+		return w.recordFailure(ctx, claim, procLabel, startTime, true, "PROCESSING_DEADLINE_EXHAUSTED", "processing deadline already elapsed")
 	}
 	attemptDur := min(w.cfg.AttemptTimeout, remaining)
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptDur)
@@ -403,83 +409,87 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 	// Step 5: Construct immutable ProcessInput for the pinned revision and invoke processor safely.
 	ref, err := snap.Ref()
 	if err != nil {
-		return w.recordFailure(ctx, claim, false, "INVALID_PIPELINE_REF", "invalid pinned pipeline reference")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "INVALID_PIPELINE_REF", "invalid pinned pipeline reference")
 	}
 	pInput, err := application.NewProcessInputContext(attemptCtx, claim.JobID, ref, claim.Payload, claim.Metadata)
 	if err != nil {
 		if leaseLost.Load() {
+			w.metrics.ObserveProcessingDuration(procLabel, "stale_lease", time.Since(startTime))
 			return application.ErrStaleLease
 		}
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			w.metrics.ObserveProcessingDuration(procLabel, "canceled", time.Since(startTime))
 			return ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return w.recordFailure(ctx, claim, true, "ATTEMPT_TIMEOUT", "attempt timed out during input preparation")
+			return w.recordFailure(ctx, claim, procLabel, startTime, true, "ATTEMPT_TIMEOUT", "attempt timed out during input preparation")
 		}
-		return w.recordFailure(ctx, claim, false, "INVALID_INPUT", "invalid stored job payload")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "INVALID_INPUT", "invalid stored job payload")
 	}
 
 	res, procErr, panicked := invokeProcessorSafely(attemptCtx, proc, pInput)
 	if leaseLost.Load() {
+		w.metrics.ObserveProcessingDuration(procLabel, "stale_lease", time.Since(startTime))
 		return application.ErrStaleLease
 	}
 	if panicked {
-		return w.recordFailure(ctx, claim, false, "PROCESSOR_PANIC", "processor panicked during execution")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "PROCESSOR_PANIC", "processor panicked during execution")
 	}
 	if procErr != nil {
 		if errors.Is(procErr, context.Canceled) && ctx.Err() != nil {
 			// Clean shutdown interruption: leave work for next worker/reaper rather than marking permanent failure.
+			w.metrics.ObserveProcessingDuration(procLabel, "canceled", time.Since(startTime))
 			return ctx.Err()
 		}
 		retryable, code, reason := classifyProcessingError(procErr)
-		return w.recordFailure(ctx, claim, retryable, code, reason)
+		return w.recordFailure(ctx, claim, procLabel, startTime, retryable, code, reason)
 	}
 	// F01: Reject attempt if timeout or cooperative cancellation fired before/as processor returned.
 	if err := checkAttemptValid(ctx, attemptCtx, &leaseLost); err != nil {
-		return w.handleAttemptInterruption(ctx, claim, err)
+		return w.handleAttemptInterruption(ctx, claim, procLabel, startTime, err)
 	}
 
 	// Step 6: Validate output size, pinned output JSON Schema, partition key, and canonical event envelope
 	// strictly under attemptCtx, separating timeout/cancellation from permanent output defects (F01).
 	outBytes := res.Data()
 	if int64(len(outBytes)) > snap.MaxResultBytes {
-		return w.recordFailure(ctx, claim, false, "OUTPUT_TOO_LARGE", "processor output exceeds max_result_bytes")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "OUTPUT_TOO_LARGE", "processor output exceeds max_result_bytes")
 	}
 	validator, err := w.schemas.Compile(snap.SchemaDocuments())
 	if err != nil {
-		return w.recordFailure(ctx, claim, false, "SCHEMA_COMPILE_ERROR", "failed to compile pinned output schema")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "SCHEMA_COMPILE_ERROR", "failed to compile pinned output schema")
 	}
 	if err := validator.ValidatePayload(attemptCtx, snap.OutputSchemaID, outBytes); err != nil {
 		if interruptErr := classifyAttemptContextError(ctx, attemptCtx, &leaseLost, err); interruptErr != nil {
-			return w.handleAttemptInterruption(ctx, claim, interruptErr)
+			return w.handleAttemptInterruption(ctx, claim, procLabel, startTime, interruptErr)
 		}
-		return w.recordFailure(ctx, claim, false, "OUTPUT_SCHEMA_VIOLATION", "processor output violated pinned output schema")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "OUTPUT_SCHEMA_VIOLATION", "processor output violated pinned output schema")
 	}
 	partKey, err := ExtractPartitionKey(attemptCtx, outBytes, snap.KeyField)
 	if err != nil {
 		if interruptErr := classifyAttemptContextError(ctx, attemptCtx, &leaseLost, err); interruptErr != nil {
-			return w.handleAttemptInterruption(ctx, claim, interruptErr)
+			return w.handleAttemptInterruption(ctx, claim, procLabel, startTime, interruptErr)
 		}
-		return w.recordFailure(ctx, claim, false, "INVALID_PARTITION_KEY", "missing or invalid output partition key")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "INVALID_PARTITION_KEY", "missing or invalid output partition key")
 	}
 	eventID, err := w.eventIDFn()
 	if err != nil {
-		return w.recordFailure(ctx, claim, true, "EVENT_ID_GENERATION_FAILED", "failed to generate event identity")
+		return w.recordFailure(ctx, claim, procLabel, startTime, true, "EVENT_ID_GENERATION_FAILED", "failed to generate event identity")
 	}
 	eventBytes, err := BuildCanonicalEventEnvelope(attemptCtx, eventID, snap, claim.JobID, claim.CorrelationID, outBytes, claim.DBNow)
 	if err != nil {
 		if interruptErr := classifyAttemptContextError(ctx, attemptCtx, &leaseLost, err); interruptErr != nil {
-			return w.handleAttemptInterruption(ctx, claim, interruptErr)
+			return w.handleAttemptInterruption(ctx, claim, procLabel, startTime, interruptErr)
 		}
 		if errors.Is(err, application.ErrPayloadTooLarge) {
-			return w.recordFailure(ctx, claim, false, "EVENT_TOO_LARGE", "canonical event exceeds max_event_value_bytes")
+			return w.recordFailure(ctx, claim, procLabel, startTime, false, "EVENT_TOO_LARGE", "canonical event exceeds max_event_value_bytes")
 		}
-		return w.recordFailure(ctx, claim, false, "EVENT_BUILD_FAILED", "failed to construct canonical event envelope")
+		return w.recordFailure(ctx, claim, procLabel, startTime, false, "EVENT_BUILD_FAILED", "failed to construct canonical event envelope")
 	}
 
 	// F01: Explicit pre-T4 ownership, timeout, and cancellation gate — never persist an invalid attempt.
 	if err := checkAttemptValid(ctx, attemptCtx, &leaseLost); err != nil {
-		return w.handleAttemptInterruption(ctx, claim, err)
+		return w.handleAttemptInterruption(ctx, claim, procLabel, startTime, err)
 	}
 
 	// Freeze approved W3C traceparent into immutable publication headers at initial T4 creation ONLY (Decision V).
@@ -516,9 +526,14 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 
 	t4Err := w.store.CommitResultAndOutbox(attemptCtx, commit)
 	if t4Err == nil {
-		w.metrics.ObserveProcessingDuration(snap.Processor.ID().String(), "processed", time.Since(startTime))
+		w.metrics.ObserveProcessingDuration(procLabel, "processed", time.Since(startTime))
 		w.metrics.IncJobStateTransition("processing", "processed")
 		return nil
+	}
+	if errors.Is(t4Err, application.ErrStaleLease) {
+		w.metrics.ObserveProcessingDuration(procLabel, "stale_lease", time.Since(startTime))
+		w.metrics.IncLeaseLost("processing", "stale_fence")
+		return t4Err
 	}
 	if errors.Is(t4Err, application.ErrAmbiguousCommit) {
 		recCtx, recCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -526,26 +541,53 @@ func (w *WorkerPool) ProcessClaim(ctx context.Context, claim application.JobClai
 		rec, recErr := w.store.ReconcileResultCommit(recCtx, claim.JobID, eventID, outBytes)
 		if recErr != nil {
 			procSpan.SetStatusError("AMBIGUOUS_T4")
+			w.metrics.ObserveProcessingDuration(procLabel, "ambiguous", time.Since(startTime))
 			return t4Err
 		}
 		switch rec.Status {
 		case application.ResultReconcileConfirmedSameAttempt:
-			w.metrics.ObserveProcessingDuration(snap.Processor.ID().String(), "processed", time.Since(startTime))
+			w.metrics.ObserveProcessingDuration(procLabel, "processed", time.Since(startTime))
 			w.metrics.IncJobStateTransition("processing", "processed")
 			return nil
 		case application.ResultReconcileCommittedByOtherAttempt:
-			// Another valid attempt committed; never generate a replacement event or apply stale T5.
+			// Another valid attempt committed; never generate a replacement event or duplicate "processed" metric.
+			w.metrics.ObserveProcessingDuration(procLabel, "stale_lease", time.Since(startTime))
 			w.metrics.IncLeaseLost("processing", "stale_fence")
 			return application.ErrStaleLease
 		default:
-			// Unresolved ambiguous outcome: never apply stale T5 failure mutation.
+			// Unresolved ambiguous outcome: never apply stale T5 failure mutation or emit "processed".
 			procSpan.SetStatusError("AMBIGUOUS_T4")
+			w.metrics.ObserveProcessingDuration(procLabel, "ambiguous", time.Since(startTime))
 			return t4Err
 		}
 	}
 	procSpan.SetStatusError("T4_FAILED")
-	w.metrics.ObserveProcessingDuration(snap.Processor.ID().String(), "retryable_failure", time.Since(startTime))
+	switch {
+	case errors.Is(t4Err, context.DeadlineExceeded):
+		w.metrics.ObserveProcessingDuration(procLabel, "timeout", time.Since(startTime))
+	case errors.Is(t4Err, context.Canceled):
+		w.metrics.ObserveProcessingDuration(procLabel, "canceled", time.Since(startTime))
+	case errors.Is(t4Err, application.ErrInvalidInput), errors.Is(t4Err, application.ErrInvalidState), errors.Is(t4Err, application.ErrPayloadTooLarge):
+		w.metrics.ObserveProcessingDuration(procLabel, "permanent_failure", time.Since(startTime))
+	default:
+		w.metrics.ObserveProcessingDuration(procLabel, "retryable_failure", time.Since(startTime))
+	}
 	return t4Err
+}
+
+func (w *WorkerPool) recordReapMetrics(res application.ReapResult) {
+	for i := 0; i < res.RecoveredExpiredCount; i++ {
+		w.metrics.IncLeaseLost("reaper", "lease_expired")
+		w.metrics.IncRetry("reaper", "reaper_recovery")
+		w.metrics.IncJobStateTransition("reaper", "reaped_recovered")
+	}
+	for i := 0; i < res.FailedExpiredCount; i++ {
+		w.metrics.IncLeaseLost("reaper", "lease_expired")
+		w.metrics.IncJobStateTransition("reaper", "reaped_failed")
+	}
+	for i := 0; i < res.FailedPreClaimCount; i++ {
+		w.metrics.IncJobStateTransition("reaper", "reaped_failed")
+	}
 }
 
 func checkAttemptValid(parentCtx, attemptCtx context.Context, leaseLost *atomic.Bool) error {
@@ -577,21 +619,23 @@ func classifyAttemptContextError(parentCtx, attemptCtx context.Context, leaseLos
 	return nil
 }
 
-func (w *WorkerPool) handleAttemptInterruption(parentCtx context.Context, claim application.JobClaim, err error) error {
+func (w *WorkerPool) handleAttemptInterruption(parentCtx context.Context, claim application.JobClaim, procLabel string, startTime time.Time, err error) error {
 	if errors.Is(err, application.ErrStaleLease) {
+		w.metrics.ObserveProcessingDuration(procLabel, "stale_lease", time.Since(startTime))
 		return application.ErrStaleLease
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return w.recordFailure(parentCtx, claim, true, "ATTEMPT_TIMEOUT", "attempt deadline exceeded before T4 commit")
+		return w.recordFailure(parentCtx, claim, procLabel, startTime, true, "ATTEMPT_TIMEOUT", "attempt deadline exceeded before T4 commit")
 	}
 	if parentCtx.Err() != nil {
 		// Cooperative shutdown: never classify as permanent failure.
+		w.metrics.ObserveProcessingDuration(procLabel, "canceled", time.Since(startTime))
 		return parentCtx.Err()
 	}
 	return err
 }
 
-func (w *WorkerPool) recordFailure(ctx context.Context, claim application.JobClaim, retryable bool, code, reason string) error {
+func (w *WorkerPool) recordFailure(ctx context.Context, claim application.JobClaim, procLabel string, startTime time.Time, retryable bool, code, reason string) error {
 	var backoff time.Duration
 	if retryable {
 		backoff = ComputeBackoff(w.cfg.RetryBaseDelay, w.cfg.RetryMaxDelay, claim.GenerationAttempt, w.randUnit())
@@ -601,7 +645,7 @@ func (w *WorkerPool) recordFailure(ctx context.Context, claim application.JobCla
 	if t5Ctx.Err() != nil {
 		t5Ctx = context.Background()
 	}
-	_, err := w.store.RecordProcessingFailure(t5Ctx, application.ProcessingFailureCommit{
+	res, err := w.store.RecordProcessingFailure(t5Ctx, application.ProcessingFailureCommit{
 		JobID:       claim.JobID,
 		LeaseOwner:  claim.LeaseOwner,
 		LeaseFence:  claim.LeaseFence,
@@ -610,7 +654,35 @@ func (w *WorkerPool) recordFailure(ctx context.Context, claim application.JobCla
 		Backoff:     backoff,
 		Reason:      reason,
 	})
-	return err
+	if err != nil {
+		if errors.Is(err, application.ErrStaleLease) {
+			w.metrics.ObserveProcessingDuration(procLabel, "stale_lease", time.Since(startTime))
+			w.metrics.IncLeaseLost("processing", "stale_fence")
+		}
+		return err
+	}
+	// Record T5 failure/retry metrics ONLY after durable T5 outcome is confirmed (F04).
+	durOutcome := "retryable_failure"
+	if code == "ATTEMPT_TIMEOUT" {
+		durOutcome = "timeout"
+	} else if res.Terminal {
+		durOutcome = "permanent_failure"
+	}
+	w.metrics.ObserveProcessingDuration(procLabel, durOutcome, time.Since(startTime))
+	if res.Terminal {
+		w.metrics.IncJobStateTransition("processing", "permanent_failure")
+	} else {
+		w.metrics.IncJobStateTransition("processing", "retryable_failure")
+		retryReason := "transient_error"
+		switch code {
+		case "ATTEMPT_TIMEOUT":
+			retryReason = "attempt_timeout"
+		case "PROCESSING_DEADLINE_EXHAUSTED":
+			retryReason = "deadline_exhausted"
+		}
+		w.metrics.IncRetry("processing", retryReason)
+	}
+	return nil
 }
 
 func invokeProcessorSafely(

@@ -217,7 +217,10 @@ func (r *RelayPool) RunWithDrain(claimCtx, workCtx context.Context) error {
 				case <-claimCtx.Done():
 					return
 				case <-ticker.C:
-					_, _ = r.store.ReapExpiredAndExhaustedPublications(claimCtx, r.cfg.ReapBatchSize)
+					reaped, rErr := r.store.ReapExpiredAndExhaustedPublications(claimCtx, r.cfg.ReapBatchSize)
+					if rErr == nil {
+						r.recordReapMetrics(reaped)
+					}
 				}
 			}
 		}()
@@ -336,11 +339,11 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 		ctx = context.Background()
 	}
 	startTime := time.Now()
-	nActive := int(r.activeCount.Add(1))
-	r.metrics.SetActivePublishers(nActive)
+	r.activeCount.Add(1)
+	r.metrics.AddActivePublishers(1)
 	defer func() {
-		nLeft := int(r.activeCount.Add(-1))
-		r.metrics.SetActivePublishers(nLeft)
+		r.activeCount.Add(-1)
+		r.metrics.AddActivePublishers(-1)
 	}()
 
 	var linkTP application.TraceParent
@@ -361,7 +364,7 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 	// Step 1: Enforce DB-authoritative publication deadline before attempting publish.
 	remaining := claim.Deadline.Sub(claim.DBNow)
 	if remaining <= 0 {
-		return r.recordFailure(ctx, claim, true, "PUBLICATION_DEADLINE_EXHAUSTED", "publication deadline already elapsed")
+		return r.recordFailure(ctx, claim, startTime, true, false, "PUBLICATION_DEADLINE_EXHAUSTED", "publication deadline already elapsed")
 	}
 	attemptDur := min(r.cfg.DeliveryTimeout, remaining)
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptDur)
@@ -407,29 +410,34 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 	receipt, pubErr := r.publisher.Publish(attemptCtx, claim.Record)
 	if pubErr != nil {
 		if leaseLost.Load() {
+			r.metrics.ObservePublicationDuration("stale_lease", time.Since(startTime))
 			return application.ErrStaleLease
 		}
 		// Clean shutdown interruption: leave SENDING lease to expire and be recovered
 		// safely without falsely recording a permanent failure or burning an extra write.
 		if errors.Is(pubErr, context.Canceled) && ctx.Err() != nil {
+			r.metrics.ObservePublicationDuration("canceled", time.Since(startTime))
 			return ctx.Err()
 		}
 		var pErr *application.PublishError
 		if errors.As(pubErr, &pErr) && errors.Is(pErr.Cause, context.Canceled) && ctx.Err() != nil {
+			r.metrics.ObservePublicationDuration("canceled", time.Since(startTime))
 			return ctx.Err()
 		}
+		ambiguous := errors.Is(pubErr, context.DeadlineExceeded) || (pErr != nil && pErr.Class == application.PublishFailureAmbiguous)
 		retryable, code, reason := application.ClassifyPublishError(pubErr)
-		return r.recordFailure(ctx, claim, retryable, code, reason)
+		return r.recordFailure(ctx, claim, startTime, retryable, ambiguous, code, reason)
 	}
 
 	// Step 4: Validate confirmed broker receipt invariants before attempting T7.
 	if err := receipt.Validate(); err != nil {
-		return r.recordFailure(ctx, claim, false, "INVALID_BROKER_RECEIPT", "broker returned invalid acknowledgement receipt")
+		return r.recordFailure(ctx, claim, startTime, false, false, "INVALID_BROKER_RECEIPT", "broker returned invalid acknowledgement receipt")
 	}
 	if receipt.Topic != claim.Record.Topic() {
-		return r.recordFailure(ctx, claim, false, "RECEIPT_TOPIC_MISMATCH", "broker receipt topic mismatch")
+		return r.recordFailure(ctx, claim, startTime, false, false, "RECEIPT_TOPIC_MISMATCH", "broker receipt topic mismatch")
 	}
 	if leaseLost.Load() {
+		r.metrics.ObservePublicationDuration("stale_lease", time.Since(startTime))
 		return application.ErrStaleLease
 	}
 
@@ -447,10 +455,11 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 		Receipt:    receipt,
 	})
 	if commitErr == nil {
-		r.recordConfirmedCompletion(claim, receipt, time.Since(startTime))
+		r.recordConfirmedCompletion(claim, receipt.AckedAt, time.Since(startTime))
 		return nil
 	}
 	if errors.Is(commitErr, application.ErrStaleLease) {
+		r.metrics.ObservePublicationDuration("stale_lease", time.Since(startTime))
 		r.metrics.IncLeaseLost("publication", "stale_fence")
 		return application.ErrStaleLease
 	}
@@ -465,40 +474,69 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 		recCtx, cancelRec := context.WithTimeout(context.WithoutCancel(ctx), r.commitTimeout)
 		defer cancelRec()
 		rec, recErr := r.store.ReconcilePublicationReceipt(recCtx, claim.Record.JobID(), claim.Record.EventID(), receipt)
-		if recErr == nil && (rec.Status == application.PublicationReconcileConfirmedSameReceipt ||
-			rec.Status == application.PublicationReconcileCommittedByOtherReceipt) {
-			r.recordConfirmedCompletion(claim, receipt, time.Since(startTime))
-			return nil
+		if recErr == nil {
+			switch rec.Status {
+			case application.PublicationReconcileConfirmedSameReceipt:
+				// Confirmed this exact attempt's receipt committed durably; use authoritative DB receipt timestamp.
+				r.recordConfirmedCompletion(claim, rec.Receipt.AckedAt, time.Since(startTime))
+				return nil
+			case application.PublicationReconcileCommittedByOtherReceipt:
+				// F04: Another valid attempt already completed the job with a different receipt.
+				// Do NOT use this attempt's AckedAt or emit a duplicate "completed" / e2e metric!
+				r.metrics.ObservePublicationDuration("stale_lease", time.Since(startTime))
+				r.metrics.IncLeaseLost("publication", "stale_fence")
+				return nil
+			}
 		}
 		pubSpan.SetStatusError("AMBIGUOUS_T7")
+		r.metrics.ObservePublicationDuration("ambiguous", time.Since(startTime))
 		return application.ErrAmbiguousCommit
 	}
 	pubSpan.SetStatusError("T7_FAILED")
+	r.metrics.ObservePublicationDuration("permanent_failure", time.Since(startTime))
 	return commitErr
 }
 
-func (r *RelayPool) recordConfirmedCompletion(claim application.PublicationClaim, receipt application.PublishReceipt, attemptDur time.Duration) {
+func (r *RelayPool) recordConfirmedCompletion(claim application.PublicationClaim, authoritativeAckAt time.Time, attemptDur time.Duration) {
 	r.metrics.ObservePublicationDuration("completed", attemptDur)
 	r.metrics.IncJobStateTransition("publication", "completed")
-	if !claim.JobCreatedAt.IsZero() && !receipt.AckedAt.IsZero() {
-		r.metrics.ObserveJobEndToEndDuration(claim.Pipeline.String(), "completed", receipt.AckedAt.Sub(claim.JobCreatedAt))
+	if !claim.JobCreatedAt.IsZero() && !authoritativeAckAt.IsZero() {
+		r.metrics.ObserveJobEndToEndDuration(claim.Pipeline.String(), "completed", authoritativeAckAt.Sub(claim.JobCreatedAt))
+	}
+}
+
+func (r *RelayPool) recordReapMetrics(res application.PublicationReapResult) {
+	for i := 0; i < res.RecoveredExpiredCount; i++ {
+		r.metrics.IncLeaseLost("reaper", "lease_expired")
+		r.metrics.IncRetry("reaper", "reaper_recovery")
+		r.metrics.IncJobStateTransition("reaper", "reaped_recovered")
+	}
+	for i := 0; i < res.FailedExpiredCount; i++ {
+		r.metrics.IncLeaseLost("reaper", "lease_expired")
+		r.metrics.IncJobStateTransition("reaper", "reaped_failed")
+	}
+	for i := 0; i < res.FailedPreClaimCount; i++ {
+		r.metrics.IncJobStateTransition("reaper", "reaped_failed")
 	}
 }
 
 func (r *RelayPool) recordFailure(
 	ctx context.Context,
 	claim application.PublicationClaim,
+	startTime time.Time,
 	retryable bool,
+	ambiguous bool,
 	code, reason string,
 ) error {
 	if ctx.Err() != nil {
+		r.metrics.ObservePublicationDuration("canceled", time.Since(startTime))
 		return ctx.Err()
 	}
 	backoff := time.Duration(0)
 	if retryable {
 		backoff = ComputeBackoff(r.cfg.RetryBaseDelay, r.cfg.RetryMaxDelay, claim.GenerationAttempt, r.randUnit())
 	}
-	_, err := r.store.RecordPublicationFailure(ctx, application.PublicationFailureCommit{
+	res, err := r.store.RecordPublicationFailure(ctx, application.PublicationFailureCommit{
 		EventID:     claim.Record.EventID(),
 		JobID:       claim.Record.JobID(),
 		LeaseOwner:  claim.LeaseOwner,
@@ -508,26 +546,104 @@ func (r *RelayPool) recordFailure(
 		Backoff:     backoff,
 		Reason:      reason,
 	})
-	return err
+	if err != nil {
+		if errors.Is(err, application.ErrStaleLease) {
+			r.metrics.ObservePublicationDuration("stale_lease", time.Since(startTime))
+			r.metrics.IncLeaseLost("publication", "stale_fence")
+		}
+		return err
+	}
+	// F04: Record T8 failure and automatic retry metrics ONLY after durable T8 outcome is confirmed.
+	durOutcome := "retryable_failure"
+	if ambiguous {
+		durOutcome = "ambiguous"
+	} else if res.Terminal {
+		durOutcome = "permanent_failure"
+	}
+	r.metrics.ObservePublicationDuration(durOutcome, time.Since(startTime))
+	if res.Terminal {
+		r.metrics.IncJobStateTransition("publication", "permanent_failure")
+	} else {
+		r.metrics.IncJobStateTransition("publication", "retryable_failure")
+		retryReason := "transient_error"
+		switch {
+		case strings.Contains(code, "TIMEOUT"):
+			retryReason = "broker_timeout"
+		case ambiguous:
+			retryReason = "broker_ambiguous"
+		case strings.Contains(code, "UNAVAILABLE"), strings.Contains(code, "BUFFER"):
+			retryReason = "broker_unavailable"
+		case code == "PUBLICATION_DEADLINE_EXHAUSTED":
+			retryReason = "deadline_exhausted"
+		}
+		r.metrics.IncRetry("publication", retryReason)
+	}
+	return nil
 }
 
 type sanitizedClaimError struct {
-	sentinels []error
-	msg       string
+	code       string
+	suppressed uint64
+	sentinels  []error
 }
 
-func (e *sanitizedClaimError) Error() string { return e.msg }
+func (e *sanitizedClaimError) Error() string {
+	if e.suppressed > 0 {
+		return fmt.Sprintf("%s (suppressed=%d)", e.code, e.suppressed)
+	}
+	return e.code
+}
 
 func (e *sanitizedClaimError) Unwrap() []error { return e.sentinels }
 
 var knownClaimSentinels = []error{
 	application.ErrAmbiguousCommit,
-	application.ErrInvalidState,
-	application.ErrDependencyUnavailable,
 	application.ErrCapacityDrift,
 	application.ErrStaleLease,
+	application.ErrInvalidState,
+	application.ErrDependencyUnavailable,
 	context.DeadlineExceeded,
 	context.Canceled,
+}
+
+// ClassifyClaimErrorCode maps a publication claim/isolation error strictly to a
+// fixed allowlisted operational error code so arbitrary DB, broker, or callback
+// error strings are never emitted to structured logs (F02).
+func ClassifyClaimErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var se *sanitizedClaimError
+	if errors.As(err, &se) && se.code != "" {
+		return se.code
+	}
+	switch {
+	case errors.Is(err, application.ErrAmbiguousCommit):
+		return "AMBIGUOUS_COMMIT"
+	case errors.Is(err, application.ErrCapacityDrift):
+		return "CAPACITY_DRIFT"
+	case errors.Is(err, application.ErrStaleLease):
+		return "STALE_LEASE"
+	case errors.Is(err, application.ErrInvalidState):
+		return "INVALID_STATE"
+	case errors.Is(err, application.ErrDependencyUnavailable):
+		return "DEPENDENCY_UNAVAILABLE"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "TIMEOUT"
+	case errors.Is(err, context.Canceled):
+		return "CANCELED"
+	default:
+		return "CLAIM_ERROR"
+	}
+}
+
+// SuppressedClaimErrors returns the rate-limited suppressed error count recorded on err, if any.
+func SuppressedClaimErrors(err error) uint64 {
+	var se *sanitizedClaimError
+	if errors.As(err, &se) {
+		return se.suppressed
+	}
+	return 0
 }
 
 func sanitizeClaimError(err error, suppressed uint64) error {
@@ -537,53 +653,9 @@ func sanitizeClaimError(err error, suppressed uint64) error {
 			matched = append(matched, s)
 		}
 	}
-
-	raw := err.Error()
-	var b strings.Builder
-	b.Grow(min(len(raw), maxSanitizedClaimErrorLen))
-	lastSpace := false
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
-			if !lastSpace && b.Len() > 0 {
-				b.WriteByte(' ')
-				lastSpace = true
-			}
-			continue
-		}
-		if r == ' ' {
-			if lastSpace || b.Len() == 0 {
-				continue
-			}
-			lastSpace = true
-		} else {
-			lastSpace = false
-		}
-		if b.Len() >= maxSanitizedClaimErrorLen {
-			break
-		}
-		b.WriteRune(r)
-	}
-	msg := strings.TrimSpace(b.String())
-	if msg == "" {
-		msg = "publication claim error"
-	}
-
-	suffix := ""
-	if suppressed > 0 {
-		suffix = fmt.Sprintf(" (suppressed=%d)", suppressed)
-	}
-	maxMsg := maxSanitizedClaimErrorLen - len(suffix)
-	if len(raw) > maxMsg || len(msg) > maxMsg {
-		if maxMsg > 3 {
-			if len(msg) > maxMsg-3 {
-				msg = strings.TrimSpace(msg[:maxMsg-3]) + "..."
-			}
-		} else if maxMsg > 0 && len(msg) > maxMsg {
-			msg = msg[:maxMsg]
-		}
-	}
 	return &sanitizedClaimError{
-		sentinels: matched,
-		msg:       msg + suffix,
+		code:       ClassifyClaimErrorCode(err),
+		suppressed: suppressed,
+		sentinels:  matched,
 	}
 }

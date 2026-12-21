@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -776,6 +777,271 @@ func TestF13RelayPoolDispatchesCommittedClaimsWhenIsolationFails(t *testing.T) {
 		}
 		if len(reports[1].Error()) > 256 {
 			t.Fatalf("second report exceeded 256 bytes: %d", len(reports[1].Error()))
+		}
+	})
+}
+
+type recordingRelayMetrics struct {
+	mu          sync.Mutex
+	pubDurs     map[string]int
+	e2eDurs     []time.Duration
+	transitions map[string]int
+	retries     map[string]int
+	leaseLost   map[string]int
+	activeDelta int
+}
+
+func newRecordingRelayMetrics() *recordingRelayMetrics {
+	return &recordingRelayMetrics{
+		pubDurs:     make(map[string]int),
+		transitions: make(map[string]int),
+		retries:     make(map[string]int),
+		leaseLost:   make(map[string]int),
+	}
+}
+
+func (m *recordingRelayMetrics) ObserveHTTPRequest(string, string, int, time.Duration)   {}
+func (m *recordingRelayMetrics) IncJobAccepted(string)                                   {}
+func (m *recordingRelayMetrics) ObserveProcessingDuration(string, string, time.Duration) {}
+func (m *recordingRelayMetrics) IncJobStateTransition(phase, outcome string) {
+	m.mu.Lock()
+	m.transitions[phase+":"+outcome]++
+	m.mu.Unlock()
+}
+func (m *recordingRelayMetrics) ObservePublicationDuration(outcome string, _ time.Duration) {
+	m.mu.Lock()
+	m.pubDurs[outcome]++
+	m.mu.Unlock()
+}
+func (m *recordingRelayMetrics) ObserveJobEndToEndDuration(_ string, _ string, dur time.Duration) {
+	m.mu.Lock()
+	m.e2eDurs = append(m.e2eDurs, dur)
+	m.mu.Unlock()
+}
+func (m *recordingRelayMetrics) AddActiveWorkers(int) {}
+func (m *recordingRelayMetrics) AddActivePublishers(delta int) {
+	m.mu.Lock()
+	m.activeDelta += delta
+	m.mu.Unlock()
+}
+func (m *recordingRelayMetrics) IncRetry(phase, reason string) {
+	m.mu.Lock()
+	m.retries[phase+":"+reason]++
+	m.mu.Unlock()
+}
+func (m *recordingRelayMetrics) IncLeaseLost(phase, reason string) {
+	m.mu.Lock()
+	m.leaseLost[phase+":"+reason]++
+	m.mu.Unlock()
+}
+func (m *recordingRelayMetrics) SetDependencyUp(string, bool, time.Time)              {}
+func (m *recordingRelayMetrics) SetBacklogSnapshot(application.BacklogSnapshot, bool) {}
+
+type fakeReapPubStore struct {
+	fakePubStore
+	reapOnce atomic.Bool
+	reapRes  application.PublicationReapResult
+}
+
+func (s *fakeReapPubStore) ReapExpiredAndExhaustedPublications(context.Context, int) (application.PublicationReapResult, error) {
+	if s.reapOnce.CompareAndSwap(false, true) {
+		return s.reapRes, nil
+	}
+	return application.PublicationReapResult{}, nil
+}
+
+func TestF02ClaimErrorNeverLeaksSecretsAndF04RelayMetricsSemantics(t *testing.T) {
+	// F02: Secret injected into claim error is NEVER echoed by OnClaimError; only allowlisted code + sentinel survive.
+	t.Run("f02_secret_injected_in_claim_error_never_leaked", func(t *testing.T) {
+		const secret = "PG_PASSWORD_SENTINEL_XYZ987654"
+		store := &fakePubStore{
+			claimErr: fmt.Errorf("connect postgres://ew_runtime:%s@db:5432/prod: %w", secret, application.ErrDependencyUnavailable),
+		}
+		var (
+			gotErr error
+			gotCh  = make(chan struct{}, 1)
+		)
+		cfg := baseRelayCfg()
+		cfg.PollInterval = 15 * time.Millisecond
+		cfg.OnClaimError = func(err error, _ int) {
+			if gotErr == nil {
+				gotErr = err
+				select {
+				case gotCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+		pool, err := publication.NewRelayPool(cfg, store, &fakePublisher{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- pool.RunWithDrain(ctx, ctx) }()
+		<-gotCh
+		cancel()
+		<-done
+
+		if !errors.Is(gotErr, application.ErrDependencyUnavailable) {
+			t.Fatalf("sentinel lost: %v", gotErr)
+		}
+		if code := publication.ClassifyClaimErrorCode(gotErr); code != "DEPENDENCY_UNAVAILABLE" {
+			t.Fatalf("ClassifyClaimErrorCode = %q, want DEPENDENCY_UNAVAILABLE", code)
+		}
+		if strings.Contains(gotErr.Error(), secret) || strings.Contains(gotErr.Error(), "postgres://") {
+			t.Fatalf("F02 secret leaked in sanitized claim error: %q", gotErr.Error())
+		}
+	})
+
+	// F04: T7 reconciled by OTHER valid receipt MUST NOT use current attempt's AckedAt or emit duplicate "completed".
+	t.Run("f04_t7_committed_by_other_receipt_does_not_double_count_or_use_wrong_timestamp", func(t *testing.T) {
+		m := newRecordingRelayMetrics()
+		c := mustClaim(t)
+		c.Pipeline, _ = domain.ParsePipelineID("default-transform")
+		c.JobCreatedAt = time.Now().UTC().Add(-10 * time.Second)
+		otherReceiptTime := c.JobCreatedAt.Add(2 * time.Second)
+
+		store := &fakePubStore{
+			commitFn: func(context.Context, application.PublicationReceiptCommit) error {
+				return application.ErrAmbiguousCommit
+			},
+			reconcileFn: func(context.Context, domain.JobID, domain.EventID, application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
+				return application.PublicationReceiptReconciliation{
+					Status: application.PublicationReconcileCommittedByOtherReceipt,
+					Receipt: application.PublishReceipt{
+						Topic:     c.Record.Topic(),
+						Partition: 0,
+						Offset:    1,
+						AckedAt:   otherReceiptTime,
+					},
+				}, nil
+			},
+		}
+		cfg := baseRelayCfg()
+		cfg.Metrics = m
+		pool, err := publication.NewRelayPool(cfg, store, &fakePublisher{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.ProcessClaim(context.Background(), c); err != nil {
+			t.Fatalf("ProcessClaim other-receipt: %v", err)
+		}
+		if m.transitions["publication:completed"] != 0 || len(m.e2eDurs) != 0 {
+			t.Fatalf("F04 other-receipt must NOT double-count completed or e2e: trans=%v e2e=%v", m.transitions, m.e2eDurs)
+		}
+		if m.pubDurs["stale_lease"] != 1 || m.leaseLost["publication:stale_fence"] != 1 || m.activeDelta != 0 {
+			t.Fatalf("F04 other-receipt metrics mismatch: pubDurs=%v leaseLost=%v activeDelta=%d", m.pubDurs, m.leaseLost, m.activeDelta)
+		}
+	})
+
+	// F04: T7 reconciled SAME receipt uses authoritative DB receipt AckedAt (not local wall clock).
+	t.Run("f04_t7_confirmed_same_receipt_uses_authoritative_db_timestamp", func(t *testing.T) {
+		m := newRecordingRelayMetrics()
+		c := mustClaim(t)
+		c.Pipeline, _ = domain.ParsePipelineID("default-transform")
+		c.JobCreatedAt = time.Now().UTC().Add(-20 * time.Second)
+		authAckAt := c.JobCreatedAt.Add(3 * time.Second)
+
+		store := &fakePubStore{
+			commitFn: func(context.Context, application.PublicationReceiptCommit) error {
+				return application.ErrAmbiguousCommit
+			},
+			reconcileFn: func(context.Context, domain.JobID, domain.EventID, application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
+				return application.PublicationReceiptReconciliation{
+					Status: application.PublicationReconcileConfirmedSameReceipt,
+					Receipt: application.PublishReceipt{
+						Topic:     c.Record.Topic(),
+						Partition: 0,
+						Offset:    5,
+						AckedAt:   authAckAt,
+					},
+				}, nil
+			},
+		}
+		cfg := baseRelayCfg()
+		cfg.Metrics = m
+		pool, _ := publication.NewRelayPool(cfg, store, &fakePublisher{})
+		if err := pool.ProcessClaim(context.Background(), c); err != nil {
+			t.Fatalf("ProcessClaim same-receipt: %v", err)
+		}
+		if m.transitions["publication:completed"] != 1 || len(m.e2eDurs) != 1 || m.e2eDurs[0] != 3*time.Second {
+			t.Fatalf("F04 same-receipt e2e mismatch: trans=%v e2e=%v", m.transitions, m.e2eDurs)
+		}
+	})
+
+	// F04: Unresolved T7 emits ambiguous duration ONLY (never completed or e2e).
+	t.Run("f04_t7_unresolved_emits_ambiguous_only", func(t *testing.T) {
+		m := newRecordingRelayMetrics()
+		c := mustClaim(t)
+		store := &fakePubStore{
+			commitFn: func(context.Context, application.PublicationReceiptCommit) error {
+				return application.ErrAmbiguousCommit
+			},
+			reconcileFn: func(context.Context, domain.JobID, domain.EventID, application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
+				return application.PublicationReceiptReconciliation{Status: application.PublicationReconcileUnresolved}, nil
+			},
+		}
+		cfg := baseRelayCfg()
+		cfg.Metrics = m
+		pool, _ := publication.NewRelayPool(cfg, store, &fakePublisher{})
+		if err := pool.ProcessClaim(context.Background(), c); !errors.Is(err, application.ErrAmbiguousCommit) {
+			t.Fatalf("ProcessClaim unresolved = %v, want ErrAmbiguousCommit", err)
+		}
+		if m.pubDurs["ambiguous"] != 1 || m.transitions["publication:completed"] != 0 || len(m.e2eDurs) != 0 {
+			t.Fatalf("F04 unresolved metrics mismatch: pubDurs=%v trans=%v e2e=%v", m.pubDurs, m.transitions, m.e2eDurs)
+		}
+	})
+
+	// F04: Broker failures (ambiguous timeout -> retryable, permanent -> terminal) and reaper outcomes.
+	t.Run("f04_broker_failures_and_reaper_metrics", func(t *testing.T) {
+		m := newRecordingRelayMetrics()
+		c := mustClaim(t)
+		store := &fakeReapPubStore{
+			reapRes: application.PublicationReapResult{RecoveredExpiredCount: 1, FailedExpiredCount: 2, FailedPreClaimCount: 1},
+		}
+		cfg := baseRelayCfg()
+		cfg.Metrics = m
+		cfg.ReapInterval = 15 * time.Millisecond
+		cfg.ReapBatchSize = 5
+
+		// Ambiguous broker timeout -> ambiguous duration + retryable transition + broker_timeout retry.
+		poolAmb, _ := publication.NewRelayPool(cfg, store, &fakePublisher{
+			publishFn: func(context.Context, application.PublicationRecord) (application.PublishReceipt, error) {
+				return application.PublishReceipt{}, &application.PublishError{
+					Class: application.PublishFailureAmbiguous, Code: "KAFKA_DELIVERY_TIMEOUT", Message: "timeout",
+				}
+			},
+		})
+		if err := poolAmb.ProcessClaim(context.Background(), c); err != nil {
+			t.Fatalf("ambiguous failure ProcessClaim: %v", err)
+		}
+		if m.pubDurs["ambiguous"] != 1 || m.transitions["publication:retryable_failure"] != 1 || m.retries["publication:broker_timeout"] != 1 {
+			t.Fatalf("ambiguous failure metrics mismatch: pubDurs=%v trans=%v retries=%v", m.pubDurs, m.transitions, m.retries)
+		}
+
+		// Permanent broker ACL failure -> permanent_failure duration + transition, ZERO extra retries.
+		poolPerm, _ := publication.NewRelayPool(cfg, store, &fakePublisher{
+			publishFn: func(context.Context, application.PublicationRecord) (application.PublishReceipt, error) {
+				return application.PublishReceipt{}, &application.PublishError{
+					Class: application.PublishFailurePermanent, Code: "KAFKA_ACL_DENIED", Message: "denied",
+				}
+			},
+		})
+		if err := poolPerm.ProcessClaim(context.Background(), c); err != nil {
+			t.Fatalf("permanent failure ProcessClaim: %v", err)
+		}
+		if m.pubDurs["permanent_failure"] != 1 || m.transitions["publication:permanent_failure"] != 1 || m.retries["publication:broker_timeout"] != 1 {
+			t.Fatalf("permanent failure metrics mismatch: pubDurs=%v trans=%v retries=%v", m.pubDurs, m.transitions, m.retries)
+		}
+
+		// Publication reaper metrics via RunWithDrain.
+		runCtx, stopRun := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer stopRun()
+		_ = poolPerm.RunWithDrain(runCtx, runCtx)
+		if m.transitions["reaper:reaped_recovered"] != 1 || m.transitions["reaper:reaped_failed"] != 3 ||
+			m.retries["reaper:reaper_recovery"] != 1 || m.leaseLost["reaper:lease_expired"] != 3 {
+			t.Fatalf("publication reaper metrics mismatch: trans=%v retries=%v leaseLost=%v", m.transitions, m.retries, m.leaseLost)
 		}
 	})
 }

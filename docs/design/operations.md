@@ -1,6 +1,6 @@
 # Operations API, observability and diagnostic design
 
-Status: implemented in EW-PR06 (`feature/ew-pr06-operations`, Decisions S–W, gated behind `EVENTWORKS_BUSINESS_ENABLED=true`; default Foundation runtime remains health-only). HTTP paths/status contract in [active OpenAPI](../../api/openapi.yaml) and [HTTP](../contracts/http-api.md); UI remains deferred in [operations UX](../product/operations-ui.md). Physical retention purge and production SLO/alert thresholds remain PR07+.
+Status: implemented in EW-PR06 + EW-PR06-FIX (`feature/ew-pr06-operations`, Decisions S–W, F01–F07, gated behind `EVENTWORKS_BUSINESS_ENABLED=true`; default Foundation runtime remains health-only). HTTP paths/status contract (13 business/operations method+path routes across 12 `/api/v1/*` paths + 4 `GET`/`HEAD` health routes = 17 total) in [active OpenAPI](../../api/openapi.yaml) and [HTTP](../contracts/http-api.md); UI remains deferred in [operations UX](../product/operations-ui.md). Unfiltered historical keyset pagination (`<= 200`/page) is supported when date filters are omitted; supplied date filters require both `created_from` and `created_to` within 31 days. Overview and cached backlog queries use bounded time-window and partial active-state indexes (`idx_jobs_active_processing_backlog`, `idx_publications_active_backlog`) with oldest publication age measured from immutable `publications.created_at`. Physical retention purge and production SLO/alert thresholds remain PR07+.
 
 ## Query surfaces
 | View | Required data | Authorization |
