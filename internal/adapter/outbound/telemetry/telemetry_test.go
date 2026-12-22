@@ -168,6 +168,134 @@ func TestPrometheusMetricsCardinalityConcurrencyAndSeriesBudget(t *testing.T) {
 	}
 }
 
+// TestF04BExactMaximumApplicationMetricSeriesBudget exhaustively populates the FULL
+// Cartesian product of every allowed label value + fallback across all 22 EventWorks
+// application-defined metric families (including every explicit histogram bucket,
+// +Inf bucket, _sum, and _count) and proves the exact theoretical maximum equals
+// telemetry.MaxApplicationMetricSeries (14,532) (F04-B).
+func TestF04BExactMaximumApplicationMetricSeriesBudget(t *testing.T) {
+	// Configure > MaxPipelineMetricBuckets & > MaxProcessorMetricBuckets so both 32 allowed + "other" = 33 are populated.
+	pipes := make([]string, 35)
+	for i := range pipes {
+		pipes[i] = fmt.Sprintf("pipe-%02d", i)
+	}
+	procs := make([]string, 35)
+	for i := range procs {
+		procs[i] = fmt.Sprintf("proc-%02d", i)
+	}
+	m := telemetry.NewPrometheusMetrics(telemetry.MetricsConfig{
+		BuildVersion:         "v0.6.0-maxcard",
+		ConfiguredPipelines:  pipes,
+		ConfiguredProcessors: procs,
+		PoolStats: func() telemetry.PoolStatsSnapshot {
+			return telemetry.PoolStatsSnapshot{AcquiredConns: 1, IdleConns: 2, TotalConns: 3, MaxConns: 10}
+		},
+	})
+
+	routes := []string{
+		"/healthz", "/readyz",
+		"/api/v1/jobs", "/api/v1/jobs/{id}", "/api/v1/jobs/{id}/input",
+		"/api/v1/jobs/{id}/result", "/api/v1/jobs/{id}/events", "/api/v1/jobs/{id}/retry",
+		"/api/v1/pipelines", "/api/v1/publications", "/api/v1/publications/{id}",
+		"/api/v1/publications/{id}/retry", "/api/v1/overview", "/api/v1/runtime/status",
+		"/unmatched/unknown", // -> "other"
+	}
+	methods := []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions, "CUSTOM"}
+	statusCodes := []int{200, 302, 404, 503, 999}
+	for _, r := range routes {
+		for _, meth := range methods {
+			for _, sc := range statusCodes {
+				m.ObserveHTTPRequest(r, meth, sc, 10*time.Millisecond)
+			}
+		}
+	}
+
+	allPipesPlusOther := append(pipes[:telemetry.MaxPipelineMetricBuckets], "overflow-pipe")
+	for _, p := range allPipesPlusOther {
+		m.IncJobAccepted(p)
+		for _, eo := range []string{"completed", "permanent_failure", "unknown_e2e_outcome"} {
+			m.ObserveJobEndToEndDuration(p, eo, time.Second)
+		}
+	}
+
+	allProcsPlusOther := append(procs[:telemetry.MaxProcessorMetricBuckets], "overflow-proc")
+	procOutcomes := []string{"processed", "retryable_failure", "permanent_failure", "timeout", "canceled", "ambiguous", "stale_lease", "unknown_proc"}
+	for _, pr := range allProcsPlusOther {
+		for _, po := range procOutcomes {
+			m.ObserveProcessingDuration(pr, po, 10*time.Millisecond)
+		}
+	}
+
+	pubOutcomes := []string{"completed", "retryable_failure", "permanent_failure", "timeout", "canceled", "ambiguous", "stale_lease", "unknown_pub"}
+	for _, po := range pubOutcomes {
+		m.ObservePublicationDuration(po, 10*time.Millisecond)
+	}
+
+	phases := []string{"admission", "processing", "publication", "reaper", "unknown_phase"}
+	allOutcomes := []string{
+		"accepted", "replayed", "processed", "completed",
+		"retryable_failure", "permanent_failure", "timeout",
+		"canceled", "ambiguous", "stale_lease", "operator_requeued",
+		"reaped_recovered", "reaped_failed", "corrupt_isolated", "unknown_outcome",
+	}
+	reasons := []string{
+		"transient_error", "broker_timeout", "broker_unavailable",
+		"broker_ambiguous", "lease_expired", "operator_retry",
+		"attempt_timeout", "reaper_recovery", "stale_fence", "deadline_exhausted", "unknown_reason",
+	}
+	for _, ph := range phases {
+		for _, oc := range allOutcomes {
+			m.IncJobStateTransition(ph, oc)
+		}
+		for _, rs := range reasons {
+			m.IncRetry(ph, rs)
+			m.IncLeaseLost(ph, rs)
+		}
+	}
+
+	now := time.Now().UTC()
+	for _, dep := range []string{"postgresql", "kafka", "telemetry", "unknown_dep"} {
+		m.SetDependencyUp(dep, true, now)
+	}
+	m.SetBacklogSnapshot(application.BacklogSnapshot{
+		ObservedAt:                      now,
+		ProcessingBacklog:               1,
+		PublicationBacklog:              2,
+		OldestPendingProcessingSeconds:  3,
+		OldestPendingPublicationSeconds: 4,
+	}, true)
+	m.AddActiveWorkers(1)
+	m.AddActivePublishers(1)
+
+	fams, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	totalSeries := 0
+	familyCount := 0
+	for _, fam := range fams {
+		if !strings.HasPrefix(fam.GetName(), "eventworks_") {
+			continue
+		}
+		familyCount++
+		for _, met := range fam.GetMetric() {
+			if h := met.GetHistogram(); h != nil {
+				// Explicit buckets + 1 (+Inf bucket) + 1 (_sum) + 1 (_count).
+				totalSeries += len(h.GetBucket()) + 3
+			} else {
+				totalSeries++
+			}
+		}
+	}
+	if familyCount != 22 {
+		t.Fatalf("application metric family count = %d, want 22", familyCount)
+	}
+	if totalSeries != telemetry.MaxApplicationMetricSeries {
+		t.Fatalf("F04-B full Cartesian maximum application series = %d, want exact MaxApplicationMetricSeries=%d",
+			totalSeries, telemetry.MaxApplicationMetricSeries)
+	}
+}
+
 func TestOTelTracerDecodedSpansLinksAttributesGovernedTLSAndFailureIsolation(t *testing.T) {
 	// 1. Validate TLS & credential endpoint rejections.
 	for _, badCfg := range []telemetry.TracingConfig{

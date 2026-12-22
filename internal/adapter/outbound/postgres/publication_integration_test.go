@@ -145,7 +145,7 @@ func TestPostgresPR05PublicationT6T7T8T9AndIntegrityGate(t *testing.T) {
 	if _, err := store.RenewPublicationLease(ctx, cExpired.Record.EventID(), cExpired.Record.JobID(), cExpired.LeaseOwner, cExpired.LeaseFence, 30*time.Second); !errors.Is(err, application.ErrStaleLease) {
 		t.Fatalf("expired RenewPublicationLease err = %v, want ErrStaleLease", err)
 	}
-	if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+	if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 		EventID: cExpired.Record.EventID(), JobID: cExpired.Record.JobID(),
 		LeaseOwner: cExpired.LeaseOwner, LeaseFence: cExpired.LeaseFence,
 		Receipt: application.PublishReceipt{Topic: cExpired.Record.Topic(), Partition: 0, Offset: 10, AckedAt: time.Now().UTC()},
@@ -177,7 +177,7 @@ func TestPostgresPR05PublicationT6T7T8T9AndIntegrityGate(t *testing.T) {
 			h := tc.hooks
 			store.SetFaultHooks(&h)
 			defer store.SetFaultHooks(nil)
-			err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+			_, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 				EventID: c0.Record.EventID(), JobID: c0.Record.JobID(),
 				LeaseOwner: c0.LeaseOwner, LeaseFence: c0.LeaseFence, Receipt: receipt0,
 			})
@@ -195,10 +195,13 @@ func TestPostgresPR05PublicationT6T7T8T9AndIntegrityGate(t *testing.T) {
 	}
 
 	// 4. T7 Ambiguous Commit + exact receipt reconciliation (CONFIRMED_SAME_RECEIPT & COMMITTED_BY_OTHER_RECEIPT)!
+	// F04-A: Backdate receipt0.AckedAt by 30s so broker ACK timestamp is intentionally distinct
+	// from the DB-persisted COMPLETED job_history.at timestamp!
+	receipt0.AckedAt = time.Now().UTC().Add(-30 * time.Second)
 	store.SetFaultHooks(&postgres.FaultHooks{
 		AfterT7CommitAmbiguous: func(context.Context) error { return errors.New("drop after commit") },
 	})
-	err = store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+	_, err = store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 		EventID: c0.Record.EventID(), JobID: c0.Record.JobID(),
 		LeaseOwner: c0.LeaseOwner, LeaseFence: c0.LeaseFence, Receipt: receipt0,
 	})
@@ -209,6 +212,14 @@ func TestPostgresPR05PublicationT6T7T8T9AndIntegrityGate(t *testing.T) {
 	recSame, err := store.ReconcilePublicationReceipt(ctx, c0.Record.JobID(), c0.Record.EventID(), receipt0)
 	if err != nil || recSame.Status != application.PublicationReconcileConfirmedSameReceipt || recSame.Receipt.Offset != 101 {
 		t.Fatalf("reconcile same receipt = (%+v, %v)", recSame, err)
+	}
+	var dbCompletedAt time.Time
+	if err := migPool.QueryRow(ctx, `SELECT at FROM eventworks.job_history WHERE job_id = $1 AND transition = 'COMPLETED' ORDER BY id DESC LIMIT 1`, c0.Record.JobID().String()).Scan(&dbCompletedAt); err != nil {
+		t.Fatalf("query COMPLETED history timestamp: %v", err)
+	}
+	if !recSame.CompletedAt.Equal(dbCompletedAt.UTC()) || recSame.CompletedAt.Sub(recSame.Receipt.AckedAt) < 20*time.Second {
+		t.Fatalf("F04-A ReconcilePublicationReceipt CompletedAt=%v db=%v ackAt=%v, want exact DB COMPLETED timestamp distinct from broker AckedAt",
+			recSame.CompletedAt, dbCompletedAt.UTC(), recSame.Receipt.AckedAt)
 	}
 	otherExp := receipt0
 	otherExp.Offset = 999
@@ -312,7 +323,7 @@ func TestPostgresPR05PublicationT6T7T8T9AndIntegrityGate(t *testing.T) {
 	}
 	// Existing admitted work (claimsB[1]) can still drain via T7, and T7 does NOT clear integrity_blocked!
 	cDrain := claimsB[1]
-	if err := storeB.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+	if _, err := storeB.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 		EventID: cDrain.Record.EventID(), JobID: cDrain.Record.JobID(),
 		LeaseOwner: cDrain.LeaseOwner, LeaseFence: cDrain.LeaseFence,
 		Receipt: application.PublishReceipt{Topic: cDrain.Record.Topic(), Partition: 0, Offset: 202, AckedAt: time.Now().UTC()},
@@ -376,7 +387,7 @@ func TestPostgresF05PairedStateAndArtifactIntegrity(t *testing.T) {
 			t.Fatalf("claim for ack_topic mismatch: (%d, %v)", len(claims), err)
 		}
 		c := claims[0]
-		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+		if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 			EventID: c.Record.EventID(), JobID: c.Record.JobID(),
 			LeaseOwner: c.LeaseOwner, LeaseFence: c.LeaseFence,
 			Receipt: application.PublishReceipt{Topic: c.Record.Topic(), Partition: 0, Offset: 1, AckedAt: time.Now().UTC()},
@@ -461,7 +472,7 @@ func TestPostgresF05PairedStateAndArtifactIntegrity(t *testing.T) {
 		}
 
 		// Healthy publication completes T7 cleanly while integrity_blocked remains TRUE!
-		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+		if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 			EventID: claims[0].Record.EventID(), JobID: claims[0].Record.JobID(),
 			LeaseOwner: claims[0].LeaseOwner, LeaseFence: claims[0].LeaseFence,
 			Receipt: application.PublishReceipt{Topic: claims[0].Record.Topic(), Partition: 0, Offset: 9, AckedAt: time.Now().UTC()},
@@ -572,7 +583,7 @@ func TestPostgresF08RenewalLockWaitAndLastAttemptSuccess(t *testing.T) {
 			t.Fatalf("final claim attempt = %d, want max_attempts=%d", c.GenerationAttempt, c.MaxAttempts)
 		}
 		// Final permitted attempt commits T7 successfully!
-		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+		if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 			EventID: c.Record.EventID(), JobID: c.Record.JobID(),
 			LeaseOwner: c.LeaseOwner, LeaseFence: c.LeaseFence,
 			Receipt: application.PublishReceipt{Topic: c.Record.Topic(), Partition: 0, Offset: 99, AckedAt: time.Now().UTC()},
@@ -899,7 +910,7 @@ func TestPostgresF09ConfigSetFencingAndScopedClaimEligibility(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("sync gen 4 during in-flight T7: %v", err)
 	}
-	if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+	if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 		EventID: pClaimsA[0].Record.EventID(), JobID: pClaimsA[0].Record.JobID(),
 		LeaseOwner: pClaimsA[0].LeaseOwner, LeaseFence: pClaimsA[0].LeaseFence,
 		Receipt: application.PublishReceipt{Topic: pClaimsA[0].Record.Topic(), Partition: 0, Offset: 10, AckedAt: time.Now().UTC()},
@@ -1017,7 +1028,7 @@ func TestPostgresF13CorruptPublicationIsolationOutcomes(t *testing.T) {
 		}
 
 		// Committed healthy claim STILL holds valid ownership and completes T7 cleanly!
-		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+		if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 			EventID: claims[0].Record.EventID(), JobID: claims[0].Record.JobID(),
 			LeaseOwner: claims[0].LeaseOwner, LeaseFence: claims[0].LeaseFence,
 			Receipt: application.PublishReceipt{Topic: claims[0].Record.Topic(), Partition: 0, Offset: 101, AckedAt: time.Now().UTC()},
@@ -1115,7 +1126,7 @@ func TestPostgresF13CorruptPublicationIsolationOutcomes(t *testing.T) {
 			t.Fatalf("after reconciled ambiguous isolation: blocked=%t active=%d, want (true, 1)", capA.IntegrityBlocked, capA.ActiveJobs)
 		}
 		// Complete healthy T7 -> active_jobs == 0.
-		if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+		if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 			EventID: claims[0].Record.EventID(), JobID: claims[0].Record.JobID(),
 			LeaseOwner: claims[0].LeaseOwner, LeaseFence: claims[0].LeaseFence,
 			Receipt: application.PublishReceipt{Topic: claims[0].Record.Topic(), Partition: 0, Offset: 202, AckedAt: time.Now().UTC()},
@@ -1160,7 +1171,7 @@ func TestPostgresF13CorruptPublicationIsolationOutcomes(t *testing.T) {
 			t.Fatalf("unconfirmed ambiguous isolation dropped healthy claim: claims=%+v want %s", claims2, healthyEvt2)
 		}
 		// Healthy claim STILL completes T7 cleanly!
-		if err := store2.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+		if _, err := store2.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 			EventID: claims2[0].Record.EventID(), JobID: claims2[0].Record.JobID(),
 			LeaseOwner: claims2[0].LeaseOwner, LeaseFence: claims2[0].LeaseFence,
 			Receipt: application.PublishReceipt{Topic: claims2[0].Record.Topic(), Partition: 0, Offset: 303, AckedAt: time.Now().UTC()},
@@ -1293,7 +1304,7 @@ func TestPostgresF13CorruptPublicationIsolationOutcomes(t *testing.T) {
 				if !bytes.Equal(gotBytes, badBytes) {
 					t.Fatalf("immutable bytes mutated")
 				}
-				if err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
+				if _, err := store.CommitPublicationReceipt(ctx, application.PublicationReceiptCommit{
 					EventID: claims[0].Record.EventID(), JobID: claims[0].Record.JobID(),
 					LeaseOwner: claims[0].LeaseOwner, LeaseFence: claims[0].LeaseFence,
 					Receipt: application.PublishReceipt{Topic: claims[0].Record.Topic(), Partition: 0, Offset: 505, AckedAt: time.Now().UTC()},

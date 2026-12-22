@@ -24,12 +24,32 @@ const (
 	MaxPipelineMetricBuckets = 32
 	// MaxProcessorMetricBuckets caps distinct processor metric label values; overflow maps to "other".
 	MaxProcessorMetricBuckets = 32
-	// MaxApplicationMetricSeries documents the finite upper bound on total Prometheus time series
-	// across all 18 EventWorks application-defined metric families (including histogram _bucket,
-	// _sum, _count expansions across 15 routes x 8 methods x 5 status classes, 33 pipelines,
-	// 33 processors, 5 phases, 15 outcomes, 11 reasons, and 4 dependencies; ~18,900 series ceiling;
-	// typical active runtime populates < 400 series).
-	MaxApplicationMetricSeries = 20000
+	// MaxApplicationMetricSeries is the exact conservative theoretical maximum total
+	// Prometheus time series across all 22 EventWorks application-defined metric families
+	// under full permitted label Cartesian products, including every configured histogram
+	// bucket, the +Inf bucket, _sum, and _count (F04-B):
+	//
+	//   - eventworks_http_requests_total:              15 routes * 8 methods * 5 status_classes          =    600
+	//   - eventworks_http_request_duration_seconds:    15 * 8 * 5 * (11 buckets + +Inf + sum + count=14) =  8,400
+	//   - eventworks_jobs_accepted_total:              33 pipelines (32 + "other")                       =     33
+	//   - eventworks_job_state_transitions_total:      5 phases * 15 outcomes                            =     75
+	//   - eventworks_processing_duration_seconds:      33 processors * 8 proc_outcomes * 14              =  3,696
+	//   - eventworks_publication_duration_seconds:     8 pub_outcomes * 14                               =    112
+	//   - eventworks_job_end_to_end_duration_seconds:  33 pipelines * 3 e2e_outcomes * (12+3=15)         =  1,485
+	//   - eventworks_backlog_jobs:                     2 backlog phases                                  =      2
+	//   - eventworks_oldest_pending_seconds:           2 backlog phases                                  =      2
+	//   - eventworks_backlog_scrape_success:           1                                                 =      1
+	//   - eventworks_backlog_observation_timestamp_s:  1                                                 =      1
+	//   - eventworks_active_workers:                   1                                                 =      1
+	//   - eventworks_active_publishers:                1                                                 =      1
+	//   - eventworks_retries_total:                    5 phases * 11 reasons                             =     55
+	//   - eventworks_lease_lost_total:                 5 phases * 11 reasons                             =     55
+	//   - eventworks_dependency_up:                    4 dependencies (3 + "other")                      =      4
+	//   - eventworks_dependency_observation_ts:        4 dependencies                                    =      4
+	//   - eventworks_build_info:                       1 fixed build version                             =      1
+	//   - eventworks_db_pool_{acquired,idle,total,max}:4                                                 =      4
+	//   TOTAL EXACT MAXIMUM = 14,532 series (verified deterministically in telemetry_test.go).
+	MaxApplicationMetricSeries = 14532
 )
 
 // PoolStatsSnapshot carries bounded PostgreSQL pool counters without importing pgxpool.
@@ -126,7 +146,7 @@ func NewPrometheusMetrics(cfg MetricsConfig) *PrometheusMetrics {
 		}, []string{"outcome"}),
 		e2eDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "eventworks_job_end_to_end_duration_seconds",
-			Help:    "End-to-end duration from durable admission to confirmed T7 ACK commit in seconds.",
+			Help:    "End-to-end duration from durable admission to confirmed T7 COMPLETED transition timestamp (durable transition-time proxy) in seconds.",
 			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
 		}, []string{"pipeline", "outcome"}),
 		backlogJobs: prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -226,15 +246,15 @@ func (m *PrometheusMetrics) IncJobStateTransition(phase, outcome string) {
 }
 
 func (m *PrometheusMetrics) ObserveProcessingDuration(processorID, outcome string, dur time.Duration) {
-	m.procDuration.WithLabelValues(m.normalizeProcessor(processorID), normalizeOutcome(outcome)).Observe(nonNegSeconds(dur))
+	m.procDuration.WithLabelValues(m.normalizeProcessor(processorID), normalizeProcessingOutcome(outcome)).Observe(nonNegSeconds(dur))
 }
 
 func (m *PrometheusMetrics) ObservePublicationDuration(outcome string, dur time.Duration) {
-	m.pubDuration.WithLabelValues(normalizeOutcome(outcome)).Observe(nonNegSeconds(dur))
+	m.pubDuration.WithLabelValues(normalizePublicationOutcome(outcome)).Observe(nonNegSeconds(dur))
 }
 
 func (m *PrometheusMetrics) ObserveJobEndToEndDuration(pipeline, outcome string, dur time.Duration) {
-	m.e2eDuration.WithLabelValues(m.normalizePipeline(pipeline), normalizeOutcome(outcome)).Observe(nonNegSeconds(dur))
+	m.e2eDuration.WithLabelValues(m.normalizePipeline(pipeline), normalizeE2EOutcome(outcome)).Observe(nonNegSeconds(dur))
 }
 
 func (m *PrometheusMetrics) AddActiveWorkers(delta int) {
@@ -368,6 +388,35 @@ func normalizeOutcome(o string) string {
 		"retryable_failure", "permanent_failure", "timeout",
 		"canceled", "ambiguous", "stale_lease", "operator_requeued",
 		"reaped_recovered", "reaped_failed", "corrupt_isolated":
+		return o
+	default:
+		return "other"
+	}
+}
+
+func normalizeProcessingOutcome(o string) string {
+	switch o {
+	case "processed", "retryable_failure", "permanent_failure",
+		"timeout", "canceled", "ambiguous", "stale_lease":
+		return o
+	default:
+		return "other"
+	}
+}
+
+func normalizePublicationOutcome(o string) string {
+	switch o {
+	case "completed", "retryable_failure", "permanent_failure",
+		"timeout", "canceled", "ambiguous", "stale_lease":
+		return o
+	default:
+		return "other"
+	}
+}
+
+func normalizeE2EOutcome(o string) string {
+	switch o {
+	case "completed", "permanent_failure":
 		return o
 	default:
 		return "other"

@@ -793,6 +793,74 @@ func TestHTTPResponseContractHardeningAndReplayOnlyDefense(t *testing.T) {
 	}
 }
 
+func TestF02AExplicitPublicFailureCodeAllowlist(t *testing.T) {
+	if got := httpapi.NormalizePublicFailureCode(nil); got != nil {
+		t.Fatalf("nil failure code = %v, want nil", *got)
+	}
+	for _, legit := range []string{
+		"PROCESSOR_TRANSIENT",
+		"OUTPUT_SCHEMA_VIOLATION",
+		"ATTEMPT_TIMEOUT",
+		"LEASE_EXPIRED_EXHAUSTED",
+		"PROCESSING_BUDGET_EXHAUSTED",
+		"KAFKA_ACL_DENIED",
+		"KAFKA_BROKER_UNAVAILABLE",
+		"KAFKA_DELIVERY_TIMEOUT",
+		"CORRUPT_PUBLICATION_ARTIFACT",
+		"PUBLICATION_DEADLINE_EXHAUSTED",
+		"INTERNAL_FAILURE",
+	} {
+		in := legit
+		got := httpapi.NormalizePublicFailureCode(&in)
+		if got == nil || *got != legit {
+			t.Fatalf("legitimate failure code %q normalized to %v, want preserved", legit, got)
+		}
+	}
+	for _, unknown := range []string{
+		"PASSWORD_SENTINEL_123",
+		"API_KEY_LEAK_XYZ",
+		"DB_HOST_PROD_01",
+		"TRANSIENT_ERR",
+		"lowercase_err",
+		"",
+	} {
+		in := unknown
+		got := httpapi.NormalizePublicFailureCode(&in)
+		if got == nil || *got != "INTERNAL_FAILURE" {
+			t.Fatalf("unknown failure code %q normalized to %v, want INTERNAL_FAILURE", unknown, got)
+		}
+	}
+
+	// Verify POST /api/v1/jobs replay path also normalizes uppercase secret-bearing FailureCode -> INTERNAL_FAILURE!
+	secretCode := "PASSWORD_SENTINEL_123"
+	jobID, _ := domain.ParseJobID("job_f02a_replay")
+	pipeID, _ := domain.ParsePipelineID("default-transform")
+	h, _ := newTestAdmissionHarness(t, httpapi.DefaultAdmissionLimits(), func(_ context.Context, _ application.AdmissionCommand) (application.AdmissionOutcome, error) {
+		return application.AdmissionOutcome{
+			Status: application.AdmissionStatusReplayed,
+			Job: application.JobSnapshot{
+				JobID:       jobID,
+				Status:      domain.JobStateProcessingFailed,
+				StatusURL:   "/api/v1/jobs/job_f02a_replay",
+				Pipeline:    pipeID,
+				FailureCode: &secretCode,
+			},
+		}, nil
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", strings.NewReader(`{"pipeline":"default-transform","payload":{"entity_id":"e1","value":1}}`))
+	req.Header.Set("Authorization", "Bearer tok-alice")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "idem-f02a-replay")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("replay status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), secretCode) || !strings.Contains(rec.Body.String(), `"INTERNAL_FAILURE"`) {
+		t.Fatalf("F02-A admission replay disclosed unknown uppercase failure code: %s", rec.Body.String())
+	}
+}
+
 func FuzzParseAdmissionEnvelope(f *testing.F) {
 	f.Add([]byte(`{"pipeline":"default-transform","payload":{"entity_id":"demo-01","value":9007199254740993}}`))
 	f.Add([]byte(`{"pipeline":"default-transform","payload":{},"metadata":{"correlation_id":"c-1"}}`))

@@ -447,7 +447,7 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), r.commitTimeout)
 	defer cancelCommit()
 
-	commitErr := r.store.CommitPublicationReceipt(commitCtx, application.PublicationReceiptCommit{
+	commitRes, commitErr := r.store.CommitPublicationReceipt(commitCtx, application.PublicationReceiptCommit{
 		EventID:    claim.Record.EventID(),
 		JobID:      claim.Record.JobID(),
 		LeaseOwner: claim.LeaseOwner,
@@ -455,7 +455,9 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 		Receipt:    receipt,
 	})
 	if commitErr == nil {
-		r.recordConfirmedCompletion(claim, receipt.AckedAt, time.Since(startTime))
+		// F04-A: Measure end-to-end latency from admission (JobCreatedAt) to confirmed durable
+		// T7 completion timestamp (job_history COMPLETED.at transition-time proxy, NOT receipt.AckedAt).
+		r.recordConfirmedCompletion(claim, commitRes.CompletedAt, time.Since(startTime))
 		return nil
 	}
 	if errors.Is(commitErr, application.ErrStaleLease) {
@@ -477,12 +479,13 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 		if recErr == nil {
 			switch rec.Status {
 			case application.PublicationReconcileConfirmedSameReceipt:
-				// Confirmed this exact attempt's receipt committed durably; use authoritative DB receipt timestamp.
-				r.recordConfirmedCompletion(claim, rec.Receipt.AckedAt, time.Since(startTime))
+				// F04-A: Confirmed this exact attempt's receipt committed durably; use authoritative
+				// persisted T7 COMPLETED timestamp (NOT broker receipt.AckedAt).
+				r.recordConfirmedCompletion(claim, rec.CompletedAt, time.Since(startTime))
 				return nil
 			case application.PublicationReconcileCommittedByOtherReceipt:
-				// F04: Another valid attempt already completed the job with a different receipt.
-				// Do NOT use this attempt's AckedAt or emit a duplicate "completed" / e2e metric!
+				// F04/F04-A: Another valid attempt already completed the job with a different receipt.
+				// Do NOT emit a duplicate "completed" transition or e2e latency observation!
 				r.metrics.ObservePublicationDuration("stale_lease", time.Since(startTime))
 				r.metrics.IncLeaseLost("publication", "stale_fence")
 				return nil
@@ -497,11 +500,14 @@ func (r *RelayPool) ProcessClaim(ctx context.Context, claim application.Publicat
 	return commitErr
 }
 
-func (r *RelayPool) recordConfirmedCompletion(claim application.PublicationClaim, authoritativeAckAt time.Time, attemptDur time.Duration) {
+// recordConfirmedCompletion records durable T7 completion metrics strictly after
+// confirmed commit or same-receipt reconciliation. End-to-end duration measures
+// JobCreatedAt -> durable T7 COMPLETED transition timestamp (job_history.at proxy).
+func (r *RelayPool) recordConfirmedCompletion(claim application.PublicationClaim, durableCompletedAt time.Time, attemptDur time.Duration) {
 	r.metrics.ObservePublicationDuration("completed", attemptDur)
 	r.metrics.IncJobStateTransition("publication", "completed")
-	if !claim.JobCreatedAt.IsZero() && !authoritativeAckAt.IsZero() {
-		r.metrics.ObserveJobEndToEndDuration(claim.Pipeline.String(), "completed", authoritativeAckAt.Sub(claim.JobCreatedAt))
+	if !claim.JobCreatedAt.IsZero() && !durableCompletedAt.IsZero() {
+		r.metrics.ObserveJobEndToEndDuration(claim.Pipeline.String(), "completed", durableCompletedAt.Sub(claim.JobCreatedAt))
 	}
 }
 

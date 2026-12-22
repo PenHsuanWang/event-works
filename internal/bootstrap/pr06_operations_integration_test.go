@@ -824,21 +824,64 @@ func TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry(t *testing.T) {
 			t.Fatalf("expected unredacted operator actor & reason for global-ops timeline: %+v", tlOps.Items)
 		}
 
-		// F02: Non-conforming raw DB failure_code MUST NEVER leak through HTTP responses:
-		// GET /api/v1/jobs normalizes it to "INTERNAL_FAILURE" and GET /api/v1/jobs/{id} never leaks raw text!
-		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET failure_code = 'raw_pg_secret_dsn://pw@host' WHERE id = $1`, failProcID); err != nil {
+		// F02/F02-A: Public failure_code allowlist across job list, job detail, job replay,
+		// publication list, and publication detail:
+		//   - Legitimate allowlisted codes (e.g. KAFKA_BROKER_UNAVAILABLE) survive unchanged.
+		//   - Unknown uppercase secret-bearing values (PASSWORD_SENTINEL_123) normalize to
+		//     "INTERNAL_FAILURE" without mutating authoritative DB rows!
+		const uppercaseSecretCode = "PASSWORD_SENTINEL_123"
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET failure_code = $2 WHERE id = $1`, failProcID, uppercaseSecretCode); err != nil {
 			t.Fatal(err)
 		}
 		rNormList, rawNormList := doReq(http.MethodGet, "/api/v1/jobs?limit=50", tokAlice, "", "", nil)
-		if rNormList.StatusCode != http.StatusOK || strings.Contains(string(rawNormList), "raw_pg_secret") || !strings.Contains(string(rawNormList), `"INTERNAL_FAILURE"`) {
-			t.Fatalf("F02 list failure_code normalization failed: status=%d body=%s", rNormList.StatusCode, string(rawNormList))
+		if rNormList.StatusCode != http.StatusOK || strings.Contains(string(rawNormList), uppercaseSecretCode) || !strings.Contains(string(rawNormList), `"INTERNAL_FAILURE"`) {
+			t.Fatalf("F02-A job list leaked uppercase secret code: status=%d body=%s", rNormList.StatusCode, string(rawNormList))
 		}
 		rNormDetail, rawNormDetail := doReq(http.MethodGet, "/api/v1/jobs/"+failProcID, tokAlice, "", "", nil)
-		if strings.Contains(string(rawNormDetail), "raw_pg_secret") || (rNormDetail.StatusCode != http.StatusOK && rNormDetail.StatusCode != http.StatusInternalServerError) {
-			t.Fatalf("F02 detail failure_code leaked raw secret: status=%d body=%s", rNormDetail.StatusCode, string(rawNormDetail))
+		if rNormDetail.StatusCode != http.StatusOK || strings.Contains(string(rawNormDetail), uppercaseSecretCode) || !strings.Contains(string(rawNormDetail), `"INTERNAL_FAILURE"`) {
+			t.Fatalf("F02-A job detail leaked uppercase secret code: status=%d body=%s", rNormDetail.StatusCode, string(rawNormDetail))
+		}
+		// Replay POST /api/v1/jobs for failProcID MUST also normalize PASSWORD_SENTINEL_123 -> INTERNAL_FAILURE!
+		replayBody := []byte(`{"pipeline":"pipe-a","payload":{"entity_id":"fp","value":5}}`)
+		rNormReplay, rawNormReplay := doReq(http.MethodPost, "/api/v1/jobs", tokAlice, "idem-fail-proc", "", replayBody)
+		if rNormReplay.StatusCode != http.StatusOK || strings.Contains(string(rawNormReplay), uppercaseSecretCode) || !strings.Contains(string(rawNormReplay), `"INTERNAL_FAILURE"`) {
+			t.Fatalf("F02-A admission replay leaked uppercase secret code: status=%d body=%s", rNormReplay.StatusCode, string(rawNormReplay))
+		}
+		// Verify authoritative DB row remained untouched!
+		var persistedFailCode string
+		if err := migPool.QueryRow(ctx, `SELECT failure_code FROM eventworks.jobs WHERE id = $1`, failProcID).Scan(&persistedFailCode); err != nil || persistedFailCode != uppercaseSecretCode {
+			t.Fatalf("F02-A unexpectedly mutated DB failure_code=%q err=%v", persistedFailCode, err)
+		}
+		// Legitimate allowlisted code survives intact across list & detail!
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET failure_code = 'PROCESSOR_TRANSIENT' WHERE id = $1`, failProcID); err != nil {
+			t.Fatal(err)
+		}
+		rLegitDetail, rawLegitDetail := doReq(http.MethodGet, "/api/v1/jobs/"+failProcID, tokAlice, "", "", nil)
+		if rLegitDetail.StatusCode != http.StatusOK || !strings.Contains(string(rawLegitDetail), `"PROCESSOR_TRANSIENT"`) {
+			t.Fatalf("F02-A legitimate code dropped on job detail: status=%d body=%s", rLegitDetail.StatusCode, string(rawLegitDetail))
 		}
 		if _, err := migPool.Exec(ctx, `UPDATE eventworks.jobs SET failure_code = NULL WHERE id = $1`, failProcID); err != nil {
 			t.Fatal(err)
+		}
+
+		// Publication list & detail allowlist check (PASSWORD_SENTINEL_123 -> INTERNAL_FAILURE; KAFKA_BROKER_UNAVAILABLE preserved).
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET failure_code = $2 WHERE event_id = $1`, aliceEvtID, uppercaseSecretCode); err != nil {
+			t.Fatal(err)
+		}
+		rPubListSec, rawPubListSec := doReq(http.MethodGet, "/api/v1/publications?limit=50", tokAlice, "", "", nil)
+		if rPubListSec.StatusCode != http.StatusOK || strings.Contains(string(rawPubListSec), uppercaseSecretCode) || !strings.Contains(string(rawPubListSec), `"INTERNAL_FAILURE"`) {
+			t.Fatalf("F02-A publication list leaked uppercase secret code: status=%d body=%s", rPubListSec.StatusCode, string(rawPubListSec))
+		}
+		rPubDetSec, rawPubDetSec := doReq(http.MethodGet, "/api/v1/publications/"+aliceEvtID, tokAlice, "", "", nil)
+		if rPubDetSec.StatusCode != http.StatusOK || strings.Contains(string(rawPubDetSec), uppercaseSecretCode) || !strings.Contains(string(rawPubDetSec), `"INTERNAL_FAILURE"`) {
+			t.Fatalf("F02-A publication detail leaked uppercase secret code: status=%d body=%s", rPubDetSec.StatusCode, string(rawPubDetSec))
+		}
+		if _, err := migPool.Exec(ctx, `UPDATE eventworks.publications SET failure_code = 'KAFKA_BROKER_UNAVAILABLE' WHERE event_id = $1`, aliceEvtID); err != nil {
+			t.Fatal(err)
+		}
+		rPubDetLegit, rawPubDetLegit := doReq(http.MethodGet, "/api/v1/publications/"+aliceEvtID, tokAlice, "", "", nil)
+		if rPubDetLegit.StatusCode != http.StatusOK || !strings.Contains(string(rawPubDetLegit), `"KAFKA_BROKER_UNAVAILABLE"`) {
+			t.Fatalf("F02-A legitimate publication failure_code dropped: status=%d body=%s", rPubDetLegit.StatusCode, string(rawPubDetLegit))
 		}
 
 		// Publication retry on aliceEvtID: mark aliceJobA/aliceEvtID as retryable PUBLISH_FAILED/FAILED,

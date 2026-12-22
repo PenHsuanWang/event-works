@@ -283,6 +283,14 @@ type PublicationReceiptCommit struct {
 	Receipt    PublishReceipt
 }
 
+// PublicationReceiptCommitResult carries authoritative persisted durable T7 completion
+// evidence returned strictly after T7 commits (F04-A). CompletedAt is the PostgreSQL
+// clock_timestamp() recorded on the atomic COMPLETED job_history row (a durable
+// transition-time proxy rather than physical WAL fsync time).
+type PublicationReceiptCommitResult struct {
+	CompletedAt time.Time
+}
+
 // PublicationReconcileStatus classifies ambiguous T7 SQL commit reconciliation.
 type PublicationReconcileStatus string
 
@@ -293,9 +301,12 @@ const (
 )
 
 // PublicationReceiptReconciliation carries the verified durable outcome of T7 reconciliation.
+// CompletedAt is the authoritative persisted COMPLETED job_history timestamp (durable
+// transition-time proxy) when Status confirms durable completion (F04-A).
 type PublicationReceiptReconciliation struct {
-	Status  PublicationReconcileStatus
-	Receipt PublishReceipt
+	Status      PublicationReconcileStatus
+	Receipt     PublishReceipt
+	CompletedAt time.Time
 }
 
 // PublicationFailureCommit carries classified publication failure metadata for T8.
@@ -376,7 +387,7 @@ type ScopedPublicationClaimer interface {
 type PublicationStore interface {
 	ClaimPublications(ctx context.Context, leaseOwner string, limit int, leaseDuration time.Duration) ([]PublicationClaim, error)
 	RenewPublicationLease(ctx context.Context, eventID domain.EventID, jobID domain.JobID, leaseOwner string, fence int64, leaseDuration time.Duration) (time.Time, error)
-	CommitPublicationReceipt(ctx context.Context, commit PublicationReceiptCommit) error
+	CommitPublicationReceipt(ctx context.Context, commit PublicationReceiptCommit) (PublicationReceiptCommitResult, error)
 	ReconcilePublicationReceipt(ctx context.Context, jobID domain.JobID, expectedEventID domain.EventID, expected PublishReceipt) (PublicationReceiptReconciliation, error)
 	RecordPublicationFailure(ctx context.Context, fail PublicationFailureCommit) (PublicationFailureResult, error)
 	ReapExpiredAndExhaustedPublications(ctx context.Context, limit int) (PublicationReapResult, error)

@@ -74,7 +74,7 @@ type fakePubStore struct {
 	claimsQueue  [][]application.PublicationClaim
 	claimErr     error
 	renewFn      func(ctx context.Context, eventID domain.EventID, jobID domain.JobID, owner string, fence int64, dur time.Duration) (time.Time, error)
-	commitFn     func(ctx context.Context, c application.PublicationReceiptCommit) error
+	commitFn     func(ctx context.Context, c application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error)
 	reconcileFn  func(ctx context.Context, jobID domain.JobID, expectedEventID domain.EventID, expected application.PublishReceipt) (application.PublicationReceiptReconciliation, error)
 	failFn       func(ctx context.Context, f application.PublicationFailureCommit) (application.PublicationFailureResult, error)
 	requeueFn    func(ctx context.Context, req application.PublicationRequeueRequest) (application.JobSnapshot, error)
@@ -111,7 +111,7 @@ func (s *fakePubStore) commitCount() int {
 	return len(s.commits)
 }
 
-func (s *fakePubStore) CommitPublicationReceipt(ctx context.Context, c application.PublicationReceiptCommit) error {
+func (s *fakePubStore) CommitPublicationReceipt(ctx context.Context, c application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error) {
 	s.mu.Lock()
 	s.commits = append(s.commits, c)
 	fn := s.commitFn
@@ -119,7 +119,7 @@ func (s *fakePubStore) CommitPublicationReceipt(ctx context.Context, c applicati
 	if fn != nil {
 		return fn(ctx, c)
 	}
-	return nil
+	return application.PublicationReceiptCommitResult{CompletedAt: time.Now().UTC()}, nil
 }
 
 func (s *fakePubStore) ReconcilePublicationReceipt(ctx context.Context, jobID domain.JobID, expectedEventID domain.EventID, expected application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
@@ -327,8 +327,8 @@ func TestRelayPoolAmbiguousT7ReconciliationNeverAppliesStaleT8(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakePubStore{
-				commitFn: func(_ context.Context, _ application.PublicationReceiptCommit) error {
-					return application.ErrAmbiguousCommit
+				commitFn: func(_ context.Context, _ application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error) {
+					return application.PublicationReceiptCommitResult{}, application.ErrAmbiguousCommit
 				},
 				reconcileFn: func(_ context.Context, _ domain.JobID, _ domain.EventID, exp application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
 					return application.PublicationReceiptReconciliation{Status: tc.recStatus, Receipt: exp}, nil
@@ -894,17 +894,57 @@ func TestF02ClaimErrorNeverLeaksSecretsAndF04RelayMetricsSemantics(t *testing.T)
 		}
 	})
 
+	// F04-A: Direct T7 success MUST compute end-to-end latency using durable T7 CompletedAt
+	// (job_history COMPLETED.at transition-time proxy), NOT the broker receipt.AckedAt timestamp!
+	t.Run("f04a_direct_t7_uses_durable_completed_at_distinct_from_broker_ack_at", func(t *testing.T) {
+		m := newRecordingRelayMetrics()
+		c := mustClaim(t)
+		c.Pipeline, _ = domain.ParsePipelineID("default-transform")
+		c.JobCreatedAt = time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		brokerAckAt := c.JobCreatedAt.Add(2 * time.Second)
+		durableCompletedAt := c.JobCreatedAt.Add(7 * time.Second)
+
+		store := &fakePubStore{
+			commitFn: func(context.Context, application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error) {
+				return application.PublicationReceiptCommitResult{CompletedAt: durableCompletedAt}, nil
+			},
+		}
+		pub := &fakePublisher{
+			publishFn: func(_ context.Context, rec application.PublicationRecord) (application.PublishReceipt, error) {
+				return application.PublishReceipt{
+					Topic:     rec.Topic(),
+					Partition: 0,
+					Offset:    42,
+					AckedAt:   brokerAckAt,
+				}, nil
+			},
+		}
+		cfg := baseRelayCfg()
+		cfg.Metrics = m
+		pool, err := publication.NewRelayPool(cfg, store, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.ProcessClaim(context.Background(), c); err != nil {
+			t.Fatalf("ProcessClaim direct T7: %v", err)
+		}
+		if m.transitions["publication:completed"] != 1 || len(m.e2eDurs) != 1 || m.e2eDurs[0] != 7*time.Second {
+			t.Fatalf("F04-A direct T7 e2e = %v (trans=%v), want 7s (durable CompletedAt, NOT 2s broker AckedAt)", m.e2eDurs, m.transitions)
+		}
+	})
+
 	// F04: T7 reconciled by OTHER valid receipt MUST NOT use current attempt's AckedAt or emit duplicate "completed".
 	t.Run("f04_t7_committed_by_other_receipt_does_not_double_count_or_use_wrong_timestamp", func(t *testing.T) {
 		m := newRecordingRelayMetrics()
 		c := mustClaim(t)
 		c.Pipeline, _ = domain.ParsePipelineID("default-transform")
-		c.JobCreatedAt = time.Now().UTC().Add(-10 * time.Second)
+		c.JobCreatedAt = time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 		otherReceiptTime := c.JobCreatedAt.Add(2 * time.Second)
+		otherCompletedAt := c.JobCreatedAt.Add(6 * time.Second)
 
 		store := &fakePubStore{
-			commitFn: func(context.Context, application.PublicationReceiptCommit) error {
-				return application.ErrAmbiguousCommit
+			commitFn: func(context.Context, application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error) {
+				return application.PublicationReceiptCommitResult{}, application.ErrAmbiguousCommit
 			},
 			reconcileFn: func(context.Context, domain.JobID, domain.EventID, application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
 				return application.PublicationReceiptReconciliation{
@@ -915,6 +955,7 @@ func TestF02ClaimErrorNeverLeaksSecretsAndF04RelayMetricsSemantics(t *testing.T)
 						Offset:    1,
 						AckedAt:   otherReceiptTime,
 					},
+					CompletedAt: otherCompletedAt,
 				}, nil
 			},
 		}
@@ -935,17 +976,18 @@ func TestF02ClaimErrorNeverLeaksSecretsAndF04RelayMetricsSemantics(t *testing.T)
 		}
 	})
 
-	// F04: T7 reconciled SAME receipt uses authoritative DB receipt AckedAt (not local wall clock).
+	// F04-A: T7 reconciled SAME receipt uses authoritative persisted CompletedAt (NOT broker AckedAt).
 	t.Run("f04_t7_confirmed_same_receipt_uses_authoritative_db_timestamp", func(t *testing.T) {
 		m := newRecordingRelayMetrics()
 		c := mustClaim(t)
 		c.Pipeline, _ = domain.ParsePipelineID("default-transform")
-		c.JobCreatedAt = time.Now().UTC().Add(-20 * time.Second)
-		authAckAt := c.JobCreatedAt.Add(3 * time.Second)
+		c.JobCreatedAt = time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		brokerAckAt := c.JobCreatedAt.Add(3 * time.Second)
+		durableCompletedAt := c.JobCreatedAt.Add(9 * time.Second)
 
 		store := &fakePubStore{
-			commitFn: func(context.Context, application.PublicationReceiptCommit) error {
-				return application.ErrAmbiguousCommit
+			commitFn: func(context.Context, application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error) {
+				return application.PublicationReceiptCommitResult{}, application.ErrAmbiguousCommit
 			},
 			reconcileFn: func(context.Context, domain.JobID, domain.EventID, application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
 				return application.PublicationReceiptReconciliation{
@@ -954,8 +996,9 @@ func TestF02ClaimErrorNeverLeaksSecretsAndF04RelayMetricsSemantics(t *testing.T)
 						Topic:     c.Record.Topic(),
 						Partition: 0,
 						Offset:    5,
-						AckedAt:   authAckAt,
+						AckedAt:   brokerAckAt,
 					},
+					CompletedAt: durableCompletedAt,
 				}, nil
 			},
 		}
@@ -965,8 +1008,8 @@ func TestF02ClaimErrorNeverLeaksSecretsAndF04RelayMetricsSemantics(t *testing.T)
 		if err := pool.ProcessClaim(context.Background(), c); err != nil {
 			t.Fatalf("ProcessClaim same-receipt: %v", err)
 		}
-		if m.transitions["publication:completed"] != 1 || len(m.e2eDurs) != 1 || m.e2eDurs[0] != 3*time.Second {
-			t.Fatalf("F04 same-receipt e2e mismatch: trans=%v e2e=%v", m.transitions, m.e2eDurs)
+		if m.transitions["publication:completed"] != 1 || len(m.e2eDurs) != 1 || m.e2eDurs[0] != 9*time.Second {
+			t.Fatalf("F04-A same-receipt e2e = %v (trans=%v), want 9s (durable CompletedAt, NOT 3s broker AckedAt)", m.e2eDurs, m.transitions)
 		}
 	})
 
@@ -975,8 +1018,8 @@ func TestF02ClaimErrorNeverLeaksSecretsAndF04RelayMetricsSemantics(t *testing.T)
 		m := newRecordingRelayMetrics()
 		c := mustClaim(t)
 		store := &fakePubStore{
-			commitFn: func(context.Context, application.PublicationReceiptCommit) error {
-				return application.ErrAmbiguousCommit
+			commitFn: func(context.Context, application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error) {
+				return application.PublicationReceiptCommitResult{}, application.ErrAmbiguousCommit
 			},
 			reconcileFn: func(context.Context, domain.JobID, domain.EventID, application.PublishReceipt) (application.PublicationReceiptReconciliation, error) {
 				return application.PublicationReceiptReconciliation{Status: application.PublicationReconcileUnresolved}, nil

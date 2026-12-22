@@ -720,20 +720,23 @@ func (s *Store) RenewPublicationLease(
 // paired job/result/publication state, persists ACK receipt, sets publication ACKED
 // and job COMPLETED, appends history, and releases exactly one active job slot
 // without modifying retained logical bytes or clearing capacity.integrity_blocked.
-func (s *Store) CommitPublicationReceipt(ctx context.Context, commit application.PublicationReceiptCommit) error {
+// On confirmed commit, returns the authoritative persisted COMPLETED job_history.at
+// timestamp (a durable T7 transition-time proxy, not exact physical WAL fsync time) (F04-A).
+func (s *Store) CommitPublicationReceipt(ctx context.Context, commit application.PublicationReceiptCommit) (application.PublicationReceiptCommitResult, error) {
 	if err := commit.EventID.Validate(); err != nil {
-		return fmt.Errorf("event id: %w", application.ErrInvalidInput)
+		return application.PublicationReceiptCommitResult{}, fmt.Errorf("event id: %w", application.ErrInvalidInput)
 	}
 	if err := commit.JobID.Validate(); err != nil {
-		return fmt.Errorf("job id: %w", application.ErrInvalidInput)
+		return application.PublicationReceiptCommitResult{}, fmt.Errorf("job id: %w", application.ErrInvalidInput)
 	}
 	if len(commit.LeaseOwner) == 0 || commit.LeaseFence <= 0 {
-		return application.ErrStaleLease
+		return application.PublicationReceiptCommitResult{}, application.ErrStaleLease
 	}
 	if err := commit.Receipt.Validate(); err != nil {
-		return err
+		return application.PublicationReceiptCommitResult{}, err
 	}
 
+	var completedAt time.Time
 	err := s.runInTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		// Global Lock #1: capacity row FIRST (never clears integrity_blocked during T7).
 		var capActive int64
@@ -908,11 +911,12 @@ func (s *Store) CommitPublicationReceipt(ctx context.Context, commit application
 			}
 		}
 
-		if _, err := tx.Exec(ctx, `
+		if err := tx.QueryRow(ctx, `
 			INSERT INTO eventworks.job_history (job_id, event_id, transition, reason, attempt, fence)
-			VALUES ($1, $2, 'COMPLETED', 'broker_ack_receipt', $3, $4)`,
+			VALUES ($1, $2, 'COMPLETED', 'broker_ack_receipt', $3, $4)
+			RETURNING at`,
 			commit.JobID.String(), commit.EventID.String(), attTotal, curFence,
-		); err != nil {
+		).Scan(&completedAt); err != nil {
 			return err
 		}
 
@@ -941,15 +945,15 @@ func (s *Store) CommitPublicationReceipt(ctx context.Context, commit application
 		return nil
 	})
 	if err != nil {
-		return err
+		return application.PublicationReceiptCommitResult{}, err
 	}
 
 	if s.hooks != nil && s.hooks.AfterT7CommitAmbiguous != nil {
 		if err := s.hooks.AfterT7CommitAmbiguous(ctx); err != nil {
-			return fmt.Errorf("simulated T7 commit ambiguity: %w", application.ErrAmbiguousCommit)
+			return application.PublicationReceiptCommitResult{}, fmt.Errorf("simulated T7 commit ambiguity: %w", application.ErrAmbiguousCommit)
 		}
 	}
-	return nil
+	return application.PublicationReceiptCommitResult{CompletedAt: completedAt.UTC()}, nil
 }
 
 // ReconcilePublicationReceipt reconciles an ambiguous T7 SQL commit using exact
@@ -970,14 +974,21 @@ func (s *Store) ReconcilePublicationReceipt(
 	defer cancel()
 
 	var (
-		storedEvID string
-		ackTopic   string
-		ackPart    int32
-		ackOff     int64
-		ackAt      time.Time
+		storedEvID  string
+		ackTopic    string
+		ackPart     int32
+		ackOff      int64
+		ackAt       time.Time
+		completedAt time.Time
 	)
 	err := s.pool.QueryRow(opCtx, `
-		SELECT p.event_id, p.ack_topic, p.ack_partition, p.ack_offset, p.ack_at
+		SELECT p.event_id, p.ack_topic, p.ack_partition, p.ack_offset, p.ack_at,
+		       COALESCE(
+		           (SELECT h.at FROM eventworks.job_history h
+		             WHERE h.job_id = j.id AND h.transition = 'COMPLETED'
+		             ORDER BY h.id DESC LIMIT 1),
+		           j.updated_at
+		       ) AS completed_at
 		FROM eventworks.jobs j
 		JOIN eventworks.publications p ON p.job_id = j.id
 		WHERE j.id = $1
@@ -988,7 +999,7 @@ func (s *Store) ReconcilePublicationReceipt(
 		  AND p.ack_offset IS NOT NULL
 		  AND p.ack_at IS NOT NULL`,
 		jobID.String(),
-	).Scan(&storedEvID, &ackTopic, &ackPart, &ackOff, &ackAt)
+	).Scan(&storedEvID, &ackTopic, &ackPart, &ackOff, &ackAt, &completedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return application.PublicationReceiptReconciliation{
@@ -1008,13 +1019,15 @@ func (s *Store) ReconcilePublicationReceipt(
 		ackPart == expected.Partition &&
 		ackOff == expected.Offset {
 		return application.PublicationReceiptReconciliation{
-			Status:  application.PublicationReconcileConfirmedSameReceipt,
-			Receipt: storedReceipt,
+			Status:      application.PublicationReconcileConfirmedSameReceipt,
+			Receipt:     storedReceipt,
+			CompletedAt: completedAt.UTC(),
 		}, nil
 	}
 	return application.PublicationReceiptReconciliation{
-		Status:  application.PublicationReconcileCommittedByOtherReceipt,
-		Receipt: storedReceipt,
+		Status:      application.PublicationReconcileCommittedByOtherReceipt,
+		Receipt:     storedReceipt,
+		CompletedAt: completedAt.UTC(),
 	}, nil
 }
 
