@@ -1,14 +1,22 @@
-# EventWorks Application-Only Docker Compose — Dedicated One-Shot Migration Invocation (Decisions X & Y).
+# EventWorks Application-Only Docker Compose — Dedicated One-Shot Migration Invocation (Decisions X & Y / F03).
+#
+# Consumes the EXACT same reviewed application image artifact (`EVENTWORKS_IMAGE`)
+# without any implicit `build:` step.
 #
 # Usage (run BEFORE deploying or upgrading the application service):
+#   EVENTWORKS_IMAGE="registry.example/event-works@sha256:..." \
 #   docker compose -f compose.migrate.yaml run --rm eventworks-migrate
+#
+# With optional private CA bundle (F06):
+#   docker compose -f compose.migrate.yaml -f compose.ca.yaml run --rm eventworks-migrate
 #
 # Credential isolation: receives ONLY dedicated EVENTWORKS_MIGRATOR_DSN and
 # EVENTWORKS_RUNTIME_ROLE. Does NOT inherit runtime DSN, Kafka, OIDC, cursor HMAC,
 # diagnostics, or telemetry credentials.
 services:
   eventworks-migrate:
-    build: .
+    image: "${EVENTWORKS_IMAGE:?EVENTWORKS_IMAGE must be set to the qualified application image}"
+    pull_policy: if_not_present
     command:
       - migrate
     restart: "no"

@@ -68,3 +68,14 @@ spec:
             capabilities:
               drop:
                 - ALL
+          volumeMounts:
+            # Optional private CA bundle mount (F06) for governed verify-full PostgreSQL TLS.
+            - name: ca-bundle
+              mountPath: /etc/eventworks/certs
+              readOnly: true
+      volumes:
+        - name: ca-bundle
+          configMap:
+            name: eventworks-ca-bundle
+            defaultMode: 0444
+            optional: true

@@ -1,23 +1,21 @@
-# EventWorks Application-Only Docker Compose — Explicit Business Override (Decision Y).
+# EventWorks Application-Only Docker Compose — Explicit Business Override (Decision Y / F03).
 #
-# Usage (after running compose.migrate.yaml against an approved external PostgreSQL):
-#   docker compose -f compose.yaml -f compose.business.yaml up -d
+# Release usage (consumes single reviewed @sha256 image digest; zero implicit rebuild):
+#   EVENTWORKS_IMAGE="registry.example/event-works@sha256:..." \
+#   docker compose -f compose.release.yaml -f compose.business.yaml up -d
+#
+# Optional private CA bundle overlay (F06):
+#   docker compose -f compose.release.yaml -f compose.business.yaml -f compose.ca.yaml up -d
+#
+# Local development convenience (after `docker build -t eventworks:local .`):
+#   EVENTWORKS_IMAGE="eventworks:local" \
+#   docker compose -f compose.yaml -f compose.business.yaml up -d --no-build
 #
 # Application-only topology: connects exclusively to externally managed PostgreSQL,
 # Kafka, and OIDC/JWKS services. Never deploys database or broker containers.
-#
-# Required host environment variables (provide via protected secret store, never commit):
-#   EVENTWORKS_CONFIG_HOST_PATH     - path to validated business config JSON
-#   EVENTWORKS_DATABASE_DSN         - least-privilege ew_runtime DSN (sslmode=verify-full)
-#   EVENTWORKS_KAFKA_SASL_USERNAME  - scoped Kafka producer identity
-#   EVENTWORKS_KAFKA_SASL_PASSWORD  - scoped Kafka producer secret
-#   EVENTWORKS_CURSOR_HMAC_SECRET   - dedicated >=32-byte cursor signing secret
-#
-# Optional:
-#   EVENTWORKS_CA_BUNDLE_HOST_PATH  - optional read-only custom CA bundle path
-#   EVENTWORKS_DIAGNOSTICS_BEARER_TOKEN - required if diagnostics listener is enabled
 services:
   eventworks:
+    image: "${EVENTWORKS_IMAGE:?EVENTWORKS_IMAGE must be set to the qualified application image}"
     user: "65532:65532"
     environment:
       EVENTWORKS_HTTP_ADDR: ":8080"

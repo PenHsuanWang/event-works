@@ -121,6 +121,11 @@ spec:
             - name: schemas
               mountPath: /etc/eventworks/schemas
               readOnly: true
+            # Optional private CA bundle mount (F06): absent ConfigMap is harmless;
+            # when provisioned, certificates appear read-only at /etc/eventworks/certs/.
+            - name: ca-bundle
+              mountPath: /etc/eventworks/certs
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -130,3 +135,8 @@ spec:
           configMap:
             name: eventworks-schemas
             defaultMode: 0444
+        - name: ca-bundle
+          configMap:
+            name: eventworks-ca-bundle
+            defaultMode: 0444
+            optional: true
