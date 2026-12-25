@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_baseline": "1987892eb2379bdb5bc178951dacb28183470bcf",
-  "note": "EW-PR05 + EW-PR05-FIX + Final Closure (Decision R / F09-F12) candidate on feature/ew-pr05-kafka-outbox based on merged EW-PR04 master 1987892eb2379bdb5bc178951dacb28183470bcf. Adds producer-only franz-go v1.22.4 Kafka outbound adapter, PostgreSQL migrations 0003 & 0004 (CurrentSchemaVersion=4, T6-T9 publication lifecycle, config_activation_state configuration-set fencing, column-scoped grants, scoped T2/T6 claim eligibility, non-poisoning corrupt publication isolation), unified absolute ShutdownTimeout budget with explicit resource-close errors, strict stdlib-JSON EVENTWORKS_CONFIG_FILE (config_generation + business-config.example.json) and default-off EVENTWORKS_BUSINESS_ENABLED activation, dependency-aware business /readyz (PG + integrity gate + config generation), minimal GET /api/v1/jobs/{id}, updated api/openapi.yaml, hardened PG+Kafka kgo.Dialer test isolation guards, and real PostgreSQL 16.13 + Apache Kafka 3.9.0 (including ACL-enforced broker) Q-05A-D, SIGKILL, SIGTERM subprocess, and F01-F12 qualification tests. Default Foundation runtime remains health-only (POST/GET /api/v1/jobs* return 404).",
+  "source_baseline": "ad22238830917154a121f48e3dbf546a020b3833",
+  "note": "EW-PR06 (Decisions S-W) candidate on feature/ew-pr06-operations based on merged EW-PR05 master ad22238830917154a121f48e3dbf546a020b3833 (tree 1c2d2d293656664a7279c7efa377eff04b361ed0). Adds 8-capability per-grant operations authorization (Decision S), HMAC-SHA256 stateless keyset pagination & retention tombstone read-side contract (Decision T), migration 0005_operations_query_support.sql (CurrentSchemaVersion=5, preserving 0001-0004 byte-for-byte), SQL-side scoped projections & READ ONLY REPEATABLE READ overview, phase-specific audited processing/publication retry endpoints with expected_generation optimistic locking and exact audit_id reconciliation (Decision U), narrow Prometheus v1.25.0 + OpenTelemetry v1.48.0 observability adapter confined strictly to internal/adapter/outbound/telemetry (Decision V), protected separate diagnostic listener (/metrics, gated /debug/pprof/*), runtime status & cached dependency observations (Decision W), updated api/openapi.yaml (v0.3.0), extended Q-ARCH-02/03 conformance checks, and real PostgreSQL 16.13 + HTTP + Prometheus/OTLP Q-06A/Q-06B qualification tests. Default Foundation runtime remains health-only (404 on /api/v1/*, /metrics, /debug/pprof/*).",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -33,7 +33,8 @@
         "internal/bootstrap/pr05_e2e_integration_test.go",
         "internal/bootstrap/pr05_fix_integration_test.go",
         "internal/bootstrap/pr05_closure_integration_test.go",
-        "internal/bootstrap/pr05_test_isolation_test.go"
+        "internal/bootstrap/pr05_test_isolation_test.go",
+        "internal/bootstrap/pr06_operations_integration_test.go"
       ],
       "symbols": [
         "Run",
@@ -55,7 +56,9 @@
         "TestPR05F10SubprocessBoundedTerminationOnNoncooperativeProcessor",
         "TestPR05F12DirectActiveHTTPAndKafkaACKDrainAndProduceStall",
         "TestF11KafkaDialerRejectsMetadataAdvertisedEndpoints",
-        "TestF04IntegrationTestIsolationGuards"
+        "TestF04IntegrationTestIsolationGuards",
+        "TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry",
+        "TestPR06F03DiagnosticsTLSStartupActivationAtomicityAndLifecycle"
       ],
       "target_paths": [],
       "contract": "docs/agent/code-navigation.md",
@@ -72,7 +75,8 @@
         "internal/config/runtime.go",
         "internal/config/kafka.go",
         "internal/config/strictjson.go",
-        "internal/config/business.go"
+        "internal/config/business.go",
+        "internal/config/operations.go"
       ],
       "test_paths": [
         "internal/config/config_test.go",
@@ -92,6 +96,12 @@
         "DefaultDurableRuntimeConfig",
         "KafkaConfig",
         "DefaultKafkaConfig",
+        "OperationsConfig",
+        "DefaultOperationsConfig",
+        "TelemetryConfig",
+        "DefaultTelemetryConfig",
+        "DiagnosticsConfig",
+        "DefaultDiagnosticsConfig",
         "BusinessConfig",
         "LoadBusinessConfigFile",
         "ParseBusinessConfigJSON",
@@ -111,6 +121,7 @@
         "internal/adapter/inbound/httpapi/dto.go",
         "internal/adapter/inbound/httpapi/admission.go",
         "internal/adapter/inbound/httpapi/query.go",
+        "internal/adapter/inbound/httpapi/operations.go",
         "internal/adapter/inbound/authjwt/jwks.go",
         "internal/adapter/inbound/authjwt/verifier.go",
         "internal/adapter/outbound/schema/validator.go",
@@ -130,9 +141,12 @@
         "New",
         "NewWithBusiness",
         "NewWithBusinessReadiness",
+        "NewWithOperations",
         "NewAdmissionHandler",
         "NewJobQueryHandler",
+        "NewOperationsHandlers",
         "ParseAdmissionEnvelope",
+        "ParseRetryRequest",
         "authjwt.NewVerifier",
         "authjwt.NewStaticKeySet",
         "authjwt.NewStaticKeySetFromJWKSJSON",
@@ -233,7 +247,10 @@
         "internal/application/admission.go",
         "internal/application/pipeline.go",
         "internal/application/execution_ports.go",
-        "internal/application/publication_ports.go"
+        "internal/application/publication_ports.go",
+        "internal/application/operations_ports.go",
+        "internal/application/telemetry_ports.go",
+        "internal/application/operations/service.go"
       ],
       "test_paths": [
         "internal/application/application_test.go",
@@ -258,7 +275,11 @@
         "PrincipalKey",
         "PrincipalVerifier",
         "Authorizer",
+        "OperationsAuthorizer",
         "PolicyAuthorizer",
+        "QueryScope",
+        "PipelineQueryScope",
+        "OverviewScope",
         "SchemaValidator",
         "IdempotencyKey",
         "IdempotencyScope",
@@ -269,6 +290,17 @@
         "CanonicalJobStatusURL",
         "AdmissionPort",
         "JobQueryPort",
+        "OperationsReadStore",
+        "OperationsQueryPort",
+        "RetryControlPort",
+        "CursorSigner",
+        "TraceParent",
+        "AuditID",
+        "MetricsRecorder",
+        "Tracer",
+        "RuntimeStatusProvider",
+        "operations.Service",
+        "operations.NewService",
         "ConfigActivationState",
         "ComputeActivationSetDigest",
         "PipelineActivationSyncer",
@@ -352,25 +384,29 @@
         "migrations/0002_capacity_integrity_gate.sql",
         "migrations/0003_publication_runtime.sql",
         "migrations/0004_config_set_fencing.sql",
+        "migrations/0005_operations_query_support.sql",
         "migrations/embed.go",
         "internal/adapter/outbound/postgres/store.go",
         "internal/adapter/outbound/postgres/migrate.go",
         "internal/adapter/outbound/postgres/pipeline.go",
         "internal/adapter/outbound/postgres/admission.go",
         "internal/adapter/outbound/postgres/execution.go",
-        "internal/adapter/outbound/postgres/publication.go"
+        "internal/adapter/outbound/postgres/publication.go",
+        "internal/adapter/outbound/postgres/operations.go"
       ],
       "test_paths": [
         "internal/adapter/outbound/postgres/config_test.go",
         "internal/adapter/outbound/postgres/destructive_guard_test.go",
         "internal/adapter/outbound/postgres/integration_test.go",
         "internal/adapter/outbound/postgres/fix_integration_test.go",
-        "internal/adapter/outbound/postgres/publication_integration_test.go"
+        "internal/adapter/outbound/postgres/publication_integration_test.go",
+        "internal/adapter/outbound/postgres/operations_integration_test.go"
       ],
       "symbols": [
         "Store",
         "OpenPool",
         "NewStore",
+        "Stats",
         "Migrate",
         "GrantRuntimeRoleSQL",
         "VerifySchemaVersion",
@@ -392,7 +428,17 @@
         "RecordPublicationFailure",
         "ReapExpiredAndExhaustedPublications",
         "RequeuePublication",
-        "ReconcileCapacity"
+        "ReconcileCapacity",
+        "ListJobsScoped",
+        "GetJobInputWithOwner",
+        "GetJobResultWithOwner",
+        "ListJobTimeline",
+        "ListPipelinesScoped",
+        "ListPublicationsScoped",
+        "GetPublicationWithOwner",
+        "GetOverviewSnapshot",
+        "GetBacklogSnapshot",
+        "ReconcileRetryAudit"
       ],
       "target_paths": [],
       "contract": "docs/contracts/job-persistence.md",
@@ -419,6 +465,7 @@
         "NewProducer",
         "EffectiveTimeouts",
         "Publish",
+        "Ping",
         "Close"
       ],
       "target_paths": [],
@@ -457,13 +504,24 @@
     },
     {
       "id": "CMP-OBS",
-      "status": "planned",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "internal/observability"
+      "status": "implemented",
+      "actual_paths": [
+        "internal/adapter/outbound/telemetry/metrics.go",
+        "internal/adapter/outbound/telemetry/tracing.go",
+        "internal/adapter/outbound/telemetry/diagnostics.go"
       ],
+      "test_paths": [
+        "internal/adapter/outbound/telemetry/telemetry_test.go"
+      ],
+      "symbols": [
+        "PrometheusRecorder",
+        "NewPrometheusRecorder",
+        "OTelTracer",
+        "NewOTelTracer",
+        "DiagnosticsServer",
+        "NewDiagnosticsServer"
+      ],
+      "target_paths": [],
       "contract": "docs/operations/runtime.md",
       "requirements": [
         "R-08"

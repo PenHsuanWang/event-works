@@ -208,7 +208,35 @@ GRANT UPDATE (
     config_digest,
     updated_at
 ) ON eventworks.config_activation_state TO %[1]s;
-GRANT SELECT, INSERT ON eventworks.jobs TO %[1]s;
+GRANT SELECT ON eventworks.jobs TO %[1]s;
+GRANT INSERT (
+    id,
+    principal_issuer,
+    principal_subject,
+    pipeline_id,
+    pipeline_revision,
+    input_bytes,
+    metadata,
+    correlation_id,
+    traceparent,
+    status,
+    process_attempt_total,
+    process_generation,
+    process_generation_attempt,
+    max_attempts,
+    processing_deadline,
+    next_at,
+    lease_owner,
+    lease_fence,
+    lease_until,
+    input_bytes_len,
+    reserved_bytes,
+    committed_bytes,
+    failure_code,
+    failure_retryable,
+    created_at,
+    updated_at
+) ON eventworks.jobs TO %[1]s;
 GRANT UPDATE (
     status,
     process_attempt_total,

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,8 +20,10 @@ import (
 	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/kafka"
 	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres"
 	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/schema"
+	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/telemetry"
 	"github.com/PenHsuanWang/event-works/internal/application"
 	"github.com/PenHsuanWang/event-works/internal/application/execution"
+	"github.com/PenHsuanWang/event-works/internal/application/operations"
 	"github.com/PenHsuanWang/event-works/internal/application/publication"
 	"github.com/PenHsuanWang/event-works/internal/config"
 	"github.com/PenHsuanWang/event-works/internal/domain"
@@ -48,12 +51,36 @@ type BusinessOptions struct {
 	// WrapPublisher optionally wraps the real EventPublisher for deterministic
 	// ACK-before-T7 drain barrier and producer-close-timeout tests (F10/F12). Leave nil in production.
 	WrapPublisher func(application.EventPublisher) application.EventPublisher
+	// WrapDiagnosticsListener optionally wraps the bound diagnostics net.Listener
+	// for deterministic unexpected-serve-failure tests (F03). Leave nil in production.
+	WrapDiagnosticsListener func(net.Listener) net.Listener
 }
 
 // RunBusinessWithOptions launches the explicitly activated business runtime
 // with optional tuning hooks (used by tests to verify F01/F02/F03 deterministically).
 func RunBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, opts BusinessOptions) error {
 	return runBusinessWithOptions(ctx, cfg, logger, opts)
+}
+
+// ClassifyRuntimeErrorCode maps startup or shutdown errors strictly to allowlisted
+// operational codes so raw OS, TLS, DB, or broker error text is never logged at exit (F02).
+func ClassifyRuntimeErrorCode(err error) string {
+	switch {
+	case errors.Is(err, application.ErrInvalidConfig):
+		return "INVALID_CONFIG"
+	case errors.Is(err, application.ErrCapacityDrift):
+		return "CAPACITY_DRIFT"
+	case errors.Is(err, application.ErrRevisionConflict):
+		return "CONFIG_ACTIVATION_CONFLICT"
+	case errors.Is(err, application.ErrDependencyUnavailable):
+		return "DEPENDENCY_UNAVAILABLE"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "SHUTDOWN_OR_STARTUP_TIMEOUT"
+	case errors.Is(err, context.Canceled):
+		return "CANCELED"
+	default:
+		return "RUNTIME_FAILURE"
+	}
 }
 
 func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
@@ -68,10 +95,17 @@ func runBusiness(ctx context.Context, cfg config.Config, logger *slog.Logger) er
 //   - Independent of transient Kafka outages (durable admission remains valid).
 //   - /healthz remains strictly independent of external dependencies.
 type businessReadiness struct {
-	lifecycleReady atomic.Bool
-	admissionReady atomic.Bool
-	lastProbeNano  atomic.Int64
-	staleWindow    time.Duration
+	lifecycleReady   atomic.Bool
+	admissionReady   atomic.Bool
+	integrityBlocked atomic.Bool
+	lastProbeNano    atomic.Int64
+	staleWindow      time.Duration
+	mu               sync.RWMutex
+	pgOK             bool
+	pgObservedAt     time.Time
+	kafkaHasRun      bool
+	kafkaOK          bool
+	kafkaObservedAt  time.Time
 }
 
 func newBusinessReadiness(interval time.Duration) *businessReadiness {
@@ -102,23 +136,108 @@ func (r *businessReadiness) probeOnce(
 ) bool {
 	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	now := time.Now().UTC()
 	snap, err := capStore.GetCapacity(pCtx)
-	if err != nil || snap.IntegrityBlocked {
+	if err != nil {
 		r.admissionReady.Store(false)
-		r.lastProbeNano.Store(time.Now().UnixNano())
+		r.lastProbeNano.Store(now.UnixNano())
+		r.mu.Lock()
+		r.pgOK = false
+		r.pgObservedAt = now
+		r.mu.Unlock()
+		return false
+	}
+	r.integrityBlocked.Store(snap.IntegrityBlocked)
+	r.mu.Lock()
+	r.pgOK = true
+	r.pgObservedAt = now
+	r.mu.Unlock()
+	if snap.IntegrityBlocked {
+		r.admissionReady.Store(false)
+		r.lastProbeNano.Store(now.UnixNano())
 		return false
 	}
 	if cfgReader != nil && expectedGen > 0 {
 		cfgState, cfgErr := cfgReader.GetConfigActivationState(pCtx)
 		if cfgErr != nil || cfgState.Generation != expectedGen || cfgState.ConfigDigest != expectedDigest {
 			r.admissionReady.Store(false)
-			r.lastProbeNano.Store(time.Now().UnixNano())
+			r.lastProbeNano.Store(now.UnixNano())
 			return false
 		}
 	}
 	r.admissionReady.Store(true)
-	r.lastProbeNano.Store(time.Now().UnixNano())
+	r.lastProbeNano.Store(now.UnixNano())
 	return true
+}
+
+func (r *businessReadiness) recordKafkaProbe(ok bool, observedAt time.Time) {
+	r.mu.Lock()
+	r.kafkaHasRun = true
+	r.kafkaOK = ok
+	r.kafkaObservedAt = observedAt.UTC()
+	r.mu.Unlock()
+}
+
+func (r *businessReadiness) dependencyObservations(pgStale, kafkaStale time.Duration, telObs application.DependencyObservation) []application.DependencyObservation {
+	r.mu.RLock()
+	pgOK, pgAt := r.pgOK, r.pgObservedAt
+	kHas, kOK, kAt := r.kafkaHasRun, r.kafkaOK, r.kafkaObservedAt
+	r.mu.RUnlock()
+
+	pgObs := application.DependencyObservation{Name: "postgresql", Status: application.DependencyUnknown, StaleAfter: pgStale}
+	if !pgAt.IsZero() {
+		ts := pgAt
+		pgObs.ObservedAt = &ts
+		if pgStale > 0 && time.Since(pgAt) > pgStale {
+			pgObs.Status = application.DependencyStale
+		} else if pgOK {
+			pgObs.Status = application.DependencyHealthy
+		} else {
+			pgObs.Status = application.DependencyUnavailable
+		}
+	}
+
+	kObs := application.DependencyObservation{Name: "kafka", Status: application.DependencyUnknown, StaleAfter: kafkaStale}
+	if kHas && !kAt.IsZero() {
+		ts := kAt
+		kObs.ObservedAt = &ts
+		if kafkaStale > 0 && time.Since(kAt) > kafkaStale {
+			kObs.Status = application.DependencyStale
+		} else if kOK {
+			kObs.Status = application.DependencyHealthy
+		} else {
+			kObs.Status = application.DependencyUnavailable
+		}
+	}
+	return []application.DependencyObservation{pgObs, kObs, telObs}
+}
+
+type runtimeStatusSnapshotter struct {
+	buildVersion string
+	configGen    int64
+	readiness    *businessReadiness
+	workers      *execution.WorkerPool
+	relays       *publication.RelayPool
+	tracer       *telemetry.OTelTracer
+	limits       application.SafeRuntimeLimits
+	pgStale      time.Duration
+	kafkaStale   time.Duration
+}
+
+func (s *runtimeStatusSnapshotter) RuntimeStatusSnapshot(ctx context.Context) application.RuntimeStatusSnapshot {
+	return application.RuntimeStatusSnapshot{
+		ObservedAt:       time.Now().UTC(),
+		BuildVersion:     s.buildVersion,
+		Profile:          "business",
+		BusinessEnabled:  true,
+		Ready:            s.readiness.isReady(ctx),
+		ConfigGeneration: s.configGen,
+		IntegrityBlocked: s.readiness.integrityBlocked.Load(),
+		ActiveWorkers:    s.workers.ActiveWorkers(),
+		ActivePublishers: s.relays.ActivePublishers(),
+		Limits:           s.limits,
+		Dependencies:     s.readiness.dependencyObservations(s.pgStale, s.kafkaStale, s.tracer.DependencyObservation(s.kafkaStale)),
+	}
 }
 
 func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, opts BusinessOptions) error {
@@ -199,9 +318,101 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		}
 	}()
 
+	// 1f. Build cursor HMAC signer and bounded OpenTelemetry tracer offline before touching DB.
+	cursorSecret := []byte(bcfg.Operations.CursorHMACSecret)
+	if len(cursorSecret) == 0 && bcfg.Runtime.Postgres.AllowInsecureTestMode {
+		cursorSecret = make([]byte, application.MinCursorSecretBytes)
+		if _, err := rand.Read(cursorSecret); err != nil {
+			return fmt.Errorf("generate isolated test cursor secret: %w", err)
+		}
+	}
+	cursorSigner, err := application.NewCursorSigner(cursorSecret)
+	if err != nil {
+		return fmt.Errorf("build cursor signer: %w", err)
+	}
+
+	telCfg := bcfg.Telemetry
+	if telCfg.MaxQueueSize == 0 && telCfg.MaxExportBatchSize == 0 && telCfg.ExportTimeout == 0 && telCfg.OTLPEndpoint == "" {
+		telCfg = config.DefaultTelemetryConfig()
+	}
+	otelTracer, err := telemetry.NewOTelTracer(ctx, telemetry.TracingConfig{
+		ServiceName:           "event-works",
+		ServiceVersion:        telCfg.BuildVersion,
+		Endpoint:              telCfg.OTLPEndpoint,
+		RequireTLS:            telCfg.RequireTLS,
+		AllowInsecureTestMode: telCfg.AllowInsecureTestMode,
+		SampleRatio:           telCfg.SampleRatio,
+		MaxQueueSize:          telCfg.MaxQueueSize,
+		MaxExportBatchSize:    telCfg.MaxExportBatchSize,
+		ExportTimeout:         telCfg.ExportTimeout,
+	})
+	if err != nil {
+		return fmt.Errorf("build OTel tracer: %w", err)
+	}
+	cleanupTracer := true
+	defer func() {
+		if cleanupTracer {
+			sCtx, sCancel := context.WithTimeout(context.Background(), time.Second)
+			_ = otelTracer.Shutdown(sCtx)
+			sCancel()
+		}
+	}()
+
+	// Build dedicated non-global Prometheus metrics registry & eagerly load/validate
+	// diagnostics TLS certificates/keys offline BEFORE opening PostgreSQL or mutating
+	// shared pipeline activations (F03, Decisions V & W).
+	var pgStoreRef atomic.Pointer[postgres.Store]
+	pipeNames := make([]string, len(bcfg.Pipelines))
+	for i, p := range bcfg.Pipelines {
+		pipeNames[i] = p.ID
+	}
+	procKeys := registry.SupportedKeys()
+	procNames := make([]string, len(procKeys))
+	for i, k := range procKeys {
+		procNames[i] = k.ID().String()
+	}
+	promMetrics := telemetry.NewPrometheusMetrics(telemetry.MetricsConfig{
+		BuildVersion:         telCfg.BuildVersion,
+		ConfiguredPipelines:  pipeNames,
+		ConfiguredProcessors: procNames,
+		PoolStats: func() telemetry.PoolStatsSnapshot {
+			s := pgStoreRef.Load()
+			if s == nil {
+				return telemetry.PoolStatsSnapshot{}
+			}
+			st := s.Stats()
+			return telemetry.PoolStatsSnapshot{
+				AcquiredConns: st.AcquiredConns,
+				IdleConns:     st.IdleConns,
+				TotalConns:    st.TotalConns,
+				MaxConns:      st.MaxConns,
+			}
+		},
+	})
+
+	if err := bcfg.Diagnostics.Validate(); err != nil {
+		return fmt.Errorf("validate diagnostics config: %w", err)
+	}
+	var diagServer *telemetry.DiagnosticsServer
+	if bcfg.Diagnostics.Addr != "" {
+		diagServer, err = telemetry.NewDiagnosticsServer(telemetry.DiagnosticsServerConfig{
+			Addr:                         bcfg.Diagnostics.Addr,
+			AllowUnauthenticatedLoopback: bcfg.Diagnostics.AllowUnauthenticatedLoopback,
+			AuthToken:                    bcfg.Diagnostics.AuthToken,
+			TLSCertFile:                  bcfg.ResolvePath(bcfg.Diagnostics.TLSCertFile),
+			TLSKeyFile:                   bcfg.ResolvePath(bcfg.Diagnostics.TLSKeyFile),
+			EnablePprof:                  bcfg.Diagnostics.EnablePprof,
+			MetricsHandler:               promMetrics.Handler(),
+		})
+		if err != nil {
+			return fmt.Errorf("build diagnostics server: %w", err)
+		}
+	}
+
 	// =========================================================================
-	// PHASE 2: Open PostgreSQL, verify schema v3, reconcile capacity, bind port,
-	// and atomically publish all revisions & activations in one transaction.
+	// PHASE 2: Open PostgreSQL, verify schema v5, reconcile capacity, bind ports
+	// (validating effective diagnostics listener exposure policy), and atomically
+	// publish all revisions & activations in one transaction.
 	// =========================================================================
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelStartup()
@@ -223,6 +434,7 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if err != nil {
 		return fmt.Errorf("open postgres store: %w", err)
 	}
+	pgStoreRef.Store(pgStore)
 	cleanupPG := true
 	defer func() {
 		if cleanupPG {
@@ -234,7 +446,7 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		return fmt.Errorf("startup capacity reconciliation failed: %w", err)
 	}
 
-	// Wire narrow application services, worker pool, relay pool, and HTTP handlers
+	// Wire narrow application services, worker pool, relay pool, operations service, and HTTP handlers
 	// BEFORE publishing shared pipeline activations so any config/wiring failure
 	// leaves persistent activations completely untouched.
 	admitSvc, err := execution.NewAdmissionService(authorizer, pgStore, pgStore, schemaCompiler, execution.AdmissionLimits{
@@ -249,6 +461,7 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	// configuration-set generation fence so stale or incompatible instances never admit new work.
 	admitSvc.WithRuntimeCompatibility(registry, bcfg.Kafka.AllowedTopics)
 	admitSvc.WithConfigFence(bcfg.ConfigGeneration, activationDigest)
+	admitSvc.WithMetrics(promMetrics)
 
 	querySvc, err := execution.NewJobQueryService(authorizer, pgStore)
 	if err != nil {
@@ -273,6 +486,8 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		ClaimEligibility: application.JobClaimEligibility{
 			Processors: registry.SupportedKeys(),
 		},
+		Metrics: promMetrics,
+		Tracer:  otelTracer,
 	}, pgStore, pgStore, registry, schemaCompiler)
 	if err != nil {
 		return fmt.Errorf("build worker pool: %w", err)
@@ -295,10 +510,13 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		ClaimEligibility: application.PublicationClaimEligibility{
 			AllowedTopics: bcfg.Kafka.AllowedTopics,
 		},
+		Metrics: promMetrics,
+		Tracer:  otelTracer,
 		OnClaimError: func(err error, committedClaims int) {
 			if logger != nil {
 				logger.Warn("publication relay claim error",
-					"error", err.Error(),
+					"error_code", publication.ClassifyClaimErrorCode(err),
+					"suppressed_count", publication.SuppressedClaimErrors(err),
 					"committed_claims_dispatched", committedClaims,
 					"ambiguous_commit", errors.Is(err, application.ErrAmbiguousCommit),
 				)
@@ -309,10 +527,65 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		return fmt.Errorf("build publication relay pool: %w", err)
 	}
 
+	probeInterval := opts.ReadinessInterval
+	if probeInterval <= 0 {
+		probeInterval = defaultReadinessInterval
+	}
+	probeTimeout := min(time.Second, bcfg.Runtime.Postgres.OperationTimeout)
+	readiness := newBusinessReadiness(probeInterval)
+
+	backlogInterval := bcfg.Operations.BacklogProbeInterval
+	if backlogInterval <= 0 {
+		backlogInterval = config.DefaultOperationsConfig().BacklogProbeInterval
+	}
+	kafkaProbeInterval := bcfg.Operations.KafkaProbeInterval
+	if kafkaProbeInterval <= 0 {
+		kafkaProbeInterval = config.DefaultOperationsConfig().KafkaProbeInterval
+	}
+
+	statusProvider := &runtimeStatusSnapshotter{
+		buildVersion: telCfg.BuildVersion,
+		configGen:    bcfg.ConfigGeneration,
+		readiness:    readiness,
+		workers:      workerPool,
+		relays:       relayPool,
+		tracer:       otelTracer,
+		pgStale:      max(3*probeInterval, time.Second),
+		kafkaStale:   max(3*kafkaProbeInterval, time.Second),
+		limits: application.SafeRuntimeLimits{
+			WorkerSlots:      bcfg.Runtime.WorkerSlots,
+			RelaySlots:       bcfg.Runtime.RelaySlots,
+			MaxActiveJobs:    bcfg.Runtime.MaxActiveJobs,
+			MaxLogicalBytes:  bcfg.Runtime.MaxLogicalBytes,
+			MaxBodyBytes:     bcfg.HTTPLimits.MaxBodyBytes,
+			MaxPayloadBytes:  bcfg.HTTPLimits.MaxPayloadBytes,
+			DefaultPageLimit: application.DefaultPageLimit,
+			MaxPageLimit:     application.MaxPageLimit,
+		},
+	}
+
+	opsSvc, err := operations.NewService(operations.Config{
+		Authorizer:       authorizer,
+		ReadStore:        pgStore,
+		Jobs:             pgStore,
+		Pipelines:        pgStore,
+		ExecutionStore:   pgStore,
+		PublicationStore: pgStore,
+		CursorSigner:     cursorSigner,
+		RuntimeStatus:    statusProvider,
+		Metrics:          promMetrics,
+		MaxActiveJobs:    bcfg.Runtime.MaxActiveJobs,
+		MaxLogicalBytes:  bcfg.Runtime.MaxLogicalBytes,
+	})
+	if err != nil {
+		return fmt.Errorf("build operations service: %w", err)
+	}
+
 	admitHandler, err := httpapi.NewAdmissionHandler(httpapi.AdmissionHandlerConfig{
 		Verifier:   verifier,
 		Authorizer: authorizer,
 		Admission:  admitSvc,
+		Tracer:     otelTracer,
 		Limits: httpapi.AdmissionLimits{
 			MaxBodyBytes:       bcfg.HTTPLimits.MaxBodyBytes,
 			MaxPayloadBytes:    bcfg.HTTPLimits.MaxPayloadBytes,
@@ -331,28 +604,53 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	if err != nil {
 		return fmt.Errorf("build job query handler: %w", err)
 	}
-
-	probeInterval := opts.ReadinessInterval
-	if probeInterval <= 0 {
-		probeInterval = defaultReadinessInterval
-	}
-	probeTimeout := min(time.Second, bcfg.Runtime.Postgres.OperationTimeout)
-	readiness := newBusinessReadiness(probeInterval)
-
-	handler, err := httpapi.NewWithBusinessReadiness(readiness.isReady, admitHandler, queryHandler)
+	opsHandlers, err := httpapi.NewOperationsHandlers(httpapi.OperationsHandlerConfig{
+		Verifier:           verifier,
+		Query:              opsSvc,
+		Retry:              opsSvc,
+		MaxAuthHeaderBytes: bcfg.HTTPLimits.MaxAuthHeaderBytes,
+	})
 	if err != nil {
-		return fmt.Errorf("build business router: %w", err)
+		return fmt.Errorf("build operations handlers: %w", err)
+	}
+
+	handler, err := httpapi.NewWithOperations(httpapi.OperationsRouterConfig{
+		ReadyCheck:   readiness.isReady,
+		AdmitHandler: admitHandler,
+		QueryHandler: queryHandler,
+		Ops:          opsHandlers,
+		Metrics:      promMetrics,
+	})
+	if err != nil {
+		return fmt.Errorf("build business operations router: %w", err)
 	}
 	if opts.WrapHTTPHandler != nil {
 		handler = opts.WrapHTTPHandler(handler)
 	}
 
-	// Bind HTTP listener BEFORE publishing activations so bind conflicts leave DB untouched.
+	// Bind HTTP listener (and optional diagnostics listener) BEFORE publishing activations
+	// so bind conflicts leave persistent DB activations completely untouched.
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
+
+	var diagListener net.Listener
+	if diagServer != nil {
+		diagListener, err = net.Listen("tcp", bcfg.Diagnostics.Addr)
+		if err != nil {
+			return fmt.Errorf("listen diagnostics addr: %w", err)
+		}
+		if opts.WrapDiagnosticsListener != nil {
+			diagListener = opts.WrapDiagnosticsListener(diagListener)
+		}
+		if err := diagServer.ValidateListener(diagListener); err != nil {
+			_ = diagListener.Close()
+			return fmt.Errorf("validate diagnostics listener: %w", err)
+		}
+		defer diagListener.Close()
+	}
 
 	// Atomically register all revisions and publish generation-fenced activations in ONE SQL TX (Decision R / F09).
 	if err := pgStore.SyncPipelineActivations(startupCtx, application.PipelineActivationSyncRequest{
@@ -363,9 +661,24 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		return fmt.Errorf("sync pipeline activations: %w", err)
 	}
 
-	// Run initial readiness observation (must succeed to mark ready).
+	// Run initial readiness observation (must succeed to mark ready) and initial cached backlog/Kafka probes.
 	if !readiness.probeOnce(startupCtx, pgStore, pgStore, bcfg.ConfigGeneration, activationDigest, probeTimeout) {
 		return fmt.Errorf("initial admission readiness probe failed")
+	}
+	promMetrics.SetDependencyUp("postgresql", true, time.Now().UTC())
+	if bl, blErr := pgStore.GetBacklogSnapshot(startupCtx); blErr == nil {
+		promMetrics.SetBacklogSnapshot(bl, true)
+	} else {
+		promMetrics.SetBacklogSnapshot(application.BacklogSnapshot{}, false)
+	}
+	// Non-blocking bounded initial Kafka connectivity observation (Kafka outage never blocks startup readiness).
+	{
+		kCtx, kCancel := context.WithTimeout(startupCtx, probeTimeout)
+		kOK := rawProducer.Ping(kCtx) == nil
+		kCancel()
+		now := time.Now().UTC()
+		readiness.recordKafkaProbe(kOK, now)
+		promMetrics.SetDependencyUp("kafka", kOK, now)
 	}
 
 	srv := &http.Server{
@@ -377,22 +690,45 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		MaxHeaderBytes:    32 << 10,
 	}
 
-	// Start bounded readiness observer (F02 & Decision R stale-generation detection).
+	// Start bounded readiness + backlog + Kafka observation loop (F02, Decision R, Decision W).
 	probeCtx, stopProbe := context.WithCancel(context.Background())
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
-		ticker := time.NewTicker(probeInterval)
-		defer ticker.Stop()
+		readyTicker := time.NewTicker(probeInterval)
+		defer readyTicker.Stop()
+		backlogTicker := time.NewTicker(backlogInterval)
+		defer backlogTicker.Stop()
+		kafkaTicker := time.NewTicker(kafkaProbeInterval)
+		defer kafkaTicker.Stop()
 		for {
 			select {
 			case <-probeCtx.Done():
 				return
-			case <-ticker.C:
-				readiness.probeOnce(probeCtx, pgStore, pgStore, bcfg.ConfigGeneration, activationDigest, probeTimeout)
+			case <-readyTicker.C:
+				ok := readiness.probeOnce(probeCtx, pgStore, pgStore, bcfg.ConfigGeneration, activationDigest, probeTimeout)
+				promMetrics.SetDependencyUp("postgresql", ok, time.Now().UTC())
+			case <-backlogTicker.C:
+				bCtx, bCancel := context.WithTimeout(probeCtx, probeTimeout)
+				bl, blErr := pgStore.GetBacklogSnapshot(bCtx)
+				bCancel()
+				promMetrics.SetBacklogSnapshot(bl, blErr == nil)
+			case <-kafkaTicker.C:
+				kCtx, kCancel := context.WithTimeout(probeCtx, probeTimeout)
+				kOK := rawProducer.Ping(kCtx) == nil
+				kCancel()
+				now := time.Now().UTC()
+				readiness.recordKafkaProbe(kOK, now)
+				promMetrics.SetDependencyUp("kafka", kOK, now)
 			}
 		}
 	}()
+
+	var diagDone chan error
+	if diagServer != nil && diagListener != nil {
+		diagDone = make(chan error, 1)
+		go func() { diagDone <- diagServer.Serve(diagListener) }()
+	}
 
 	// F03: Separate stop-claim context (claimCtx) from active-work cancellation (workCtx).
 	claimCtx, stopClaims := context.WithCancel(context.Background())
@@ -415,10 +751,20 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		"readiness_probe_interval", probeInterval.String(),
 	)
 
-	// Wait for termination signal or unexpected HTTP server error.
-	var serveErr error
+	// Wait for termination signal, unexpected business HTTP server error, or
+	// unexpected configured diagnostics server termination (F03: locally owned
+	// diagnostic listener failure triggers coordinated graceful shutdown, unlike
+	// optional external OTLP collector outage which is non-blocking).
+	var (
+		serveErr     error
+		diagServeErr error
+		diagExited   bool
+	)
 	select {
 	case serveErr = <-httpDone:
+		readiness.lifecycleReady.Store(false)
+	case diagServeErr = <-diagDone:
+		diagExited = true
 		readiness.lifecycleReady.Store(false)
 	case <-ctx.Done():
 		readiness.lifecycleReady.Store(false)
@@ -525,6 +871,37 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 		rErr = context.DeadlineExceeded
 	}
 
+	// Close optional diagnostics listener and telemetry exporter within remaining shutdown budget (F03, Decisions V & W).
+	var diagShutErr error
+	if diagServer != nil {
+		diagBudget := max(min(2*time.Second, time.Until(shutdownDeadline)/3), 50*time.Millisecond)
+		dCtx, dCancel := context.WithTimeout(context.Background(), diagBudget)
+		diagShutErr = diagServer.Shutdown(dCtx)
+		dCancel()
+		if diagShutErr != nil {
+			_ = diagServer.Close()
+		}
+		if diagDone != nil && !diagExited {
+			select {
+			case diagServeErr = <-diagDone:
+				diagExited = true
+			case <-time.After(max(min(500*time.Millisecond, time.Until(shutdownDeadline)/4), 50*time.Millisecond)):
+				if diagShutErr == nil {
+					diagShutErr = context.DeadlineExceeded
+				}
+			}
+		}
+	}
+
+	cleanupTracer = false
+	telBudget := min(time.Second, max(time.Until(shutdownDeadline)/3, 0))
+	if telBudget > 0 {
+		tCtx, tCancel := context.WithTimeout(context.Background(), telBudget)
+		// Telemetry shutdown failure never masks committed business state (Decision V).
+		_ = otelTracer.Shutdown(tCtx)
+		tCancel()
+	}
+
 	// Close Kafka producer strictly within remaining shutdown budget (returning explicit error on timeout).
 	cleanupKafka = false
 	prodBudget := time.Until(shutdownDeadline) / 2
@@ -547,6 +924,12 @@ func runBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	}
 	if shutdownErr != nil {
 		errs = append(errs, fmt.Errorf("http server shutdown: %w", shutdownErr))
+	}
+	if diagShutErr != nil {
+		errs = append(errs, fmt.Errorf("diagnostics server shutdown: %w", diagShutErr))
+	}
+	if diagServeErr != nil && !errors.Is(diagServeErr, http.ErrServerClosed) {
+		errs = append(errs, fmt.Errorf("diagnostics server serve: %w", diagServeErr))
 	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		errs = append(errs, fmt.Errorf("http server serve: %w", serveErr))

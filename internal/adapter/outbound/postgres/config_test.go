@@ -73,12 +73,15 @@ func TestGrantRuntimeRoleSQLLeastPrivilege(t *testing.T) {
 		"DELETE",
 		"TRUNCATE",
 		"GRANT CREATE",
+		"INSERT ON eventworks.jobs",
 		"UPDATE ON eventworks.publications",
 		"UPDATE ON eventworks.jobs",
 		"UPDATE ON eventworks.results",
 		"UPDATE ON eventworks.job_history",
 		"UPDATE ON eventworks.idempotency_keys",
 		"UPDATE ON eventworks.pipeline_revisions",
+		"input_purged_at",
+		"result_purged_at",
 	}
 	for _, f := range forbidden {
 		if strings.Contains(sql, f) {

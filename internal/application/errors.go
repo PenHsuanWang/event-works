@@ -60,6 +60,18 @@ var (
 	ErrPublishTransient = errors.New("application: transient or ambiguous publication failure")
 	// ErrPublishPermanent indicates a permanent or operator-controlled publication failure (e.g., ACL, topic, size).
 	ErrPublishPermanent = errors.New("application: permanent publication failure")
+	// ErrPayloadPurged indicates an authorized payload/result was authoritatively purged under retention policy (HTTP 410).
+	ErrPayloadPurged = errors.New("application: payload authoritatively purged")
+	// ErrResultNotReady indicates a job has not produced a result yet or failed processing before producing one (HTTP 409).
+	ErrResultNotReady = errors.New("application: job result not available")
+	// ErrArtifactCorrupt indicates an unexpected missing or corrupt required durable artifact (HTTP 500, never HTTP 410).
+	ErrArtifactCorrupt = errors.New("application: durable artifact integrity error")
+	// ErrStaleGeneration indicates a retry expected_generation does not match the current failed generation (HTTP 409).
+	ErrStaleGeneration = errors.New("application: stale retry generation")
+	// ErrInvalidCursor indicates a malformed, oversized, tampered, or mismatched pagination cursor (HTTP 400).
+	ErrInvalidCursor = errors.New("application: invalid pagination cursor")
+	// ErrInvalidQuery indicates invalid query parameters, filters, date ranges, limits, or sort values (HTTP 400).
+	ErrInvalidQuery = errors.New("application: invalid query parameters")
 )
 
 // SchemaValidationError carries sanitized, bounded schema failure metadata without

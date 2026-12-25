@@ -76,6 +76,7 @@ type AdmissionHandlerConfig struct {
 	Verifier              application.PrincipalVerifier
 	Authorizer            application.Authorizer
 	Admission             application.AdmissionPort
+	Tracer                application.Tracer
 	Limits                AdmissionLimits
 	GenerateCorrelationID func() application.CorrelationID
 }
@@ -84,6 +85,7 @@ type admissionHandler struct {
 	verifier   application.PrincipalVerifier
 	authorizer application.Authorizer
 	admission  application.AdmissionPort
+	tracer     application.Tracer
 	limits     AdmissionLimits
 	genCorrID  func() application.CorrelationID
 }
@@ -107,10 +109,15 @@ func NewAdmissionHandler(cfg AdmissionHandlerConfig) (http.Handler, error) {
 	if genCorr == nil {
 		genCorr = defaultCorrelationID
 	}
+	tracer := cfg.Tracer
+	if tracer == nil {
+		tracer = application.NopTracer{}
+	}
 	return &admissionHandler{
 		verifier:   cfg.Verifier,
 		authorizer: cfg.Authorizer,
 		admission:  cfg.Admission,
+		tracer:     tracer,
 		limits:     cfg.Limits,
 		genCorrID:  genCorr,
 	}, nil
@@ -183,8 +190,13 @@ func (h *admissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mode = application.AdmissionModeReplayOnly
 	}
 
-	// 6. Compute exact raw-body SHA-256 fingerprint (no normalization or header inclusion).
+	// 6. Compute exact raw-body SHA-256 fingerprint (strictly excluding headers and traceparent).
 	fingerprint := application.ComputeBodyFingerprint(rawBody)
+
+	// 6b. Start server-governed HTTP span with validated incoming W3C traceparent (Decision V).
+	incomingTP := extractTraceParent(r.Header)
+	spanCtx, span, spanTP := h.tracer.StartHTTPSpan(r.Context(), "POST /api/v1/jobs", incomingTP)
+	defer span.End()
 
 	cmd, err := application.NewAdmissionCommandWithMode(
 		principal,
@@ -197,13 +209,18 @@ func (h *admissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mode,
 	)
 	if err != nil {
+		span.SetStatusError("INVALID_COMMAND")
 		writeMappedError(w, err, corrID)
 		return
 	}
+	if !spanTP.IsZero() {
+		cmd = cmd.WithTraceParent(spanTP)
+	}
 
 	// 7. Invoke narrow application admission port and validate/map classified outcomes.
-	outcome, err := h.admission.Admit(r.Context(), cmd)
+	outcome, err := h.admission.Admit(spanCtx, cmd)
 	if err != nil {
+		span.SetStatusError("ADMISSION_ERROR")
 		writeMappedError(w, err, corrID)
 		return
 	}
@@ -405,10 +422,16 @@ func writeMappedError(w http.ResponseWriter, err error, corrID application.Corre
 		writeErrorJSON(w, http.StatusForbidden, "FORBIDDEN", "operation not permitted", corrID)
 	case errors.Is(err, application.ErrNotFound):
 		writeErrorJSON(w, http.StatusNotFound, "NOT_FOUND", "resource not found", corrID)
+	case errors.Is(err, application.ErrPayloadPurged):
+		writeErrorJSON(w, http.StatusGone, "PAYLOAD_PURGED", "authorized payload has been purged under retention policy", corrID)
 	case errors.Is(err, application.ErrIdempotencyConflict):
 		writeErrorJSON(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "idempotency key reused with conflicting request body", corrID)
 	case errors.Is(err, application.ErrPipelineDisabled):
 		writeErrorJSON(w, http.StatusConflict, "PIPELINE_DISABLED", "pipeline is disabled for new submissions", corrID)
+	case errors.Is(err, application.ErrStaleGeneration):
+		writeErrorJSON(w, http.StatusConflict, "STALE_GENERATION", "expected generation does not match current failed generation", corrID)
+	case errors.Is(err, application.ErrResultNotReady):
+		writeErrorJSON(w, http.StatusConflict, "RESULT_NOT_READY", "job result is not available in the current job state", corrID)
 	case errors.Is(err, application.ErrInvalidState):
 		writeErrorJSON(w, http.StatusConflict, "INVALID_STATE", "operation not allowed in current state", corrID)
 	case errors.Is(err, application.ErrPayloadTooLarge):
@@ -422,11 +445,17 @@ func writeMappedError(w http.ResponseWriter, err error, corrID application.Corre
 	case errors.Is(err, application.ErrCapacityDrift):
 		writeErrorJSON(w, http.StatusServiceUnavailable, "CAPACITY_UNAVAILABLE", "durable admission paused pending capacity reconciliation", corrID)
 	case errors.Is(err, application.ErrDependencyUnavailable), errors.Is(err, application.ErrAmbiguousCommit):
-		writeErrorJSON(w, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "durable admission temporarily unavailable; retry with identical key and body", corrID)
+		writeErrorJSON(w, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "durable operation temporarily unavailable or commit outcome unresolved", corrID)
+	case errors.Is(err, application.ErrInvalidCursor):
+		writeErrorJSON(w, http.StatusBadRequest, "INVALID_CURSOR", "malformed, expired, or mismatched pagination cursor", corrID)
+	case errors.Is(err, application.ErrInvalidQuery):
+		writeErrorJSON(w, http.StatusBadRequest, "INVALID_QUERY", "invalid query parameter, filter, limit, or time range", corrID)
 	case errors.Is(err, application.ErrInvalidEnvelope):
-		writeErrorJSON(w, http.StatusBadRequest, "INVALID_ENVELOPE", "request violates admission envelope contract", corrID)
+		writeErrorJSON(w, http.StatusBadRequest, "INVALID_ENVELOPE", "request violates envelope contract", corrID)
 	case errors.Is(err, application.ErrInvalidInput):
 		writeErrorJSON(w, http.StatusBadRequest, "INVALID_JSON", "malformed or invalid JSON request", corrID)
+	case errors.Is(err, application.ErrArtifactCorrupt):
+		writeErrorJSON(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error", corrID)
 	default:
 		writeErrorJSON(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error", corrID)
 	}

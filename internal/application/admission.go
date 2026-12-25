@@ -212,6 +212,7 @@ type AdmissionCommand struct {
 	payload       json.RawMessage
 	metadata      map[string]string
 	correlationID CorrelationID
+	traceParent   TraceParent
 	mode          AdmissionMode
 }
 
@@ -311,6 +312,16 @@ func (c AdmissionCommand) Metadata() map[string]string {
 // CorrelationID returns the validated correlation identifier.
 func (c AdmissionCommand) CorrelationID() CorrelationID { return c.correlationID }
 
+// TraceParent returns the validated server-governed W3C traceparent captured at admission, if any.
+// TraceParent is strictly excluded from RequestFingerprint and idempotency matching (Decision V).
+func (c AdmissionCommand) TraceParent() TraceParent { return c.traceParent }
+
+// WithTraceParent returns a copy of the AdmissionCommand carrying a validated W3C TraceParent.
+func (c AdmissionCommand) WithTraceParent(tp TraceParent) AdmissionCommand {
+	c.traceParent = tp
+	return c
+}
+
 // AdmissionStatus distinguishes newly committed durable admission from authorized replay.
 type AdmissionStatus string
 
@@ -324,17 +335,19 @@ const (
 // JobSnapshot is the minimal, transport-independent status snapshot returned by
 // admission and job status query contracts.
 type JobSnapshot struct {
-	JobID               domain.JobID
-	Status              domain.JobState
-	StatusURL           string
-	Pipeline            domain.PipelineID
-	Revision            domain.PipelineRevision
-	CorrelationID       CorrelationID
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
-	ProcessingAttempts  int
-	PublicationAttempts int
-	FailureCode         *string
+	JobID                 domain.JobID
+	Status                domain.JobState
+	StatusURL             string
+	Pipeline              domain.PipelineID
+	Revision              domain.PipelineRevision
+	CorrelationID         CorrelationID
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	ProcessingAttempts    int
+	PublicationAttempts   int
+	ProcessingGeneration  int
+	PublicationGeneration int
+	FailureCode           *string
 }
 
 // AdmissionOutcome carries the classified result of AdmissionPort.Admit.

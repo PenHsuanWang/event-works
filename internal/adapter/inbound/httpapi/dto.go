@@ -21,17 +21,19 @@ type ErrorResponse struct {
 // JobResponse is the bounded transport DTO returned for 202 Created and 200 Replayed
 // admission outcomes as well as minimal job status queries.
 type JobResponse struct {
-	JobID               string  `json:"job_id"`
-	Status              string  `json:"status"`
-	StatusURL           string  `json:"status_url"`
-	Pipeline            string  `json:"pipeline,omitempty"`
-	Revision            string  `json:"revision,omitempty"`
-	CorrelationID       string  `json:"correlation_id,omitempty"`
-	CreatedAt           string  `json:"created_at,omitempty"`
-	UpdatedAt           string  `json:"updated_at,omitempty"`
-	ProcessingAttempts  *int    `json:"processing_attempts,omitempty"`
-	PublicationAttempts *int    `json:"publication_attempts,omitempty"`
-	FailureCode         *string `json:"failure_code,omitempty"`
+	JobID                 string  `json:"job_id"`
+	Status                string  `json:"status"`
+	StatusURL             string  `json:"status_url"`
+	Pipeline              string  `json:"pipeline,omitempty"`
+	Revision              string  `json:"revision,omitempty"`
+	CorrelationID         string  `json:"correlation_id,omitempty"`
+	CreatedAt             string  `json:"created_at,omitempty"`
+	UpdatedAt             string  `json:"updated_at,omitempty"`
+	ProcessingAttempts    *int    `json:"processing_attempts,omitempty"`
+	PublicationAttempts   *int    `json:"publication_attempts,omitempty"`
+	ProcessingGeneration  *int    `json:"processing_generation,omitempty"`
+	PublicationGeneration *int    `json:"publication_generation,omitempty"`
+	FailureCode           *string `json:"failure_code,omitempty"`
 }
 
 func jobResponseFromSnapshot(s application.JobSnapshot) JobResponse {
@@ -42,7 +44,7 @@ func jobResponseFromSnapshot(s application.JobSnapshot) JobResponse {
 		Pipeline:      s.Pipeline.String(),
 		Revision:      s.Revision.String(),
 		CorrelationID: s.CorrelationID.String(),
-		FailureCode:   s.FailureCode,
+		FailureCode:   NormalizePublicFailureCode(s.FailureCode),
 	}
 	if !s.CreatedAt.IsZero() {
 		resp.CreatedAt = s.CreatedAt.UTC().Format(time.RFC3339)
@@ -57,6 +59,14 @@ func jobResponseFromSnapshot(s application.JobSnapshot) JobResponse {
 	if s.PublicationAttempts > 0 || !s.CreatedAt.IsZero() {
 		puba := s.PublicationAttempts
 		resp.PublicationAttempts = &puba
+	}
+	if s.ProcessingGeneration > 0 {
+		pg := s.ProcessingGeneration
+		resp.ProcessingGeneration = &pg
+	}
+	if s.PublicationGeneration > 0 {
+		pubg := s.PublicationGeneration
+		resp.PublicationGeneration = &pubg
 	}
 	return resp
 }
@@ -188,4 +198,81 @@ func trimJSONSpace(raw []byte) []byte {
 
 func isJSONSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// allowedPublicFailureCodes is the explicit allowlist of approved public domain
+// failure codes permitted for HTTP response disclosure (F02-A). Any value absent
+// from this set (including uppercase arbitrary or secret-bearing strings) is
+// normalized to "INTERNAL_FAILURE" without modifying authoritative DB rows.
+var allowedPublicFailureCodes = map[string]struct{}{
+	// Processing / worker / reaper codes:
+	"PIPELINE_REVISION_MISSING":     {},
+	"UNSUPPORTED_PROCESSOR":         {},
+	"PROCESSING_DEADLINE_EXHAUSTED": {},
+	"PROCESSING_BUDGET_EXHAUSTED":   {},
+	"INVALID_PIPELINE_REF":          {},
+	"ATTEMPT_TIMEOUT":               {},
+	"INVALID_INPUT":                 {},
+	"PROCESSOR_PANIC":               {},
+	"PROCESSOR_INVALID_INPUT":       {},
+	"PROCESSOR_CONFIG_ERROR":        {},
+	"PROCESSOR_TRANSIENT":           {},
+	"OUTPUT_TOO_LARGE":              {},
+	"SCHEMA_COMPILE_ERROR":          {},
+	"OUTPUT_SCHEMA_VIOLATION":       {},
+	"INVALID_PARTITION_KEY":         {},
+	"EVENT_ID_GENERATION_FAILED":    {},
+	"EVENT_TOO_LARGE":               {},
+	"EVENT_BUILD_FAILED":            {},
+	"LEASE_EXPIRED_RECOVERED":       {},
+	"LEASE_EXPIRED_EXHAUSTED":       {},
+
+	// Publication / relay / Kafka / reaper codes:
+	"PUBLICATION_DEADLINE_EXHAUSTED":      {},
+	"PUBLICATION_BUDGET_EXHAUSTED":        {},
+	"PUBLICATION_LEASE_EXPIRED_RECOVERED": {},
+	"PUBLICATION_LEASE_EXPIRED_EXHAUSTED": {},
+	"CORRUPT_PUBLICATION_ARTIFACT":        {},
+	"INVALID_BROKER_RECEIPT":              {},
+	"RECEIPT_TOPIC_MISMATCH":              {},
+	"PUBLISH_TRANSIENT":                   {},
+	"PUBLISH_PERMANENT":                   {},
+	"PUBLISH_DELIVERY_TIMEOUT":            {},
+	"TOPIC_NOT_AUTHORIZED":                {},
+	"KAFKA_PRODUCER_UNINITIALIZED":        {},
+	"KAFKA_KEY_INVALID":                   {},
+	"KAFKA_HEADERS_INVALID":               {},
+	"KAFKA_RECORD_TOO_LARGE":              {},
+	"KAFKA_RECEIPT_MISSING":               {},
+	"KAFKA_RECEIPT_INVALID":               {},
+	"KAFKA_DELIVERY_TIMEOUT":              {},
+	"KAFKA_DELIVERY_CANCELED":             {},
+	"KAFKA_BUFFER_FULL":                   {},
+	"KAFKA_CLIENT_CLOSED":                 {},
+	"KAFKA_TOPIC_INVALID":                 {},
+	"KAFKA_ACL_DENIED":                    {},
+	"KAFKA_AUTH_FAILED":                   {},
+	"KAFKA_CONFIG_INCOMPATIBLE":           {},
+	"KAFKA_BROKER_RETRIABLE":              {},
+	"KAFKA_BROKER_REJECTED":               {},
+	"KAFKA_TRANSPORT_ERROR":               {},
+	"KAFKA_BROKER_UNAVAILABLE":            {},
+
+	// Normalized generic fallback:
+	"INTERNAL_FAILURE": {},
+}
+
+// NormalizePublicFailureCode maps raw failure codes strictly against the explicit
+// public domain allowlist (F02-A). Unknown codes (including arbitrary uppercase
+// secret-bearing values) map to "INTERNAL_FAILURE".
+func NormalizePublicFailureCode(raw *string) *string {
+	if raw == nil {
+		return nil
+	}
+	if _, ok := allowedPublicFailureCodes[*raw]; ok {
+		cp := *raw
+		return &cp
+	}
+	fallback := "INTERNAL_FAILURE"
+	return &fallback
 }

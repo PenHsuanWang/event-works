@@ -32,6 +32,7 @@ type AdmitJobRequest struct {
 	Payload                  json.RawMessage
 	Metadata                 map[string]string
 	CorrelationID            CorrelationID
+	TraceParent              TraceParent
 	MaxAttempts              int
 	ProcessingDeadline       time.Duration
 	ReservedBytes            int64
@@ -71,6 +72,7 @@ type JobClaim struct {
 	Payload                   json.RawMessage
 	Metadata                  map[string]string
 	CorrelationID             CorrelationID
+	TraceParent               TraceParent
 	AttemptTotal              int
 	Generation                int
 	GenerationAttempt         int
@@ -128,13 +130,15 @@ type ReapResult struct {
 
 // ProcessingRequeueRequest carries the validated operator processing requeue command for T9.
 type ProcessingRequeueRequest struct {
-	JobID           domain.JobID
-	Actor           PrincipalKey
-	Reason          string
-	NewDeadline     time.Duration
-	ReservedBytes   int64
-	MaxActiveJobs   int64
-	MaxLogicalBytes int64
+	JobID              domain.JobID
+	Actor              PrincipalKey
+	Reason             string
+	ExpectedGeneration int
+	AuditID            AuditID
+	NewDeadline        time.Duration
+	ReservedBytes      int64
+	MaxActiveJobs      int64
+	MaxLogicalBytes    int64
 }
 
 // ResultReconcileStatus distinguishes whether an ambiguous T4 commit confirmed

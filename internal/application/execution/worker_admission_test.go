@@ -483,3 +483,242 @@ func TestAdmissionF06AdvancedStateReconcileAndF07ConcurrentReplayDuringValidatio
 		}
 	})
 }
+
+type recordingWorkerMetrics struct {
+	mu           sync.Mutex
+	procDurs     map[string]int
+	transitions  map[string]int
+	retries      map[string]int
+	leaseLost    map[string]int
+	activeDelta  int
+	activeEvents int
+}
+
+func newRecordingWorkerMetrics() *recordingWorkerMetrics {
+	return &recordingWorkerMetrics{
+		procDurs:    make(map[string]int),
+		transitions: make(map[string]int),
+		retries:     make(map[string]int),
+		leaseLost:   make(map[string]int),
+	}
+}
+
+func (m *recordingWorkerMetrics) ObserveHTTPRequest(string, string, int, time.Duration) {}
+func (m *recordingWorkerMetrics) IncJobAccepted(string)                                 {}
+func (m *recordingWorkerMetrics) IncJobStateTransition(phase, outcome string) {
+	m.mu.Lock()
+	m.transitions[phase+":"+outcome]++
+	m.mu.Unlock()
+}
+func (m *recordingWorkerMetrics) ObserveProcessingDuration(proc, outcome string, _ time.Duration) {
+	m.mu.Lock()
+	m.procDurs[proc+":"+outcome]++
+	m.mu.Unlock()
+}
+func (m *recordingWorkerMetrics) ObservePublicationDuration(string, time.Duration)         {}
+func (m *recordingWorkerMetrics) ObserveJobEndToEndDuration(string, string, time.Duration) {}
+func (m *recordingWorkerMetrics) AddActiveWorkers(delta int) {
+	m.mu.Lock()
+	m.activeDelta += delta
+	m.activeEvents++
+	m.mu.Unlock()
+}
+func (m *recordingWorkerMetrics) AddActivePublishers(int) {}
+func (m *recordingWorkerMetrics) IncRetry(phase, reason string) {
+	m.mu.Lock()
+	m.retries[phase+":"+reason]++
+	m.mu.Unlock()
+}
+func (m *recordingWorkerMetrics) IncLeaseLost(phase, reason string) {
+	m.mu.Lock()
+	m.leaseLost[phase+":"+reason]++
+	m.mu.Unlock()
+}
+func (m *recordingWorkerMetrics) SetDependencyUp(string, bool, time.Time)              {}
+func (m *recordingWorkerMetrics) SetBacklogSnapshot(application.BacklogSnapshot, bool) {}
+
+type stubReapExecStore struct {
+	stubExecStore
+	reapOnce atomic.Bool
+	reapRes  application.ReapResult
+}
+
+func (s *stubReapExecStore) ReapExpiredAndExhausted(context.Context, int) (application.ReapResult, error) {
+	if s.reapOnce.CompareAndSwap(false, true) {
+		return s.reapRes, nil
+	}
+	return application.ReapResult{}, nil
+}
+
+func TestF04WorkerPoolCompleteMetricsInstrumentationAndReaper(t *testing.T) {
+	pipe, _ := domain.ParsePipelineID("default-transform")
+	rev, _ := domain.ParsePipelineRevision("1")
+	procKey, _ := domain.NewProcessorKey("test-proc", "1")
+	owner, _ := application.NewPrincipalKey("https://idp.test", "alice")
+	jobID, _ := domain.ParseJobID("job_f04_metrics")
+	corrID, _ := application.ParseCorrelationID("corr_f04")
+
+	snap := application.PipelineRevisionSnapshot{
+		Pipeline:               pipe,
+		Revision:               rev,
+		Processor:              procKey,
+		InputSchemaID:          "in",
+		OutputSchemaID:         "out",
+		OutputSchemaDigest:     "digest",
+		EventType:              "demo.processed",
+		EventSchemaVersion:     application.CanonicalEventSchemaVersion,
+		EventSource:            application.CanonicalEventSource,
+		Topic:                  "eventworks.test.processed.v1",
+		KeyField:               "entity_id",
+		MaxProcessingAttempts:  3,
+		ProcessingDeadline:     time.Minute,
+		MaxPublicationAttempts: 3,
+		PublicationDeadline:    time.Minute,
+		MaxResultBytes:         1024,
+		MaxEventValueBytes:     4096,
+	}
+	now := time.Now().UTC()
+	baseClaim := application.JobClaim{
+		JobID:              jobID,
+		Owner:              owner,
+		Pipeline:           pipe,
+		Revision:           rev,
+		Payload:            json.RawMessage(`{"entity_id":"e1","value":1}`),
+		CorrelationID:      corrID,
+		AttemptTotal:       1,
+		Generation:         1,
+		GenerationAttempt:  1,
+		MaxAttempts:        3,
+		LeaseOwner:         "w1",
+		LeaseFence:         1,
+		LeaseUntil:         now.Add(30 * time.Second),
+		ProcessingDeadline: now.Add(time.Minute),
+		DBNow:              now,
+	}
+
+	makePool := func(t *testing.T, procFn func(context.Context, application.ProcessInput) (application.ProcessResult, error), store application.JobExecutionStore, m *recordingWorkerMetrics) *execution.WorkerPool {
+		t.Helper()
+		reg, err := application.NewProcessorRegistry([]application.ProcessorRegistration{
+			{Key: procKey, Processor: funcProc(procFn)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool, err := execution.NewWorkerPool(execution.WorkerPoolConfig{
+			WorkerOwner:     "w1",
+			WorkerSlots:     2,
+			ClaimBatchSize:  1,
+			PollInterval:    15 * time.Millisecond,
+			AttemptTimeout:  100 * time.Millisecond,
+			LeaseDuration:   150 * time.Millisecond,
+			RenewalInterval: 30 * time.Millisecond,
+			ReapInterval:    15 * time.Millisecond,
+			ReapBatchSize:   10,
+			RetryBaseDelay:  time.Millisecond,
+			RetryMaxDelay:   10 * time.Millisecond,
+			MaxLogicalBytes: 1 << 20,
+			Metrics:         m,
+		}, store, &stubPipelineStore{snap: snap, enabled: true}, reg, stubSchemaCompiler{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pool
+	}
+
+	// 1. Retryable transient error -> retryable_failure duration + transition + IncRetry.
+	m1 := newRecordingWorkerMetrics()
+	st1 := &stubExecStore{}
+	p1 := makePool(t, func(context.Context, application.ProcessInput) (application.ProcessResult, error) {
+		return application.ProcessResult{}, application.ErrProcessingFailed
+	}, st1, m1)
+	if err := p1.ProcessClaim(context.Background(), baseClaim); err != nil {
+		t.Fatalf("transient ProcessClaim: %v", err)
+	}
+	if m1.procDurs["test-proc:retryable_failure"] != 1 || m1.transitions["processing:retryable_failure"] != 1 || m1.retries["processing:transient_error"] != 1 || m1.activeDelta != 0 {
+		t.Fatalf("transient metrics mismatch: durs=%v trans=%v retries=%v activeDelta=%d", m1.procDurs, m1.transitions, m1.retries, m1.activeDelta)
+	}
+
+	// 2. Permanent input failure -> permanent_failure duration + transition, ZERO IncRetry.
+	m2 := newRecordingWorkerMetrics()
+	st2 := &stubExecStore{}
+	p2 := makePool(t, func(context.Context, application.ProcessInput) (application.ProcessResult, error) {
+		return application.ProcessResult{}, application.ErrInvalidInput
+	}, st2, m2)
+	if err := p2.ProcessClaim(context.Background(), baseClaim); err != nil {
+		t.Fatalf("permanent ProcessClaim: %v", err)
+	}
+	if m2.procDurs["test-proc:permanent_failure"] != 1 || m2.transitions["processing:permanent_failure"] != 1 || len(m2.retries) != 0 {
+		t.Fatalf("permanent metrics mismatch: durs=%v trans=%v retries=%v", m2.procDurs, m2.transitions, m2.retries)
+	}
+
+	// 3. Attempt timeout -> timeout duration + IncRetry("processing:attempt_timeout").
+	m3 := newRecordingWorkerMetrics()
+	st3 := &stubExecStore{}
+	p3 := makePool(t, func(ctx context.Context, _ application.ProcessInput) (application.ProcessResult, error) {
+		<-ctx.Done()
+		return application.ProcessResult{}, ctx.Err()
+	}, st3, m3)
+	if err := p3.ProcessClaim(context.Background(), baseClaim); err != nil {
+		t.Fatalf("timeout ProcessClaim: %v", err)
+	}
+	if m3.procDurs["test-proc:timeout"] != 1 || m3.retries["processing:attempt_timeout"] != 1 {
+		t.Fatalf("timeout metrics mismatch: durs=%v retries=%v", m3.procDurs, m3.retries)
+	}
+
+	// 4. Cooperative shutdown cancellation -> canceled duration ONLY (no retry, no permanent_failure).
+	m4 := newRecordingWorkerMetrics()
+	st4 := &stubExecStore{}
+	p4 := makePool(t, func(ctx context.Context, _ application.ProcessInput) (application.ProcessResult, error) {
+		<-ctx.Done()
+		return application.ProcessResult{}, ctx.Err()
+	}, st4, m4)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	if err := p4.ProcessClaim(cancelCtx, baseClaim); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ProcessClaim = %v, want context.Canceled", err)
+	}
+	if m4.procDurs["test-proc:canceled"] != 1 || len(m4.transitions) != 0 || len(m4.retries) != 0 {
+		t.Fatalf("canceled metrics mismatch: durs=%v trans=%v retries=%v", m4.procDurs, m4.transitions, m4.retries)
+	}
+
+	// 5. T4 ambiguous reconciled CommittedByOtherAttempt -> stale_lease + IncLeaseLost, ZERO duplicate "processed".
+	m5 := newRecordingWorkerMetrics()
+	st5 := &stubExecStore{
+		commitErr:       application.ErrAmbiguousCommit,
+		reconcileResult: application.ResultCommitReconciliation{Status: application.ResultReconcileCommittedByOtherAttempt},
+	}
+	p5 := makePool(t, func(_ context.Context, _ application.ProcessInput) (application.ProcessResult, error) {
+		return application.NewProcessResult(json.RawMessage(`{"entity_id":"e1","processed_value":2}`), nil)
+	}, st5, m5)
+	if err := p5.ProcessClaim(context.Background(), baseClaim); !errors.Is(err, application.ErrStaleLease) {
+		t.Fatalf("T4 other-attempt ProcessClaim = %v, want ErrStaleLease", err)
+	}
+	if m5.procDurs["test-proc:stale_lease"] != 1 || m5.leaseLost["processing:stale_fence"] != 1 || m5.transitions["processing:processed"] != 0 {
+		t.Fatalf("T4 other-attempt metrics mismatch: durs=%v leaseLost=%v trans=%v", m5.procDurs, m5.leaseLost, m5.transitions)
+	}
+
+	// 6. Reaper recovery and exhaustion metrics via RunWithDrain.
+	m6 := newRecordingWorkerMetrics()
+	st6 := &stubReapExecStore{
+		reapRes: application.ReapResult{RecoveredExpiredCount: 2, FailedExpiredCount: 1, FailedPreClaimCount: 1},
+	}
+	p6 := makePool(t, func(_ context.Context, _ application.ProcessInput) (application.ProcessResult, error) {
+		return application.NewProcessResult(json.RawMessage(`{"entity_id":"e1","processed_value":2}`), nil)
+	}, st6, m6)
+	runCtx, stopRun := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer stopRun()
+	_ = p6.RunWithDrain(runCtx, runCtx)
+	if m6.transitions["reaper:reaped_recovered"] != 2 || m6.transitions["reaper:reaped_failed"] != 2 ||
+		m6.retries["reaper:reaper_recovery"] != 2 || m6.leaseLost["reaper:lease_expired"] != 3 {
+		t.Fatalf("reaper metrics mismatch: trans=%v retries=%v leaseLost=%v", m6.transitions, m6.retries, m6.leaseLost)
+	}
+}
+
+type funcProc func(context.Context, application.ProcessInput) (application.ProcessResult, error)
+
+func (f funcProc) Process(ctx context.Context, in application.ProcessInput) (application.ProcessResult, error) {
+	return f(ctx, in)
+}

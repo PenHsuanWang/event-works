@@ -1,6 +1,6 @@
 # Engineering roadmap and release gates
 
-Status as of master `1987892eb2379bdb5bc178951dacb28183470bcf` (PR #8 / EW-PR04 merged); EW-PR05 + EW-PR05-FIX is an implementation candidate on `feature/ew-pr05-kafka-outbox`. Detailed PR06+ sequencing still requires review. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
+Status as of master `ad22238830917154a121f48e3dbf546a020b3833` (PR #9 / EW-PR05 merged under explicit owner instruction without remote CI verification); EW-PR06 is an implementation candidate on `feature/ew-pr06-operations`. Detailed PR07+ sequencing still requires review. Sequence, not calendar commitments. Each package requires bounded scope, current base, explicit acceptance, review and evidence. Do not mark a planned item complete based on docs.
 
 | Work package | Scope | Exit gate | State |
 |---|---|---|---|
@@ -12,8 +12,8 @@ Status as of master `1987892eb2379bdb5bc178951dacb28183470bcf` (PR #8 / EW-PR04 
 | [EW-PR02](engineering/work-packages/ew-pr02.md) | Domain, processor interface/registry and reference processors | pure Go invariant/registry/transform tests, dependency boundary | merged PR #6 (`23311be`); master CI PASS |
 | [EW-PR03](engineering/work-packages/ew-pr03.md) | REST semantic contract, validation, auth/authorization, idempotency contract | negative/security/contract tests; no public unfinished admission | merged PR #7 (`4687656`; live route off) |
 | [EW-PR04](engineering/work-packages/ew-pr04.md) | PostgreSQL migrations, durable admission, worker, leases/fencing, minimum atomic outbox storage (ADR-006 PR04) | transaction rollback, restart, concurrent claims, atomic result/outbox; isolated admission semantics | merged PR #8 (`1987892`); PR CI #15 PASS; real PG 16.13 Q-04A–E PASS |
-| [EW-PR05](engineering/work-packages/ew-pr05.md) | franz-go relay, delivery receipt, integrated explicit business activation | real test broker, outage, ACK/SQL crash window, immutable retry, stable ID, real durable 202 | candidate on `feature/ew-pr05-kafka-outbox` (real PG 16.13 + Kafka 3.9.0 Q-05A–D, ACL & `SIGKILL` PASS; default OFF; container rebuild pending) |
-| [EW-PR06](engineering/work-packages/ew-pr06.md) | Telemetry, health policy, operations APIs | redaction, cardinality, query authorization, useful correlation | planned |
+| [EW-PR05](engineering/work-packages/ew-pr05.md) | franz-go relay, delivery receipt, integrated explicit business activation | real test broker, outage, ACK/SQL crash window, immutable retry, stable ID, real durable 202 | merged PR #9 (`ad22238`; remote CI unverified; real Kafka 3.9.0 verified at `29640a4`; latest-HEAD Kafka rerun & container rebuild pending) |
+| [EW-PR06](engineering/work-packages/ew-pr06.md) | Telemetry, health policy, operations APIs | redaction, cardinality, query authorization, useful correlation | candidate on `feature/ew-pr06-operations` (real PG 16.13 + HTTP + Prometheus/OTLP Q-06A/B PASS; default OFF; latest-HEAD Kafka rerun & container rebuild pending) |
 | [EW-PR07](engineering/work-packages/ew-pr07.md) | VM/Compose and application-only K8s, capacity/fault/security acceptance | reproducible real integration, load/soak/recovery, agreed SLO | planned |
 | [EW-PR08](engineering/work-packages/ew-pr08.md) | Future React UI | separate design approval and backend contracts | deferred |
 
@@ -21,4 +21,4 @@ M0 foundation (PR01, docs parallel); M1 core processing/admission (PR02–04); M
 
 Proposed defaults and owner gates are in [decision register](design/decisions.md). Open decisions and owner gates: authentication mechanism/principal scope (PR03), schema version/canonical fingerprint (PR03/04), retention/limits/lease (PR04), Kafka auth/topic/key and ordering/retry policy (PR05), ops authorization/SLO (PR06/07), UI hosting (PR08), license/IP (owner); repository baseline ruleset verified active, see [GitHub setup](github-setup.md). Do not resolve by inventing corporate settings.
 
-Next bounded implementation after EW-PR05 review/merge: [EW-PR06](engineering/work-packages/ew-pr06.md) (telemetry, health policy, and operations APIs), subject to applicable decision gates and outstanding container qualification closure. Use [task packet](engineering/templates/task-packet.md) for new packages and [delivery report](engineering/templates/delivery-report.md) for evidence.
+Next bounded implementation after EW-PR06 review/merge: [EW-PR07](engineering/work-packages/ew-pr07.md) (VM/Compose and application-only Kubernetes deployment, capacity/fault/security qualification, physical retention & SLO gates), subject to closing outstanding container and real Kafka qualification gates. Use [task packet](engineering/templates/task-packet.md) for new packages and [delivery report](engineering/templates/delivery-report.md) for evidence.

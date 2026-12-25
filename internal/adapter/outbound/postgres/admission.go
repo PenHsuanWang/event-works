@@ -239,13 +239,19 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 			return application.ErrCapacityExceeded
 		}
 
+		var tpVal *string
+		if !req.TraceParent.IsZero() {
+			s := req.TraceParent.String()
+			tpVal = &s
+		}
+
 		deadlineSecs := req.ProcessingDeadline.Seconds()
 		var createdAt, updatedAt time.Time
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO eventworks.jobs (
 				id, principal_issuer, principal_subject,
 				pipeline_id, pipeline_revision,
-				input_bytes, metadata, correlation_id,
+				input_bytes, metadata, correlation_id, traceparent,
 				status,
 				process_attempt_total, process_generation, process_generation_attempt,
 				max_attempts,
@@ -255,14 +261,14 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 			) VALUES (
 				$1, $2, $3,
 				$4, $5,
-				$6, $7, $8,
+				$6, $7, $8, $9,
 				'ACCEPTED',
 				0, 1, 0,
-				$9,
-				clock_timestamp() + make_interval(secs => $10),
+				$10,
+				clock_timestamp() + make_interval(secs => $11),
 				clock_timestamp(),
 				NULL, 0, NULL,
-				$11, $12, 0
+				$12, $13, 0
 			)
 			RETURNING created_at, updated_at`,
 			req.JobID.String(),
@@ -273,6 +279,7 @@ func (s *Store) CommitAdmission(ctx context.Context, req application.AdmitJobReq
 			[]byte(req.Payload),
 			metaJSON,
 			req.CorrelationID.String(),
+			tpVal,
 			req.MaxAttempts,
 			deadlineSecs,
 			inputLen,
@@ -413,6 +420,8 @@ func (s *Store) GetJobWithOwner(ctx context.Context, jobID domain.JobID) (applic
 		updatedAt   time.Time
 		procAtt     int
 		pubAtt      int
+		procGen     int
+		pubGen      int
 		failureCode *string
 	)
 	err := s.pool.QueryRow(opCtx, `
@@ -428,6 +437,8 @@ func (s *Store) GetJobWithOwner(ctx context.Context, jobID domain.JobID) (applic
 			j.updated_at,
 			j.process_attempt_total,
 			COALESCE(p.attempt_total, 0),
+			j.process_generation,
+			COALESCE(p.generation, 0),
 			j.failure_code
 		FROM eventworks.jobs j
 		LEFT JOIN eventworks.publications p ON p.job_id = j.id
@@ -435,7 +446,7 @@ func (s *Store) GetJobWithOwner(ctx context.Context, jobID domain.JobID) (applic
 		jobID.String(),
 	).Scan(
 		&jobIDStr, &issuer, &subject, &pipeStr, &revStr, &statusStr, &corrStr,
-		&createdAt, &updatedAt, &procAtt, &pubAtt, &failureCode,
+		&createdAt, &updatedAt, &procAtt, &pubAtt, &procGen, &pubGen, &failureCode,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -443,10 +454,16 @@ func (s *Store) GetJobWithOwner(ctx context.Context, jobID domain.JobID) (applic
 		}
 		return application.JobSnapshot{}, application.ResourceOwnership{}, mapPgError(err)
 	}
-	return buildJobSnapshotAndOwner(
+	snap, owner, err := buildJobSnapshotAndOwner(
 		jobIDStr, issuer, subject, pipeStr, revStr, statusStr, corrStr,
 		createdAt, updatedAt, procAtt, pubAtt, failureCode,
 	)
+	if err != nil {
+		return application.JobSnapshot{}, application.ResourceOwnership{}, err
+	}
+	snap.ProcessingGeneration = procGen
+	snap.PublicationGeneration = pubGen
+	return snap, owner, nil
 }
 
 func validateAdmitJobRequest(req application.AdmitJobRequest) error {
