@@ -143,6 +143,18 @@ func OpenMigratorPool(ctx context.Context, cfg MigratorConfig) (*pgxpool.Pool, e
 	return pool, nil
 }
 
+// MigrationFaultHooks provides optional test-only deterministic fault injection
+// hooks for real PostgreSQL migration and transactional grant testing (F08).
+// Leave nil in production.
+type MigrationFaultHooks struct {
+	// AfterMigrationCommitAmbiguous fires after a migration version commits,
+	// simulating an uncertain client-side commit acknowledgement.
+	AfterMigrationCommitAmbiguous func(version int) error
+	// BeforeGrantCommit fires inside the runtime grant transaction after
+	// effective privilege verification and before COMMIT.
+	BeforeGrantCommit func(ctx context.Context) error
+}
+
 // MigrateAndGrantOptions configures the full advisory-locked migration, ledger
 // verification, and optional transactional runtime-role grant workflow.
 type MigrateAndGrantOptions struct {
@@ -151,6 +163,7 @@ type MigrateAndGrantOptions struct {
 	RuntimeRole      string
 	LockTimeout      time.Duration
 	StatementTimeout time.Duration
+	Hooks            *MigrationFaultHooks
 }
 
 // MigrateResult reports the verified schema version and grant state after a
@@ -159,6 +172,186 @@ type MigrateResult struct {
 	CurrentVersion     int
 	AppliedVersions    []int
 	RuntimeRoleGranted string
+}
+
+// RuntimePrivilegeSpec defines the exact approved effective PostgreSQL object
+// permission matrix for the least-privilege runtime role on schema v5 (F02).
+type RuntimePrivilegeSpec struct {
+	Table             string
+	AllowSelect       bool
+	AllowTableInsert  bool
+	AllowTableUpdate  bool
+	AllowedInsertCols []string
+	DeniedInsertCols  []string
+	AllowedUpdateCols []string
+	DeniedUpdateCols  []string
+}
+
+// ApprovedRuntimePrivilegeMatrix returns the canonical schema-v5 effective
+// table and column privilege matrix enforced before committing runtime grants (F02).
+func ApprovedRuntimePrivilegeMatrix() []RuntimePrivilegeSpec {
+	return []RuntimePrivilegeSpec{
+		{
+			Table:            "schema_migrations",
+			AllowSelect:      true,
+			AllowTableInsert: false,
+			AllowTableUpdate: false,
+		},
+		{
+			Table:            "pipeline_revisions",
+			AllowSelect:      true,
+			AllowTableInsert: true,
+			AllowTableUpdate: false,
+		},
+		{
+			Table:            "pipeline_activations",
+			AllowSelect:      true,
+			AllowTableInsert: true,
+			AllowTableUpdate: true,
+		},
+		{
+			Table:            "config_activation_state",
+			AllowSelect:      true,
+			AllowTableInsert: false,
+			AllowTableUpdate: false,
+			AllowedUpdateCols: []string{
+				"generation",
+				"config_digest",
+				"updated_at",
+			},
+			DeniedUpdateCols: []string{
+				"id",
+			},
+		},
+		{
+			Table:            "jobs",
+			AllowSelect:      true,
+			AllowTableInsert: false,
+			AllowTableUpdate: false,
+			AllowedInsertCols: []string{
+				"id",
+				"principal_issuer",
+				"principal_subject",
+				"pipeline_id",
+				"pipeline_revision",
+				"input_bytes",
+				"metadata",
+				"correlation_id",
+				"traceparent",
+				"status",
+				"process_attempt_total",
+				"process_generation",
+				"process_generation_attempt",
+				"max_attempts",
+				"processing_deadline",
+				"next_at",
+				"lease_owner",
+				"lease_fence",
+				"lease_until",
+				"input_bytes_len",
+				"reserved_bytes",
+				"committed_bytes",
+				"failure_code",
+				"failure_retryable",
+				"created_at",
+				"updated_at",
+			},
+			DeniedInsertCols: []string{
+				"input_purged_at",
+				"result_purged_at",
+			},
+			AllowedUpdateCols: []string{
+				"status",
+				"process_attempt_total",
+				"process_generation",
+				"process_generation_attempt",
+				"processing_deadline",
+				"next_at",
+				"lease_owner",
+				"lease_fence",
+				"lease_until",
+				"reserved_bytes",
+				"committed_bytes",
+				"failure_code",
+				"failure_retryable",
+				"updated_at",
+			},
+			DeniedUpdateCols: []string{
+				"id",
+				"principal_issuer",
+				"principal_subject",
+				"pipeline_id",
+				"pipeline_revision",
+				"input_bytes",
+				"metadata",
+				"correlation_id",
+				"traceparent",
+				"max_attempts",
+				"input_bytes_len",
+				"created_at",
+				"input_purged_at",
+				"result_purged_at",
+			},
+		},
+		{
+			Table:            "idempotency_keys",
+			AllowSelect:      true,
+			AllowTableInsert: true,
+			AllowTableUpdate: false,
+		},
+		{
+			Table:            "results",
+			AllowSelect:      true,
+			AllowTableInsert: true,
+			AllowTableUpdate: false,
+		},
+		{
+			Table:            "publications",
+			AllowSelect:      true,
+			AllowTableInsert: true,
+			AllowTableUpdate: false,
+			AllowedUpdateCols: []string{
+				"state",
+				"attempt_total",
+				"generation",
+				"generation_attempt",
+				"deadline",
+				"next_at",
+				"lease_owner",
+				"lease_fence",
+				"lease_until",
+				"ack_topic",
+				"ack_partition",
+				"ack_offset",
+				"ack_at",
+				"failure_code",
+				"failure_retryable",
+				"updated_at",
+			},
+			DeniedUpdateCols: []string{
+				"event_id",
+				"job_id",
+				"topic",
+				"partition_key",
+				"value_bytes",
+				"headers",
+				"max_attempts",
+				"created_at",
+			},
+		},
+		{
+			Table:            "job_history",
+			AllowSelect:      true,
+			AllowTableInsert: true,
+			AllowTableUpdate: false,
+		},
+		{
+			Table:            "capacity",
+			AllowSelect:      true,
+			AllowTableInsert: false,
+			AllowTableUpdate: true,
+		},
+	}
 }
 
 // Migrate applies all unapplied versioned *.sql migrations from migrationsFS in
@@ -194,7 +387,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) (int, 
 	}
 	defer releaseMigrationAdvisoryLock(conn)
 
-	ver, _, err := migrateOnLockedConn(ctx, conn, files)
+	ver, _, err := migrateOnLockedConn(ctx, conn, files, nil)
 	return ver, err
 }
 
@@ -206,7 +399,9 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) (int, 
 //  3. Full expected migration ledger verification (every embedded migration
 //     1..ExpectedVersion present with exact SHA-256 checksum).
 //  4. Optional transactional runtime-role privilege safety inspection (including
-//     inherited pg_auth_members memberships) and atomic least-privilege grants.
+//     direct/inherited/SET ROLE memberships, schema & object ownership, PUBLIC
+//     exposure, and PostgreSQL effective-privilege matrix verification BEFORE
+//     COMMIT) and atomic least-privilege grants.
 func ApplyMigrationsAndGrants(ctx context.Context, pool *pgxpool.Pool, opts MigrateAndGrantOptions) (MigrateResult, error) {
 	if pool == nil || opts.MigrationsFS == nil {
 		return MigrateResult{}, fmt.Errorf("migrate requires non-nil pool and fs: %w", application.ErrInvalidConfig)
@@ -258,7 +453,7 @@ func ApplyMigrationsAndGrants(ctx context.Context, pool *pgxpool.Pool, opts Migr
 	}
 	defer releaseMigrationAdvisoryLock(conn)
 
-	currentVersion, appliedVersions, err := migrateOnLockedConn(ctx, conn, files)
+	currentVersion, appliedVersions, err := migrateOnLockedConn(ctx, conn, files, opts.Hooks)
 	if err != nil {
 		return MigrateResult{}, err
 	}
@@ -272,7 +467,7 @@ func ApplyMigrationsAndGrants(ctx context.Context, pool *pgxpool.Pool, opts Migr
 	}
 
 	if opts.RuntimeRole != "" {
-		if err := applyRuntimeGrantsOnLockedConn(ctx, conn, opts.RuntimeRole); err != nil {
+		if err := applyRuntimeGrantsOnLockedConn(ctx, conn, opts.RuntimeRole, opts.Hooks); err != nil {
 			return MigrateResult{}, err
 		}
 		res.RuntimeRoleGranted = opts.RuntimeRole
@@ -287,7 +482,7 @@ func releaseMigrationAdvisoryLock(conn *pgxpool.Conn) {
 	_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey)
 }
 
-func migrateOnLockedConn(ctx context.Context, conn *pgxpool.Conn, files []migrationFile) (int, []int, error) {
+func migrateOnLockedConn(ctx context.Context, conn *pgxpool.Conn, files []migrationFile, hooks *MigrationFaultHooks) (int, []int, error) {
 	// Bootstrap schema_migrations ledger cleanly before reading applied versions.
 	bootstrapSQL := `
 		CREATE SCHEMA IF NOT EXISTS eventworks;
@@ -356,6 +551,11 @@ func migrateOnLockedConn(ctx context.Context, conn *pgxpool.Conn, files []migrat
 		if err := tx.Commit(ctx); err != nil {
 			return currentVersion, newlyApplied, classifyMigrationCommitError(fmt.Sprintf("commit migration %d", mf.version), err)
 		}
+		if hooks != nil && hooks.AfterMigrationCommitAmbiguous != nil {
+			if hErr := hooks.AfterMigrationCommitAmbiguous(mf.version); hErr != nil {
+				return currentVersion, newlyApplied, classifyMigrationCommitError(fmt.Sprintf("commit migration %d", mf.version), hErr)
+			}
+		}
 		currentVersion = mf.version
 		newlyApplied = append(newlyApplied, mf.version)
 	}
@@ -414,7 +614,7 @@ func verifyMigrationLedgerOnConn(ctx context.Context, conn *pgxpool.Conn, files 
 	return nil
 }
 
-func applyRuntimeGrantsOnLockedConn(ctx context.Context, conn *pgxpool.Conn, runtimeRole string) error {
+func applyRuntimeGrantsOnLockedConn(ctx context.Context, conn *pgxpool.Conn, runtimeRole string, hooks *MigrationFaultHooks) error {
 	grantSQL, err := GrantRuntimeRoleSQL(runtimeRole)
 	if err != nil {
 		return err
@@ -423,17 +623,33 @@ func applyRuntimeGrantsOnLockedConn(ctx context.Context, conn *pgxpool.Conn, run
 	if err != nil {
 		return mapPgError(err)
 	}
-	if err := verifyRuntimeRoleSafeTx(ctx, tx, runtimeRole); err != nil {
+	rollback := func() {
 		rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = tx.Rollback(rbCtx)
 		rbCancel()
+	}
+
+	roleTree, err := verifyRuntimeRoleSafeTx(ctx, tx, runtimeRole)
+	if err != nil {
+		rollback()
 		return err
 	}
 	if _, err := tx.Exec(ctx, grantSQL); err != nil {
-		rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = tx.Rollback(rbCtx)
-		rbCancel()
+		rollback()
 		return fmt.Errorf("apply runtime role grants: %w", mapPgError(err))
+	}
+	// F02: Verify actual effective PostgreSQL privileges across runtimeRole,
+	// every inherited or SET ROLE-capable member role, and PUBLIC BEFORE commit.
+	// Never silently revoke PUBLIC or unrelated roles; fail closed on mismatch.
+	if err := verifyEffectiveRuntimePrivilegesTx(ctx, tx, runtimeRole, roleTree); err != nil {
+		rollback()
+		return err
+	}
+	if hooks != nil && hooks.BeforeGrantCommit != nil {
+		if err := hooks.BeforeGrantCommit(ctx); err != nil {
+			rollback()
+			return mapPgError(err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return classifyMigrationCommitError("commit runtime role grants", err)
@@ -442,35 +658,33 @@ func applyRuntimeGrantsOnLockedConn(ctx context.Context, conn *pgxpool.Conn, run
 }
 
 // verifyRuntimeRoleSafeTx confirms that runtimeRole exists, is distinct from the
-// active migrator identity and eventworks schema owner, and holds no privileged
-// role attributes directly or via inherited pg_auth_members role chains.
-func verifyRuntimeRoleSafeTx(ctx context.Context, tx pgx.Tx, runtimeRole string) error {
+// active migrator identity and eventworks schema/object owners, and holds no
+// privileged role attributes directly or via inherited or SET ROLE-capable
+// pg_auth_members chains. Returns all reachable role names (including runtimeRole).
+func verifyRuntimeRoleSafeTx(ctx context.Context, tx pgx.Tx, runtimeRole string) ([]string, error) {
 	var currentUser, sessionUser, schemaOwner string
 	if err := tx.QueryRow(ctx, `
 		SELECT current_user::text,
 		       session_user::text,
 		       COALESCE((SELECT pg_get_userbyid(nspowner)::text FROM pg_namespace WHERE nspname = 'eventworks'), '')
 	`).Scan(&currentUser, &sessionUser, &schemaOwner); err != nil {
-		return mapPgError(err)
+		return nil, mapPgError(err)
 	}
 	if runtimeRole == currentUser || runtimeRole == sessionUser || (schemaOwner != "" && runtimeRole == schemaOwner) {
-		return fmt.Errorf("runtime role %q must not equal migration user or eventworks schema owner: %w",
+		return nil, fmt.Errorf("runtime role %q must not equal migration user or eventworks schema owner: %w",
 			runtimeRole, application.ErrInvalidConfig)
 	}
 
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, runtimeRole).Scan(&exists); err != nil {
-		return mapPgError(err)
+		return nil, mapPgError(err)
 	}
 	if !exists {
-		return fmt.Errorf("runtime role %q does not exist: %w", runtimeRole, application.ErrInvalidConfig)
+		return nil, fmt.Errorf("runtime role %q does not exist: %w", runtimeRole, application.ErrInvalidConfig)
 	}
 
-	// Recursive CTE inspects the target role and every inherited role membership
-	// for administrative, superuser, DDL, RLS-bypass, replication, or built-in
-	// server/data-bypass privileges, as well as ownership of the eventworks schema.
-	var privilegedRoleCount int
-	err := tx.QueryRow(ctx, `
+	// Recursive CTE traverses ALL pg_auth_members edges (both INHERIT and SET ROLE-capable).
+	rows, err := tx.Query(ctx, `
 		WITH RECURSIVE role_tree AS (
 			SELECT oid, rolname, rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolreplication
 			FROM pg_roles
@@ -481,37 +695,325 @@ func verifyRuntimeRoleSafeTx(ctx context.Context, tx pgx.Tx, runtimeRole string)
 			JOIN role_tree rt ON m.member = rt.oid
 			JOIN pg_roles r ON m.roleid = r.oid
 		)
-		SELECT COUNT(*)
-		FROM role_tree
-		WHERE rolsuper
-		   OR rolcreaterole
-		   OR rolcreatedb
-		   OR rolbypassrls
-		   OR rolreplication
-		   OR rolname = $2
-		   OR rolname = $3
-		   OR ($4 <> '' AND rolname = $4)
-		   OR rolname IN (
-			   'pg_execute_server_program',
-			   'pg_read_server_files',
-			   'pg_write_server_files',
-			   'pg_read_all_data',
-			   'pg_write_all_data',
-			   'pg_read_all_settings',
-			   'pg_read_all_stats',
-			   'pg_stat_scan_tables',
-			   'pg_monitor',
-			   'pg_checkpoint',
-			   'pg_maintain'
-		   )
-	`, runtimeRole, currentUser, sessionUser, schemaOwner).Scan(&privilegedRoleCount)
+		SELECT rt.rolname,
+		       (
+			       rt.rolsuper
+			    OR rt.rolcreaterole
+			    OR rt.rolcreatedb
+			    OR rt.rolbypassrls
+			    OR rt.rolreplication
+			    OR rt.rolname = $2
+			    OR rt.rolname = $3
+			    OR ($4 <> '' AND rt.rolname = $4)
+			    OR rt.rolname IN (
+				    'pg_execute_server_program',
+				    'pg_read_server_files',
+				    'pg_write_server_files',
+				    'pg_read_all_data',
+				    'pg_write_all_data',
+				    'pg_read_all_settings',
+				    'pg_read_all_stats',
+				    'pg_stat_scan_tables',
+				    'pg_monitor',
+				    'pg_checkpoint',
+				    'pg_maintain'
+			    )
+			    OR EXISTS (
+				    SELECT 1
+				    FROM pg_class c
+				    JOIN pg_namespace n ON n.oid = c.relnamespace
+				    WHERE n.nspname = 'eventworks'
+				      AND c.relowner = rt.oid
+			    )
+		       ) AS is_forbidden
+		FROM role_tree rt
+		ORDER BY rt.rolname ASC
+	`, runtimeRole, currentUser, sessionUser, schemaOwner)
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	defer rows.Close()
+
+	var roles []string
+	for rows.Next() {
+		var rname string
+		var forbidden bool
+		if err := rows.Scan(&rname, &forbidden); err != nil {
+			return nil, mapPgError(err)
+		}
+		if forbidden {
+			return nil, fmt.Errorf("runtime role %q holds or can assume forbidden administrative/owner role %q: %w",
+				runtimeRole, rname, application.ErrInvalidConfig)
+		}
+		roles = append(roles, rname)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPgError(err)
+	}
+	if len(roles) == 0 {
+		return nil, fmt.Errorf("runtime role %q resolved empty role tree: %w", runtimeRole, application.ErrInvalidConfig)
+	}
+	return roles, nil
+}
+
+// verifyEffectiveRuntimePrivilegesTx inspects actual effective PostgreSQL
+// privileges inside the grant transaction BEFORE COMMIT (F02):
+//   - PUBLIC must hold zero schema, table, or sequence privileges in eventworks.
+//   - runtimeRole and every reachable role (inherited or SET ROLE-capable) must
+//     never hold schema CREATE, or DELETE/TRUNCATE/REFERENCES/TRIGGER on any
+//     eventworks table, or UPDATE on immutable/privileged columns, or INSERT on
+//     privileged purge tombstones.
+//   - runtimeRole must hold every required SELECT/INSERT/UPDATE/USAGE grant in
+//     ApprovedRuntimePrivilegeMatrix().
+func verifyEffectiveRuntimePrivilegesTx(ctx context.Context, tx pgx.Tx, runtimeRole string, roleTree []string) error {
+	// 1. PUBLIC must hold zero schema privileges on eventworks (fail closed; never silently revoke PUBLIC).
+	var pubSchemaPriv bool
+	if err := tx.QueryRow(ctx, `
+		SELECT has_schema_privilege('public', 'eventworks', 'USAGE')
+		    OR has_schema_privilege('public', 'eventworks', 'CREATE')
+	`).Scan(&pubSchemaPriv); err != nil {
+		return mapPgError(err)
+	}
+	if pubSchemaPriv {
+		return fmt.Errorf("PUBLIC holds unsafe privileges on schema eventworks: %w", application.ErrInvalidConfig)
+	}
+
+	// 2. Verify schema privileges for runtimeRole and all reachable roles.
+	for _, r := range roleTree {
+		var hasUsage, hasCreate bool
+		if err := tx.QueryRow(ctx, `
+			SELECT has_schema_privilege($1, 'eventworks', 'USAGE'),
+			       has_schema_privilege($1, 'eventworks', 'CREATE')
+		`, r).Scan(&hasUsage, &hasCreate); err != nil {
+			return mapPgError(err)
+		}
+		if hasCreate {
+			return fmt.Errorf("role %q (reachable from %q) holds forbidden CREATE privilege on schema eventworks: %w",
+				r, runtimeRole, application.ErrInvalidConfig)
+		}
+		if r == runtimeRole && !hasUsage {
+			return fmt.Errorf("runtime role %q lacks required USAGE privilege on schema eventworks: %w",
+				runtimeRole, application.ErrInvalidConfig)
+		}
+	}
+
+	// 3. Verify every actual table in eventworks is accounted for in the approved matrix.
+	matrix := ApprovedRuntimePrivilegeMatrix()
+	knownTables := make(map[string]RuntimePrivilegeSpec, len(matrix))
+	for _, spec := range matrix {
+		knownTables[spec.Table] = spec
+	}
+	tblRows, err := tx.Query(ctx, `SELECT tablename FROM pg_tables WHERE schemaname = 'eventworks' ORDER BY tablename ASC`)
 	if err != nil {
 		return mapPgError(err)
 	}
-	if privilegedRoleCount > 0 {
-		return fmt.Errorf("runtime role %q holds or inherits forbidden administrative/owner privileges: %w",
-			runtimeRole, application.ErrInvalidConfig)
+	var actualTables []string
+	for tblRows.Next() {
+		var tname string
+		if err := tblRows.Scan(&tname); err != nil {
+			tblRows.Close()
+			return mapPgError(err)
+		}
+		actualTables = append(actualTables, tname)
 	}
+	if err := tblRows.Err(); err != nil {
+		tblRows.Close()
+		return mapPgError(err)
+	}
+	tblRows.Close()
+
+	if len(actualTables) != len(knownTables) {
+		return fmt.Errorf("eventworks table count %d does not match approved privilege matrix (%d): %w",
+			len(actualTables), len(knownTables), application.ErrInvalidConfig)
+	}
+	for _, tname := range actualTables {
+		if _, ok := knownTables[tname]; !ok {
+			return fmt.Errorf("unclassified table eventworks.%s absent from approved runtime privilege matrix: %w",
+				tname, application.ErrInvalidConfig)
+		}
+	}
+
+	// 4. Verify PUBLIC and every reachable role against the approved table & column matrix.
+	for _, spec := range matrix {
+		fqTable := "eventworks." + spec.Table
+
+		// PUBLIC must hold zero privileges on every eventworks table.
+		var pubTablePriv bool
+		if err := tx.QueryRow(ctx, `
+			SELECT has_table_privilege('public', $1, 'SELECT')
+			    OR has_table_privilege('public', $1, 'INSERT')
+			    OR has_table_privilege('public', $1, 'UPDATE')
+			    OR has_table_privilege('public', $1, 'DELETE')
+			    OR has_table_privilege('public', $1, 'TRUNCATE')
+			    OR has_table_privilege('public', $1, 'REFERENCES')
+			    OR has_table_privilege('public', $1, 'TRIGGER')
+		`, fqTable).Scan(&pubTablePriv); err != nil {
+			return mapPgError(err)
+		}
+		if pubTablePriv {
+			return fmt.Errorf("PUBLIC holds unsafe privileges on %s: %w", fqTable, application.ErrInvalidConfig)
+		}
+
+		for _, r := range roleTree {
+			var canSel, canIns, canUpd, canForbidden bool
+			if err := tx.QueryRow(ctx, `
+				SELECT has_table_privilege($1, $2, 'SELECT'),
+				       has_table_privilege($1, $2, 'INSERT'),
+				       has_table_privilege($1, $2, 'UPDATE'),
+				       (
+					       has_table_privilege($1, $2, 'DELETE')
+					    OR has_table_privilege($1, $2, 'TRUNCATE')
+					    OR has_table_privilege($1, $2, 'REFERENCES')
+					    OR has_table_privilege($1, $2, 'TRIGGER')
+				       )
+			`, r, fqTable).Scan(&canSel, &canIns, &canUpd, &canForbidden); err != nil {
+				return mapPgError(err)
+			}
+			if canForbidden {
+				return fmt.Errorf("role %q (reachable from %q) holds forbidden DELETE/TRUNCATE/REFERENCES/TRIGGER privilege on %s: %w",
+					r, runtimeRole, fqTable, application.ErrInvalidConfig)
+			}
+			// Check table-level INSERT/UPDATE never exceed approved matrix.
+			if !spec.AllowTableInsert && canIns {
+				return fmt.Errorf("role %q (reachable from %q) holds forbidden table-level INSERT privilege on %s: %w",
+					r, runtimeRole, fqTable, application.ErrInvalidConfig)
+			}
+			if !spec.AllowTableUpdate && canUpd {
+				return fmt.Errorf("role %q (reachable from %q) holds forbidden table-level UPDATE privilege on %s: %w",
+					r, runtimeRole, fqTable, application.ErrInvalidConfig)
+			}
+			// Check runtimeRole holds required table-level privileges.
+			if r == runtimeRole {
+				if spec.AllowSelect && !canSel {
+					return fmt.Errorf("runtime role %q lacks required SELECT privilege on %s: %w", runtimeRole, fqTable, application.ErrInvalidConfig)
+				}
+				if spec.AllowTableInsert && !canIns {
+					return fmt.Errorf("runtime role %q lacks required INSERT privilege on %s: %w", runtimeRole, fqTable, application.ErrInvalidConfig)
+				}
+				if spec.AllowTableUpdate && !canUpd {
+					return fmt.Errorf("runtime role %q lacks required UPDATE privilege on %s: %w", runtimeRole, fqTable, application.ErrInvalidConfig)
+				}
+			}
+
+			// Column-level INSERT checks.
+			for _, col := range spec.DeniedInsertCols {
+				var colIns bool
+				if err := tx.QueryRow(ctx, `SELECT has_column_privilege($1, $2, $3, 'INSERT')`, r, fqTable, col).Scan(&colIns); err != nil {
+					return mapPgError(err)
+				}
+				if colIns {
+					return fmt.Errorf("role %q (reachable from %q) holds forbidden INSERT privilege on %s.%s: %w",
+						r, runtimeRole, fqTable, col, application.ErrInvalidConfig)
+				}
+			}
+			if r == runtimeRole {
+				for _, col := range spec.AllowedInsertCols {
+					var colIns bool
+					if err := tx.QueryRow(ctx, `SELECT has_column_privilege($1, $2, $3, 'INSERT')`, r, fqTable, col).Scan(&colIns); err != nil {
+						return mapPgError(err)
+					}
+					if !colIns {
+						return fmt.Errorf("runtime role %q lacks required INSERT privilege on %s.%s: %w",
+							runtimeRole, fqTable, col, application.ErrInvalidConfig)
+					}
+				}
+			}
+
+			// Column-level UPDATE checks (also inspect every table without AllowTableUpdate).
+			for _, col := range spec.DeniedUpdateCols {
+				var colUpd bool
+				if err := tx.QueryRow(ctx, `SELECT has_column_privilege($1, $2, $3, 'UPDATE')`, r, fqTable, col).Scan(&colUpd); err != nil {
+					return mapPgError(err)
+				}
+				if colUpd {
+					return fmt.Errorf("role %q (reachable from %q) holds forbidden UPDATE privilege on immutable column %s.%s: %w",
+						r, runtimeRole, fqTable, col, application.ErrInvalidConfig)
+				}
+			}
+			if r == runtimeRole {
+				for _, col := range spec.AllowedUpdateCols {
+					var colUpd bool
+					if err := tx.QueryRow(ctx, `SELECT has_column_privilege($1, $2, $3, 'UPDATE')`, r, fqTable, col).Scan(&colUpd); err != nil {
+						return mapPgError(err)
+					}
+					if !colUpd {
+						return fmt.Errorf("runtime role %q lacks required UPDATE privilege on %s.%s: %w",
+							runtimeRole, fqTable, col, application.ErrInvalidConfig)
+					}
+				}
+			}
+
+			// Guard against stray column-level UPDATE/INSERT grants on read-only or append-only tables.
+			if !spec.AllowTableUpdate && len(spec.AllowedUpdateCols) == 0 {
+				var anyColUpd bool
+				if err := tx.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1
+						FROM information_schema.columns
+						WHERE table_schema = 'eventworks'
+						  AND table_name = $2
+						  AND has_column_privilege($1, $3, column_name, 'UPDATE')
+					)
+				`, r, spec.Table, fqTable).Scan(&anyColUpd); err != nil {
+					return mapPgError(err)
+				}
+				if anyColUpd {
+					return fmt.Errorf("role %q (reachable from %q) holds forbidden column-level UPDATE privilege on append-only/read-only table %s: %w",
+						r, runtimeRole, fqTable, application.ErrInvalidConfig)
+				}
+			}
+			if !spec.AllowTableInsert && len(spec.AllowedInsertCols) == 0 {
+				var anyColIns bool
+				if err := tx.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1
+						FROM information_schema.columns
+						WHERE table_schema = 'eventworks'
+						  AND table_name = $2
+						  AND has_column_privilege($1, $3, column_name, 'INSERT')
+					)
+				`, r, spec.Table, fqTable).Scan(&anyColIns); err != nil {
+					return mapPgError(err)
+				}
+				if anyColIns {
+					return fmt.Errorf("role %q (reachable from %q) holds forbidden column-level INSERT privilege on %s: %w",
+						r, runtimeRole, fqTable, application.ErrInvalidConfig)
+				}
+			}
+		}
+	}
+
+	// 5. Verify sequence privileges (PUBLIC none; runtimeRole USAGE+SELECT only; no UPDATE/setval).
+	var pubSeqPriv bool
+	if err := tx.QueryRow(ctx, `
+		SELECT has_sequence_privilege('public', 'eventworks.job_history_id_seq', 'USAGE')
+		    OR has_sequence_privilege('public', 'eventworks.job_history_id_seq', 'SELECT')
+		    OR has_sequence_privilege('public', 'eventworks.job_history_id_seq', 'UPDATE')
+	`).Scan(&pubSeqPriv); err != nil {
+		return mapPgError(err)
+	}
+	if pubSeqPriv {
+		return fmt.Errorf("PUBLIC holds unsafe privileges on eventworks.job_history_id_seq: %w", application.ErrInvalidConfig)
+	}
+	for _, r := range roleTree {
+		var hasUsage, hasSel, hasUpd bool
+		if err := tx.QueryRow(ctx, `
+			SELECT has_sequence_privilege($1, 'eventworks.job_history_id_seq', 'USAGE'),
+			       has_sequence_privilege($1, 'eventworks.job_history_id_seq', 'SELECT'),
+			       has_sequence_privilege($1, 'eventworks.job_history_id_seq', 'UPDATE')
+		`, r).Scan(&hasUsage, &hasSel, &hasUpd); err != nil {
+			return mapPgError(err)
+		}
+		if hasUpd {
+			return fmt.Errorf("role %q (reachable from %q) holds forbidden UPDATE privilege on eventworks.job_history_id_seq: %w",
+				r, runtimeRole, application.ErrInvalidConfig)
+		}
+		if r == runtimeRole && (!hasUsage || !hasSel) {
+			return fmt.Errorf("runtime role %q lacks required USAGE/SELECT privilege on eventworks.job_history_id_seq: %w",
+				runtimeRole, application.ErrInvalidConfig)
+		}
+	}
+
 	return nil
 }
 

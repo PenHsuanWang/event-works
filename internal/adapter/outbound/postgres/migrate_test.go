@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -59,17 +61,21 @@ func TestMigratorConfigValidationAndGrantRoleGuards(t *testing.T) {
 		})
 	}
 
-	// Verify GrantRuntimeRoleSQL rejects forbidden roles.
+	// Verify GrantRuntimeRoleSQL rejects forbidden roles and never revokes PUBLIC silently.
 	for _, badRole := range []string{"", "public", "PUBLIC", "postgres", "pg_read_all_data", "pg_monitor", "current_user", "session_user", "ew-runtime", "ew;DROP"} {
 		if _, err := GrantRuntimeRoleSQL(badRole); !errors.Is(err, application.ErrInvalidConfig) {
 			t.Fatalf("GrantRuntimeRoleSQL(%q): got err=%v, want ErrInvalidConfig", badRole, err)
 		}
 	}
-	if sqlText, err := GrantRuntimeRoleSQL("ew_runtime"); err != nil || sqlText == "" {
+	sqlText, err := GrantRuntimeRoleSQL("ew_runtime")
+	if err != nil || sqlText == "" {
 		t.Fatalf("GrantRuntimeRoleSQL(ew_runtime) failed: %v", err)
 	}
+	if strings.Contains(strings.ToUpper(sqlText), "FROM PUBLIC") {
+		t.Fatalf("GrantRuntimeRoleSQL must not silently revoke PUBLIC privileges")
+	}
 
-	// Verify ApplyMigrationsAndGrants rejects nil pool / forbidden role / version mismatch before DB I/O.
+	// Verify ApplyMigrationsAndGrants rejects nil pool / forbidden role before DB I/O.
 	if _, err := ApplyMigrationsAndGrants(context.Background(), nil, MigrateAndGrantOptions{}); !errors.Is(err, application.ErrInvalidConfig) {
 		t.Fatalf("nil pool should fail with ErrInvalidConfig, got %v", err)
 	}
@@ -78,6 +84,51 @@ func TestMigratorConfigValidationAndGrantRoleGuards(t *testing.T) {
 	}
 	if _, err := loadMigrations(memFS); err != nil {
 		t.Fatalf("loadMigrations valid fs failed: %v", err)
+	}
+}
+
+func TestApprovedRuntimePrivilegeMatrixConsistency(t *testing.T) {
+	matrix := ApprovedRuntimePrivilegeMatrix()
+	if len(matrix) != 10 {
+		t.Fatalf("expected 10 schema-v5 tables in privilege matrix, got %d", len(matrix))
+	}
+	byTable := make(map[string]RuntimePrivilegeSpec, len(matrix))
+	for _, s := range matrix {
+		byTable[s.Table] = s
+		// Disjoint allowed vs denied columns.
+		for _, c := range s.AllowedInsertCols {
+			if slices.Contains(s.DeniedInsertCols, c) {
+				t.Fatalf("table %s insert column %q in both allowed and denied", s.Table, c)
+			}
+		}
+		for _, c := range s.AllowedUpdateCols {
+			if slices.Contains(s.DeniedUpdateCols, c) {
+				t.Fatalf("table %s update column %q in both allowed and denied", s.Table, c)
+			}
+		}
+	}
+
+	// Verify immutable & tombstone protection in matrix.
+	jobs := byTable["jobs"]
+	for _, mustDenyUpd := range []string{"id", "principal_issuer", "principal_subject", "input_bytes", "traceparent", "input_purged_at", "result_purged_at"} {
+		if !slices.Contains(jobs.DeniedUpdateCols, mustDenyUpd) {
+			t.Fatalf("jobs matrix missing denied UPDATE column %q", mustDenyUpd)
+		}
+	}
+	for _, mustDenyIns := range []string{"input_purged_at", "result_purged_at"} {
+		if !slices.Contains(jobs.DeniedInsertCols, mustDenyIns) {
+			t.Fatalf("jobs matrix missing denied INSERT column %q", mustDenyIns)
+		}
+	}
+	pubs := byTable["publications"]
+	for _, mustDenyUpd := range []string{"event_id", "job_id", "topic", "partition_key", "value_bytes", "headers", "created_at"} {
+		if !slices.Contains(pubs.DeniedUpdateCols, mustDenyUpd) {
+			t.Fatalf("publications matrix missing denied UPDATE column %q", mustDenyUpd)
+		}
+	}
+	cas := byTable["config_activation_state"]
+	if cas.AllowTableInsert || cas.AllowTableUpdate || !slices.Contains(cas.DeniedUpdateCols, "id") {
+		t.Fatalf("config_activation_state matrix must forbid INSERT and UPDATE(id)")
 	}
 }
 
