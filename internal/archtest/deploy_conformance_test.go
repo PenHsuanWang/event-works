@@ -547,7 +547,7 @@ spec:
 	}{
 		{
 			name: "tag_only_app_image_rejected",
-			env: append([]string{
+			env: []string{
 				"PATH=" + os.Getenv("PATH"),
 				"GO_BUILDER_IMAGE=golang@sha256:0000000000000000000000000000000000000000000000000000000000000001",
 				"RUNTIME_BASE_IMAGE=debian@sha256:0000000000000000000000000000000000000000000000000000000000000002",
@@ -555,7 +555,7 @@ spec:
 				"BUILD_VERSION=0.7.0-rc1",
 				"GIT_COMMIT=3475eb40d184ab5e3f8e2dacdd42c1a7eada4274",
 				"BUILD_TIME=2026-12-25T00:00:00Z",
-			}),
+			},
 		},
 		{
 			name: "placeholder_example_config_rejected",
