@@ -641,12 +641,37 @@ spec:
 		}
 	}`)
 
+	withGoEnv := func(env []string) []string {
+		out := append([]string(nil), env...)
+		for _, k := range []string{"HOME", "GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT"} {
+			if v := os.Getenv(k); v != "" {
+				out = append(out, k+"="+v)
+			}
+		}
+		return out
+	}
+
 	runPreflight := func(env []string, args ...string) (string, error) {
-		cmd := exec.Command("bash", append([]string{script}, args...)...)
-		cmd.Env = env
+		// Explicitly pass --offline-conformance for offline repository fixture tests (F06-B).
+		cmd := exec.Command("bash", append([]string{script, "--offline-conformance"}, args...)...)
+		cmd.Env = withGoEnv(env)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
+
+	// F06-B: Effective release preflight (without --offline-conformance) MUST reject
+	// missing required Compose environment values rather than injecting synthetic defaults.
+	t.Run("f06b_effective_mode_without_offline_flag_rejects_missing_compose_env", func(t *testing.T) {
+		cmd := exec.Command("bash", script,
+			"--compose-file", filepath.Join(root, "compose.release.yaml"),
+			"--compose-file", filepath.Join(root, "compose.business.yaml"),
+		)
+		cmd.Env = withGoEnv(goodEnv)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("effective release preflight MUST reject missing required Compose env vars, got PASS:\n%s", string(out))
+		}
+	})
 
 	conflictingEnv := append(append([]string(nil), goodEnv...), "EVENTWORKS_IMAGE="+otherDigest)
 
