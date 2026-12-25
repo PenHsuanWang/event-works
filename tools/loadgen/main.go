@@ -1,22 +1,21 @@
 // Command loadgen is a standard-library-only synthetic load and soak harness
-// for EW-PR07 capacity and resilience qualification (Decisions AA & Z-1; F01, F04, F05).
+// for EW-PR07 capacity and resilience qualification (Decisions AA & Z-1;
+// F01, F04, F04-A, F05, F05-A).
 //
-// Safety and correctness boundaries:
+// Safety and measurement boundaries:
 //   - Produces exact canonical EventWorks admission envelopes (`pipeline`,
 //     `payload`, `metadata.correlation_id`) matching httpapi.ParseAdmissionEnvelope.
-//   - Defaults to loopback http://127.0.0.1:8080; rejects redirects, URL userinfo/
-//     query/fragments, placeholder hosts (*.example.invalid), production-named hosts,
-//     and unconfirmed external targets.
-//   - Generates a unique crypto-random run identity per execution by default so
-//     independent workload repetitions never accidentally collide on Idempotency-Key.
-//   - Uses overflow-safe Z-1 no-purge logical & physical storage estimation
-//     accounting for retained bytes and durable active-job reservations.
-//   - Handles canonical HTTP error codes (429 CAPACITY_EXCEEDED, 503 CAPACITY_UNAVAILABLE,
-//     503 DEPENDENCY_UNAVAILABLE), strictly validates 200/202 JobResponse DTOs,
-//     preserves unknown outcomes until authoritative 200/202 reconciliation,
-//     evaluates mandatory stop conditions during warm-up and measured stages,
-//     separates cohorts & measurement windows, and reads authoritative COMPLETED
-//     history timestamps from GET /api/v1/jobs/{id}/events.
+//   - Defaults to loopback http://127.0.0.1:8080 and verifies at dial time that
+//     default loopback targets actually resolve and dial ONLY loopback IPs.
+//   - Rejects redirects, URL userinfo/query/fragments/paths, placeholder hosts
+//     (*.example.invalid), production-named hosts, and unconfirmed external targets.
+//   - Distinguishes ESTIMATE_ONLY, ADMISSION_ONLY, QUALIFICATION_INCOMPLETE,
+//     QUALIFICATION_FAIL, and QUALIFICATION_PASS; never permits skipped mandatory
+//     accounting, cancelled stages, or partial measurement windows to pass.
+//   - Uses authoritative high-precision RFC3339Nano ACCEPTED and COMPLETED
+//     timestamps from GET /api/v1/jobs/{id}/events for durable E2E latency and
+//     in-window delivered throughput, keeping second-truncated JobResponse
+//     created_at/updated_at fallback estimates strictly separate.
 //   - Never reads bearer tokens from CLI flags or logs secret-bearing values.
 package main
 
@@ -42,79 +41,90 @@ import (
 )
 
 const (
-	maxResponseBodyBytes  int64 = 262144
-	maxEnvelopeBodyBytes        = 262144
-	maxAllowedPayload           = 131072
-	minAllowedPayload           = 128
-	maxAllowedRPS               = 500.0
-	maxAllowedConcurrency       = 64
-	// Supports the approved 2-hour soak protocol plus up to 15m warm-up (F05).
-	maxAllowedRunDuration  = 2*time.Hour + 15*time.Minute
-	maxReconcileTimeout    = 30 * time.Minute
-	maxReconcileWorkers    = 16
-	maxTimelinePagesPerJob = 10
+	maxResponseBodyBytes   int64 = 262144
+	maxEnvelopeBodyBytes         = 262144
+	maxAllowedPayload            = 131072
+	minAllowedPayload            = 128
+	maxAllowedRPS                = 500.0
+	maxAllowedConcurrency        = 64
+	maxAllowedRunDuration        = 2*time.Hour + 15*time.Minute
+	maxReconcileTimeout          = 30 * time.Minute
+	maxReconcileWorkers          = 16
+	maxTimelinePagesPerJob       = 10
+
+	// Workload modes (F04-A).
+	ModeE2EPositive        = "e2e_positive"
+	ModeAdmissionOnly      = "admission_only"
+	ModeIntentionalFailure = "intentional_failure"
+
+	// Qualification statuses (F04-A).
+	QualEstimateOnly = "ESTIMATE_ONLY"
+	QualAdmission    = "ADMISSION_ONLY"
+	QualIncomplete   = "QUALIFICATION_INCOMPLETE"
+	QualFail         = "QUALIFICATION_FAIL"
+	QualPass         = "QUALIFICATION_PASS"
 )
 
 // Config governs one bounded synthetic qualification stage.
 type Config struct {
-	TargetURL                string
-	AllowAuthorizedTarget    bool
-	ConfirmTargetHost        string
-	AllowInsecureTestHTTP    bool
-	PipelineID               string
-	ProcessorProfile         string // "transform" or "passthrough"
-	PayloadBytes             int
-	RateRPS                  float64
-	Concurrency              int
-	Warmup                   time.Duration
-	Duration                 time.Duration
-	RequestTimeout           time.Duration
-	ReconcileTimeout         time.Duration
-	RunID                    string // Empty generates a unique crypto-random run ID per execution.
-	BearerTokenEnv           string
-	MaxUnexpected5xxRatio    float64
-	MinSamplesForAbort       int
-	LogicalStorageBudget     int64
-	PhysicalStorageBudget    int64 // Optional explicit physical DB/WAL ceiling (0 = advisory 3x estimate only).
-	CurrentRetainedBytes     int64
-	MaxResultBytes           int64
-	MaxEventValueBytes       int64
-	MaxActiveJobs            int
-	ExpectPositiveAdmissions bool // Default true: zero measured valid admissions fails qualification.
-	AllowHistoricalReplays   bool // Default false: unexpected first-attempt 200 replays fail qualification.
-	StageIndex               int
-	TotalStages              int
-	DryRunEstimateOnly       bool
-	SkipCompletionTracking   bool
+	TargetURL              string
+	AllowAuthorizedTarget  bool
+	ConfirmTargetHost      string
+	AllowInsecureTestHTTP  bool
+	WorkloadMode           string // e2e_positive | admission_only | intentional_failure
+	PipelineID             string
+	ProcessorProfile       string // "transform" or "passthrough"
+	PayloadBytes           int
+	RateRPS                float64
+	Concurrency            int
+	Warmup                 time.Duration
+	Duration               time.Duration
+	RequestTimeout         time.Duration
+	ReconcileTimeout       time.Duration
+	RunID                  string // Empty generates a unique crypto-random run ID per execution.
+	BearerTokenEnv         string
+	MaxUnexpected5xxRatio  float64
+	MinSamplesForAbort     int
+	LogicalStorageBudget   int64
+	PhysicalStorageBudget  int64
+	CurrentRetainedBytes   int64
+	MaxResultBytes         int64
+	MaxEventValueBytes     int64
+	MaxActiveJobs          int
+	AllowHistoricalReplays bool
+	StageIndex             int
+	TotalStages            int
+	DryRunEstimateOnly     bool
+	SkipCompletionTracking bool
 }
 
-// DefaultConfig returns safe local loopback defaults for a 1 KiB @ 10 req/s stage.
+// DefaultConfig returns safe local loopback defaults for a 1 KiB @ 10 req/s E2E stage.
 func DefaultConfig() Config {
 	return Config{
-		TargetURL:                "http://127.0.0.1:8080",
-		PipelineID:               "transform-demo",
-		ProcessorProfile:         "transform",
-		PayloadBytes:             1024,
-		RateRPS:                  10,
-		Concurrency:              4,
-		Warmup:                   5 * time.Second,
-		Duration:                 30 * time.Second,
-		RequestTimeout:           10 * time.Second,
-		ReconcileTimeout:         30 * time.Second,
-		RunID:                    "",
-		BearerTokenEnv:           "EVENTWORKS_LOADGEN_BEARER_TOKEN",
-		MaxUnexpected5xxRatio:    0.01,
-		MinSamplesForAbort:       20,
-		LogicalStorageBudget:     268435456, // 256 MiB dev default ceiling
-		PhysicalStorageBudget:    0,
-		CurrentRetainedBytes:     0,
-		MaxResultBytes:           131072,
-		MaxEventValueBytes:       262144,
-		MaxActiveJobs:            1000,
-		ExpectPositiveAdmissions: true,
-		AllowHistoricalReplays:   false,
-		StageIndex:               1,
-		TotalStages:              1,
+		TargetURL:              "http://127.0.0.1:8080",
+		WorkloadMode:           ModeE2EPositive,
+		PipelineID:             "transform-demo",
+		ProcessorProfile:       "transform",
+		PayloadBytes:           1024,
+		RateRPS:                10,
+		Concurrency:            4,
+		Warmup:                 5 * time.Second,
+		Duration:               30 * time.Second,
+		RequestTimeout:         10 * time.Second,
+		ReconcileTimeout:       30 * time.Second,
+		RunID:                  "",
+		BearerTokenEnv:         "EVENTWORKS_LOADGEN_BEARER_TOKEN",
+		MaxUnexpected5xxRatio:  0.01,
+		MinSamplesForAbort:     20,
+		LogicalStorageBudget:   268435456, // 256 MiB dev default ceiling
+		PhysicalStorageBudget:  0,
+		CurrentRetainedBytes:   0,
+		MaxResultBytes:         131072,
+		MaxEventValueBytes:     262144,
+		MaxActiveJobs:          1000,
+		AllowHistoricalReplays: false,
+		StageIndex:             1,
+		TotalStages:            1,
 	}
 }
 
@@ -150,28 +160,35 @@ type LatencySummary struct {
 	MaxMs          float64 `json:"max_ms"`
 }
 
-// CohortMetrics separates scheduled, offered, admission, rejection, unknown, and
-// reconciliation outcomes strictly per cohort (warm-up vs measured; F05).
+// CohortMetrics separates scheduled, offered, in-window vs post-window admission,
+// authoritative timeline completion vs fallback estimates, and failure outcomes (F05 / F05-A).
 type CohortMetrics struct {
-	ScheduledRequests          int `json:"scheduled_requests"`
-	OfferedRequests            int `json:"offered_requests"`
-	AcceptedNew                int `json:"accepted_new"`
-	HistoricalReplay           int `json:"historical_replay"`
-	ReconciledAccepted         int `json:"reconciled_accepted"`
-	QuotaRejected              int `json:"quota_rejected"`
-	ClientRejected             int `json:"client_rejected"`
-	RedirectRejected           int `json:"redirect_rejected"`
-	Unexpected5xx              int `json:"unexpected_5xx"`
-	MalformedSuccessResponses  int `json:"malformed_success_responses"`
-	UnknownInitialOutcomes     int `json:"unknown_initial_outcomes"`
-	UnresolvedUnknownOutcomes  int `json:"unresolved_unknown_outcomes"`
-	TrackedAcceptedJobs        int `json:"tracked_accepted_jobs"`
-	ConfirmedCompleted         int `json:"confirmed_completed"`
-	ConfirmedCompletedInWindow int `json:"confirmed_completed_in_window"`
-	PostWindowDrainCompleted   int `json:"post_window_drain_completed"`
-	TerminalFailed             int `json:"terminal_failed"`
-	StillActive                int `json:"still_active"`
-	Unaccounted                int `json:"unaccounted"`
+	ScheduledRequests                int  `json:"scheduled_requests"`
+	OfferedRequests                  int  `json:"offered_requests"`
+	AcceptedNew                      int  `json:"accepted_new"`
+	HistoricalReplay                 int  `json:"historical_replay"`
+	ReconciledAccepted               int  `json:"reconciled_accepted"`
+	AcceptedInWindow                 int  `json:"accepted_in_window"`
+	AcceptedPostWindow               int  `json:"accepted_post_window"`
+	QuotaRejected                    int  `json:"quota_rejected"`
+	ClientRejected                   int  `json:"client_rejected"`
+	RedirectRejected                 int  `json:"redirect_rejected"`
+	Unexpected5xx                    int  `json:"unexpected_5xx"`
+	MalformedSuccessResponses        int  `json:"malformed_success_responses"`
+	UnknownInitialOutcomes           int  `json:"unknown_initial_outcomes"`
+	UnresolvedUnknownOutcomes        int  `json:"unresolved_unknown_outcomes"`
+	TrackedAcceptedJobs              int  `json:"tracked_accepted_jobs"`
+	ReconciliationExecuted           bool `json:"reconciliation_executed"`
+	ConfirmedCompleted               int  `json:"confirmed_completed"`
+	ConfirmedCompletedPreWindow      int  `json:"confirmed_completed_pre_window"`
+	ConfirmedCompletedInWindow       int  `json:"confirmed_completed_in_window"`
+	ConfirmedCompletedPostWindow     int  `json:"confirmed_completed_post_window"`
+	ConfirmedCompletedUnknownTime    int  `json:"confirmed_completed_unknown_time"`
+	FallbackEstimatedCompletedWindow int  `json:"fallback_estimated_completed_in_window"`
+	FallbackEstimatedCompletedOther  int  `json:"fallback_estimated_completed_other"`
+	TerminalFailed                   int  `json:"terminal_failed"`
+	StillActive                      int  `json:"still_active"`
+	Unaccounted                      int  `json:"unaccounted"`
 }
 
 // StopConditionSummary separates harness-automated abort conditions from
@@ -185,33 +202,38 @@ type StopConditionSummary struct {
 }
 
 // Report contains sanitized execution metrics, separate harness vs qualification
-// status, strict cohort separation, and zero secret material (F04 & F05).
+// status, strict cohort separation, clock-precision disclosure, and zero secrets.
 type Report struct {
-	HarnessStatus                  string               `json:"harness_status"`
-	QualificationStatus            string               `json:"qualification_status"`
-	QualificationFailures          []string             `json:"qualification_failures,omitempty"`
-	RunID                          string               `json:"run_id"`
-	StageIndex                     int                  `json:"stage_index"`
-	TotalStages                    int                  `json:"total_stages"`
-	TargetHost                     string               `json:"target_host"`
-	PipelineID                     string               `json:"pipeline_id"`
-	ProcessorProfile               string               `json:"processor_profile"`
-	PayloadBytes                   int                  `json:"payload_bytes"`
-	OfferedRateRPS                 float64              `json:"offered_rate_rps"`
-	Concurrency                    int                  `json:"concurrency"`
-	WindowStartRFC3339             string               `json:"window_start_rfc3339,omitempty"`
-	WindowEndRFC3339               string               `json:"window_end_rfc3339,omitempty"`
-	MeasuredDurationSec            float64              `json:"measured_duration_sec"`
-	StorageEstimate                StorageEstimate      `json:"storage_estimate"`
-	IntegrityGateTripped           bool                 `json:"integrity_gate_tripped"`
-	StopConditions                 StopConditionSummary `json:"stop_conditions"`
-	WarmupCohort                   CohortMetrics        `json:"warmup_cohort"`
-	MeasuredCohort                 CohortMetrics        `json:"measured_cohort"`
-	AcceptedThroughputRPS          float64              `json:"accepted_throughput_rps"`
-	InWindowDeliveredThroughputRPS float64              `json:"in_window_delivered_throughput_rps"`
-	AdmissionLatency               LatencySummary       `json:"admission_latency"`
-	DurableT7E2ELatency            LatencySummary       `json:"durable_t7_e2e_latency"`
-	JobUpdatedAtProxyLatency       LatencySummary       `json:"job_updated_at_proxy_latency"`
+	HarnessStatus                      string               `json:"harness_status"`
+	QualificationStatus                string               `json:"qualification_status"`
+	QualificationReasons               []string             `json:"qualification_reasons,omitempty"`
+	WorkloadMode                       string               `json:"workload_mode"`
+	RunID                              string               `json:"run_id"`
+	StageIndex                         int                  `json:"stage_index"`
+	TotalStages                        int                  `json:"total_stages"`
+	TargetHost                         string               `json:"target_host"`
+	PipelineID                         string               `json:"pipeline_id"`
+	ProcessorProfile                   string               `json:"processor_profile"`
+	PayloadBytes                       int                  `json:"payload_bytes"`
+	OfferedRateRPS                     float64              `json:"offered_rate_rps"`
+	Concurrency                        int                  `json:"concurrency"`
+	WindowStartRFC3339                 string               `json:"window_start_rfc3339,omitempty"`
+	WindowEndRFC3339                   string               `json:"window_end_rfc3339,omitempty"`
+	ConfiguredDurationSec              float64              `json:"configured_duration_sec"`
+	MeasuredDurationSec                float64              `json:"measured_duration_sec"`
+	MeasurementWindowComplete          bool                 `json:"measurement_window_complete"`
+	ClockPrecisionNote                 string               `json:"clock_precision_note"`
+	StorageEstimate                    StorageEstimate      `json:"storage_estimate"`
+	IntegrityGateTripped               bool                 `json:"integrity_gate_tripped"`
+	StopConditions                     StopConditionSummary `json:"stop_conditions"`
+	WarmupCohort                       CohortMetrics        `json:"warmup_cohort"`
+	MeasuredCohort                     CohortMetrics        `json:"measured_cohort"`
+	InWindowAcceptedThroughputRPS      float64              `json:"in_window_accepted_throughput_rps"`
+	TotalMeasuredAcceptedThroughputRPS float64              `json:"total_measured_accepted_throughput_rps"`
+	InWindowDeliveredThroughputRPS     float64              `json:"in_window_delivered_throughput_rps"`
+	AdmissionLatency                   LatencySummary       `json:"admission_latency"`
+	DurableT7E2ELatency                LatencySummary       `json:"durable_t7_e2e_latency"`
+	FallbackProxyE2ELatency            LatencySummary       `json:"fallback_proxy_e2e_latency"`
 }
 
 // GenerateUniqueRunID produces a crypto-random canonical run identifier so
@@ -242,49 +264,49 @@ func ValidateRunID(runID string) error {
 
 // ValidateTargetSafety enforces isolated loopback defaults and rejects URL
 // userinfo, queries, fragments, non-root paths, placeholders, production-named
-// hosts, and unconfirmed non-loopback targets (F04).
-func ValidateTargetSafety(cfg Config) (*url.URL, error) {
+// hosts, and unconfirmed non-loopback targets (F04 / F04-A).
+func ValidateTargetSafety(cfg Config) (*url.URL, bool, error) {
 	raw := strings.TrimSpace(cfg.TargetURL)
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("target URL must be a valid http:// or https:// origin")
+		return nil, false, fmt.Errorf("target URL must be a valid http:// or https:// origin")
 	}
 	if u.User != nil {
-		return nil, fmt.Errorf("target URL must not contain embedded userinfo credentials")
+		return nil, false, fmt.Errorf("target URL must not contain embedded userinfo credentials")
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("target URL must not contain query parameters or fragments")
+		return nil, false, fmt.Errorf("target URL must not contain query parameters or fragments")
 	}
 	if u.Path != "" && u.Path != "/" {
-		return nil, fmt.Errorf("target URL must be a base origin without path prefix (got %q)", u.Path)
+		return nil, false, fmt.Errorf("target URL must be a base origin without path prefix (got %q)", u.Path)
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "" {
-		return nil, fmt.Errorf("target URL missing hostname")
+		return nil, false, fmt.Errorf("target URL missing hostname")
 	}
 	if strings.HasSuffix(host, ".example.invalid") || host == "example.invalid" {
-		return nil, fmt.Errorf("refusing placeholder target host %q", host)
+		return nil, false, fmt.Errorf("refusing placeholder target host %q", host)
 	}
 	for _, prodToken := range []string{"prod.", ".prod.", "-prod", "production"} {
 		if strings.Contains(host, prodToken) {
-			return nil, fmt.Errorf("refusing production-named target host %q", host)
+			return nil, false, fmt.Errorf("refusing production-named target host %q", host)
 		}
 	}
 
 	if isLoopbackHost(host) {
-		return u, nil
+		return u, true, nil
 	}
 
 	if !cfg.AllowAuthorizedTarget {
-		return nil, fmt.Errorf("non-loopback target %q requires explicit --allow-authorized-target and --confirm-target-host", host)
+		return nil, false, fmt.Errorf("non-loopback target %q requires explicit --allow-authorized-target and --confirm-target-host", host)
 	}
 	if !strings.EqualFold(strings.TrimSpace(cfg.ConfirmTargetHost), host) {
-		return nil, fmt.Errorf("--confirm-target-host (%q) does not match target host (%q)", cfg.ConfirmTargetHost, host)
+		return nil, false, fmt.Errorf("--confirm-target-host (%q) does not match target host (%q)", cfg.ConfirmTargetHost, host)
 	}
 	if u.Scheme != "https" && !cfg.AllowInsecureTestHTTP {
-		return nil, fmt.Errorf("non-loopback HTTP target %q requires https:// or explicit --allow-insecure-test-http for isolated tests", host)
+		return nil, false, fmt.Errorf("non-loopback HTTP target %q requires https:// or explicit --allow-insecure-test-http for isolated tests", host)
 	}
-	return u, nil
+	return u, false, nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -295,71 +317,109 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ValidateConfig checks all numeric bounds, duration arithmetic, overflow,
-// target safety, run ID bounds, and logical/physical storage budgets (F04 & F05).
-func ValidateConfig(cfg Config) (*url.URL, StorageEstimate, error) {
-	u, err := ValidateTargetSafety(cfg)
+// verifyLoopbackDialAddress resolves addr and verifies every dialed IP is
+// strictly loopback so `localhost` DNS/hosts hijacking cannot escape the
+// default loopback target boundary (F04-A).
+func verifyLoopbackDialAddress(ctx context.Context, resolver *net.Resolver, addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, StorageEstimate{}, err
+		return "", fmt.Errorf("invalid dial address %q: %w", addr, err)
 	}
-	if !isCanonicalID(cfg.PipelineID, 128) {
-		return nil, StorageEstimate{}, fmt.Errorf("pipeline ID must be a valid canonical identifier (1..128 chars)")
+	if ip := net.ParseIP(host); ip != nil {
+		if !ip.IsLoopback() {
+			return "", fmt.Errorf("refusing non-loopback IP %s in default loopback mode", ip.String())
+		}
+		return net.JoinHostPort(ip.String(), port), nil
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return "", fmt.Errorf("resolve loopback host %q: %w", host, err)
+	}
+	var chosen net.IP
+	for _, ipa := range ips {
+		if !ipa.IP.IsLoopback() {
+			return "", fmt.Errorf("host %q resolved to non-loopback IP %s; refusing dial", host, ipa.IP.String())
+		}
+		if chosen == nil {
+			chosen = ipa.IP
+		}
+	}
+	return net.JoinHostPort(chosen.String(), port), nil
+}
+
+// ValidateConfig checks all numeric bounds, duration arithmetic, overflow,
+// mode, target safety, run ID bounds, and logical/physical storage budgets.
+func ValidateConfig(cfg Config) (*url.URL, bool, StorageEstimate, error) {
+	u, isLoopback, err := ValidateTargetSafety(cfg)
+	if err != nil {
+		return nil, false, StorageEstimate{}, err
+	}
+	switch cfg.WorkloadMode {
+	case ModeE2EPositive, ModeAdmissionOnly, ModeIntentionalFailure:
+	default:
+		return nil, false, StorageEstimate{}, fmt.Errorf("workload mode must be %q, %q, or %q", ModeE2EPositive, ModeAdmissionOnly, ModeIntentionalFailure)
+	}
+	if !isCanonicalDomainToken(cfg.PipelineID, 128) {
+		return nil, false, StorageEstimate{}, fmt.Errorf("pipeline ID must be a valid canonical identifier (1..128 chars)")
 	}
 	if cfg.ProcessorProfile != "transform" && cfg.ProcessorProfile != "passthrough" {
-		return nil, StorageEstimate{}, fmt.Errorf("processor profile must be \"transform\" or \"passthrough\"")
+		return nil, false, StorageEstimate{}, fmt.Errorf("processor profile must be \"transform\" or \"passthrough\"")
 	}
 	if cfg.PayloadBytes < minAllowedPayload || cfg.PayloadBytes > maxAllowedPayload {
-		return nil, StorageEstimate{}, fmt.Errorf("payload size must be between %d and %d bytes", minAllowedPayload, maxAllowedPayload)
+		return nil, false, StorageEstimate{}, fmt.Errorf("payload size must be between %d and %d bytes", minAllowedPayload, maxAllowedPayload)
 	}
 	if cfg.RateRPS <= 0 || cfg.RateRPS > maxAllowedRPS || math.IsNaN(cfg.RateRPS) || math.IsInf(cfg.RateRPS, 0) {
-		return nil, StorageEstimate{}, fmt.Errorf("rate must be > 0 and <= %.0f req/s", maxAllowedRPS)
+		return nil, false, StorageEstimate{}, fmt.Errorf("rate must be > 0 and <= %.0f req/s", maxAllowedRPS)
 	}
 	if cfg.Concurrency < 1 || cfg.Concurrency > maxAllowedConcurrency {
-		return nil, StorageEstimate{}, fmt.Errorf("concurrency must be between 1 and %d", maxAllowedConcurrency)
+		return nil, false, StorageEstimate{}, fmt.Errorf("concurrency must be between 1 and %d", maxAllowedConcurrency)
 	}
 	if cfg.Warmup < 0 || cfg.Duration <= 0 {
-		return nil, StorageEstimate{}, fmt.Errorf("warmup must be >= 0 and duration must be > 0")
+		return nil, false, StorageEstimate{}, fmt.Errorf("warmup must be >= 0 and duration must be > 0")
 	}
 	totalDur, ok := checkedAddDuration(cfg.Warmup, cfg.Duration)
 	if !ok || totalDur <= 0 || totalDur > maxAllowedRunDuration {
-		return nil, StorageEstimate{}, fmt.Errorf("warmup + duration must be > 0 and <= %s (2h soak + 15m warmup max)", maxAllowedRunDuration)
+		return nil, false, StorageEstimate{}, fmt.Errorf("warmup + duration must be > 0 and <= %s (2h soak + 15m warmup max)", maxAllowedRunDuration)
 	}
 	if cfg.RequestTimeout < 100*time.Millisecond || cfg.RequestTimeout > 30*time.Second {
-		return nil, StorageEstimate{}, fmt.Errorf("request timeout must be between 100ms and 30s")
+		return nil, false, StorageEstimate{}, fmt.Errorf("request timeout must be between 100ms and 30s")
 	}
 	if cfg.ReconcileTimeout < 100*time.Millisecond || cfg.ReconcileTimeout > maxReconcileTimeout {
-		return nil, StorageEstimate{}, fmt.Errorf("reconcile timeout must be between 100ms and %s", maxReconcileTimeout)
+		return nil, false, StorageEstimate{}, fmt.Errorf("reconcile timeout must be between 100ms and %s", maxReconcileTimeout)
 	}
 	if cfg.RunID != "" {
 		if err := ValidateRunID(cfg.RunID); err != nil {
-			return nil, StorageEstimate{}, err
+			return nil, false, StorageEstimate{}, err
 		}
 	}
 	if cfg.MaxUnexpected5xxRatio <= 0 || cfg.MaxUnexpected5xxRatio > 1 || math.IsNaN(cfg.MaxUnexpected5xxRatio) {
-		return nil, StorageEstimate{}, fmt.Errorf("max 5xx abort threshold must be in (0, 1]")
+		return nil, false, StorageEstimate{}, fmt.Errorf("max 5xx abort threshold must be in (0, 1]")
 	}
 	if cfg.MinSamplesForAbort < 1 || cfg.MinSamplesForAbort > 100000 {
-		return nil, StorageEstimate{}, fmt.Errorf("min samples for abort must be in [1, 100000]")
+		return nil, false, StorageEstimate{}, fmt.Errorf("min samples for abort must be in [1, 100000]")
 	}
 	if cfg.LogicalStorageBudget <= 0 || cfg.CurrentRetainedBytes < 0 || cfg.PhysicalStorageBudget < 0 {
-		return nil, StorageEstimate{}, fmt.Errorf("storage budgets must be valid non-negative integers with positive logical budget")
+		return nil, false, StorageEstimate{}, fmt.Errorf("storage budgets must be valid non-negative integers with positive logical budget")
 	}
 	if cfg.MaxResultBytes <= 0 || cfg.MaxEventValueBytes <= 0 || cfg.MaxActiveJobs < 1 {
-		return nil, StorageEstimate{}, fmt.Errorf("max result bytes, max event value bytes, and max active jobs must be positive")
+		return nil, false, StorageEstimate{}, fmt.Errorf("max result bytes, max event value bytes, and max active jobs must be positive")
 	}
 	if cfg.StageIndex < 1 || cfg.TotalStages < 1 || cfg.StageIndex > cfg.TotalStages {
-		return nil, StorageEstimate{}, fmt.Errorf("stage index/total stages invalid (%d/%d)", cfg.StageIndex, cfg.TotalStages)
+		return nil, false, StorageEstimate{}, fmt.Errorf("stage index/total stages invalid (%d/%d)", cfg.StageIndex, cfg.TotalStages)
 	}
 
 	est, err := EstimateStorageBudget(cfg)
 	if err != nil {
-		return nil, StorageEstimate{}, err
+		return nil, false, StorageEstimate{}, err
 	}
 	if !est.WithinBudget {
-		return nil, est, fmt.Errorf("projected storage exceeds configured Z-1 no-purge budget (peak_logical=%d/%d B, est_physical=%d/%d B)",
+		return nil, false, est, fmt.Errorf("projected storage exceeds configured Z-1 no-purge budget (peak_logical=%d/%d B, est_physical=%d/%d B)",
 			est.ProjectedPeakLogicalBytes, est.LogicalStorageBudgetBytes, est.EstimatedPhysicalWALBytes, est.PhysicalStorageBudgetBytes)
 	}
-	return u, est, nil
+	return u, isLoopback, est, nil
 }
 
 // EstimateStorageBudget calculates overflow-safe Z-1 (no automatic purge)
@@ -393,8 +453,6 @@ func EstimateStorageBudget(cfg Config) (StorageEstimate, error) {
 	if err != nil {
 		return StorageEstimate{}, fmt.Errorf("per-job reservation overflow: %w", err)
 	}
-	// Account for durable active-job reservations up to min(planned, MaxActiveJobs),
-	// NOT merely HTTP client concurrency (F05).
 	durableResJobs := planned
 	if int64(cfg.MaxActiveJobs) < durableResJobs {
 		durableResJobs = int64(cfg.MaxActiveJobs)
@@ -427,7 +485,6 @@ func EstimateStorageBudget(cfg Config) (StorageEstimate, error) {
 	if err != nil {
 		return StorageEstimate{}, fmt.Errorf("peak logical bytes overflow: %w", err)
 	}
-	// Conservative 3x physical DB heap, indexes, and WAL factor.
 	physicalWAL, err := checkedMulInt64(committed, 3)
 	if err != nil {
 		return StorageEstimate{}, fmt.Errorf("estimated physical WAL bytes overflow: %w", err)
@@ -467,11 +524,8 @@ func EstimateStorageBudget(cfg Config) (StorageEstimate, error) {
 // BuildSyntheticRequestBody constructs an exact canonical EventWorks admission
 // envelope (`pipeline`, `payload`, `metadata.correlation_id`) conforming to
 // httpapi.ParseAdmissionEnvelope and schemas/input-v1.schema.json (F01).
-//
-// The inner `payload` object is padded deterministically to exact targetPayloadBytes
-// bytes (for 1 KiB, 10 KiB, 100 KiB, or any bounded size within [128, 131072]).
 func BuildSyntheticRequestBody(pipelineID, profile, runID string, seq int64, targetPayloadBytes int) ([]byte, string, error) {
-	if !isCanonicalID(pipelineID, 128) {
+	if !isCanonicalDomainToken(pipelineID, 128) {
 		return nil, "", fmt.Errorf("invalid pipeline ID %q", pipelineID)
 	}
 	if profile != "transform" && profile != "passthrough" {
@@ -494,8 +548,6 @@ func BuildSyntheticRequestBody(pipelineID, profile, runID string, seq int64, tar
 		return nil, "", fmt.Errorf("generated identifiers exceed 128-char limit")
 	}
 
-	// Deterministic struct layout matching schemas/input-v1.schema.json:
-	// required: entity_id (string), value (number); forbidden: processed_value.
 	type syntheticPayload struct {
 		EntityID string `json:"entity_id"`
 		Value    int64  `json:"value"`
@@ -567,6 +619,7 @@ type admissionResult struct {
 	kind           admissionOutcomeKind
 	jobID          string
 	latency        time.Duration
+	completedAt    time.Time
 	hadUnknown     bool
 	integrityLatch bool
 }
@@ -608,8 +661,8 @@ var validCanonicalJobStates = map[string]struct{}{
 	"COMPLETED":         {},
 }
 
-// validateAdmissionSuccessResponse enforces F04 strict response DTO validation
-// before any HTTP 200/202 can be recorded as confirmed acceptance.
+// validateAdmissionSuccessResponse enforces F04/F04-A strict response DTO and
+// canonical domain JobID validation before recording any HTTP 200/202 acceptance.
 func validateAdmissionSuccessResponse(status int, locationHeader string, raw []byte, expectedPipeline string) (jobResponseDTO, error) {
 	if status != http.StatusOK && status != http.StatusAccepted {
 		return jobResponseDTO{}, fmt.Errorf("non-success status %d", status)
@@ -645,20 +698,23 @@ func validateAdmissionSuccessResponse(status int, locationHeader string, raw []b
 	return dto, nil
 }
 
+// isCanonicalJobID matches internal/domain.ParseJobID ([A-Za-z0-9._:+-]{1,128})
+// plus application.CanonicalJobStatusURL dot-segment rejection ("." and "..") (F04-A).
 func isCanonicalJobID(id string) bool {
-	if !isCanonicalID(id, 128) {
+	if !isCanonicalDomainToken(id, 128) {
 		return false
 	}
 	return id != "." && id != ".."
 }
 
-func isCanonicalID(id string, maxLen int) bool {
+func isCanonicalDomainToken(id string, maxLen int) bool {
 	if len(id) == 0 || len(id) > maxLen {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':'
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '+' || c == '-'
 		if !ok {
 			return false
 		}
@@ -666,9 +722,9 @@ func isCanonicalID(id string, maxLen int) bool {
 	return true
 }
 
-// buildNoRedirectClient wraps or creates an HTTP client that unconditionally
-// refuses HTTP redirects so requests never escape the approved target origin (F04).
-func buildNoRedirectClient(cfg Config, base *http.Client) *http.Client {
+// buildSafeHTTPClient enforces zero redirects and, for default loopback targets,
+// verifies at dial time that the resolved destination IP is strictly loopback (F04-A).
+func buildSafeHTTPClient(cfg Config, isLoopback bool, base *http.Client) *http.Client {
 	rejectRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -680,15 +736,32 @@ func buildNoRedirectClient(cfg Config, base *http.Client) *http.Client {
 		}
 		return &cp
 	}
+
+	dialer := &net.Dialer{
+		Timeout:   min(cfg.RequestTimeout, 5*time.Second),
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		MaxIdleConns:        cfg.Concurrency,
+		MaxIdleConnsPerHost: cfg.Concurrency,
+		MaxConnsPerHost:     cfg.Concurrency,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	if isLoopback {
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			safeAddr, err := verifyLoopbackDialAddress(ctx, net.DefaultResolver, addr)
+			if err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, safeAddr)
+		}
+	} else {
+		tr.DialContext = dialer.DialContext
+	}
 	return &http.Client{
 		Timeout:       cfg.RequestTimeout,
 		CheckRedirect: rejectRedirect,
-		Transport: &http.Transport{
-			MaxIdleConns:        cfg.Concurrency,
-			MaxIdleConnsPerHost: cfg.Concurrency,
-			MaxConnsPerHost:     cfg.Concurrency,
-			IdleConnTimeout:     30 * time.Second,
-		},
+		Transport:     tr,
 	}
 }
 
@@ -699,7 +772,8 @@ type scheduledRequest struct {
 
 // Run executes one bounded synthetic qualification stage with strict cohort
 // separation, warm-up & measured stop conditions, unknown outcome preservation,
-// and authoritative durable T7 completion accounting.
+// authoritative high-precision ACCEPTED/COMPLETED timeline metrics, and
+// unambiguous QualificationStatus classification (F04-A & F05-A).
 func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.Client) (Report, error) {
 	if cfg.RunID == "" {
 		genID, err := GenerateUniqueRunID()
@@ -709,28 +783,31 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 		cfg.RunID = genID
 	}
 
-	u, est, err := ValidateConfig(cfg)
+	u, isLoopback, est, err := ValidateConfig(cfg)
 	if err != nil {
 		return Report{}, err
 	}
 
 	rep := Report{
-		HarnessStatus:       "COMPLETED",
-		QualificationStatus: "ESTIMATE_ONLY",
-		RunID:               cfg.RunID,
-		StageIndex:          cfg.StageIndex,
-		TotalStages:         cfg.TotalStages,
-		TargetHost:          u.Host,
-		PipelineID:          cfg.PipelineID,
-		ProcessorProfile:    cfg.ProcessorProfile,
-		PayloadBytes:        cfg.PayloadBytes,
-		OfferedRateRPS:      cfg.RateRPS,
-		Concurrency:         cfg.Concurrency,
-		StorageEstimate:     est,
+		HarnessStatus:         "COMPLETED",
+		QualificationStatus:   QualEstimateOnly,
+		WorkloadMode:          cfg.WorkloadMode,
+		RunID:                 cfg.RunID,
+		StageIndex:            cfg.StageIndex,
+		TotalStages:           cfg.TotalStages,
+		TargetHost:            u.Host,
+		PipelineID:            cfg.PipelineID,
+		ProcessorProfile:      cfg.ProcessorProfile,
+		PayloadBytes:          cfg.PayloadBytes,
+		OfferedRateRPS:        cfg.RateRPS,
+		Concurrency:           cfg.Concurrency,
+		ConfiguredDurationSec: cfg.Duration.Seconds(),
+		ClockPrecisionNote:    "Authoritative durable E2E latency uses PostgreSQL UTC RFC3339Nano ACCEPTED->COMPLETED job_history.at timestamps (durable transition-time proxy, not exact WAL fsync); window membership compares PostgreSQL timeline timestamps against client UTC window boundaries (subject to host clock skew on remote targets); fallback JobResponse created_at/updated_at values are second-truncated RFC3339 and excluded from authoritative metrics.",
+		StorageEstimate:       est,
 		StopConditions: StopConditionSummary{
 			AutomaticChecks: []string{
 				"capacity_integrity_gate_503_CAPACITY_UNAVAILABLE",
-				fmt.Sprintf("unexpected_5xx_ratio_gt_%.4f_after_%d_samples", cfg.MaxUnexpected5xxRatio, cfg.MinSamplesForAbort),
+				fmt.Sprintf("unexpected_5xx_or_malformed_ratio_gt_%.4f_after_%d_samples", cfg.MaxUnexpected5xxRatio, cfg.MinSamplesForAbort),
 				"http_redirect_escape_rejected",
 				"z1_logical_and_physical_storage_preflight",
 			},
@@ -746,7 +823,7 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 		return rep, nil
 	}
 
-	client := buildNoRedirectClient(cfg, baseClient)
+	client := buildSafeHTTPClient(cfg, isLoopback, baseClient)
 
 	totalDur, _ := checkedAddDuration(cfg.Warmup, cfg.Duration)
 	stageCtx, cancel := context.WithTimeout(ctx, totalDur+cfg.RequestTimeout)
@@ -774,17 +851,6 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 		seqCounter     int64
 	)
 
-	triggerStop := func(phase, reason string) {
-		mu.Lock()
-		if !stopTriggered {
-			stopTriggered = true
-			stopReason = reason
-			stopPhase = phase
-			cancel()
-		}
-		mu.Unlock()
-	}
-
 	recordCohortOutcome := func(c *CohortMetrics, jobSet map[string]struct{}, phase string, res admissionResult, collectLatency bool) {
 		c.OfferedRequests++
 		if res.hadUnknown {
@@ -796,6 +862,11 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 		switch res.kind {
 		case outcomeAcceptedNew:
 			c.AcceptedNew++
+			if !res.completedAt.IsZero() && !res.completedAt.After(windowEnd) {
+				c.AcceptedInWindow++
+			} else {
+				c.AcceptedPostWindow++
+			}
 			if collectLatency {
 				admitLatencies = append(admitLatencies, float64(res.latency.Microseconds())/1000.0)
 			}
@@ -809,6 +880,11 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 			}
 		case outcomeReconciledAccepted:
 			c.ReconciledAccepted++
+			if !res.completedAt.IsZero() && !res.completedAt.After(windowEnd) {
+				c.AcceptedInWindow++
+			} else {
+				c.AcceptedPostWindow++
+			}
 			if collectLatency {
 				admitLatencies = append(admitLatencies, float64(res.latency.Microseconds())/1000.0)
 			}
@@ -920,103 +996,159 @@ dispatchLoop:
 	ticker.Stop()
 	close(jobsCh)
 	wg.Wait()
-	_ = triggerStop
 
-	actualWindowEnd := time.Now().UTC()
-	if actualWindowEnd.Before(windowEnd) && actualWindowEnd.After(windowStart) {
-		windowEnd = actualWindowEnd
-		rep.WindowEndRFC3339 = windowEnd.Format(time.RFC3339Nano)
+	dispatchEnd := time.Now().UTC()
+	callerCanceled := ctx.Err() != nil
+
+	var measuredDur time.Duration
+	if dispatchEnd.After(windowStart) {
+		endCap := dispatchEnd
+		if endCap.After(windowEnd) {
+			endCap = windowEnd
+		}
+		measuredDur = endCap.Sub(windowStart)
+		rep.WindowEndRFC3339 = endCap.Format(time.RFC3339Nano)
 	}
-	measuredSec := windowEnd.Sub(windowStart).Seconds()
-	if measuredSec <= 0 {
-		measuredSec = cfg.Duration.Seconds()
-	}
-	rep.MeasuredDurationSec = measuredSec
+	rep.MeasuredDurationSec = measuredDur.Seconds()
+	rep.MeasurementWindowComplete = !callerCanceled && !stopTriggered && measuredDur >= (cfg.Duration*95)/100
 
 	rep.StopConditions.AutomaticTriggered = stopTriggered
 	rep.StopConditions.AutomaticReason = stopReason
 	rep.StopConditions.AutomaticPhase = stopPhase
-	if stopTriggered {
+	switch {
+	case callerCanceled:
+		rep.HarnessStatus = "CANCELED"
+	case stopTriggered:
 		rep.HarnessStatus = "STOPPED_EARLY"
+	default:
+		rep.HarnessStatus = "COMPLETED"
 	}
 
-	// Accepted throughput strictly counts ONLY measured-cohort new & reconciled
-	// durable admissions (excluding warm-up and historical replays; F04 & F05).
-	measuredAccepted := rep.MeasuredCohort.AcceptedNew + rep.MeasuredCohort.ReconciledAccepted
-	if measuredSec > 0 {
-		rep.AcceptedThroughputRPS = float64(measuredAccepted) / measuredSec
+	measuredAcceptedTotal := rep.MeasuredCohort.AcceptedNew + rep.MeasuredCohort.ReconciledAccepted
+	if rep.MeasuredDurationSec > 0 {
+		rep.InWindowAcceptedThroughputRPS = float64(rep.MeasuredCohort.AcceptedInWindow) / rep.MeasuredDurationSec
+		rep.TotalMeasuredAcceptedThroughputRPS = float64(measuredAcceptedTotal) / rep.MeasuredDurationSec
 	}
 	rep.AdmissionLatency = summarizeLatencies("http_admission_round_trip", admitLatencies)
 	rep.WarmupCohort.TrackedAcceptedJobs = len(warmupJobIDs)
 	rep.MeasuredCohort.TrackedAcceptedJobs = len(measuredJobIDs)
 
-	// Reconcile BOTH warm-up AND measured accepted jobs even when stopped early (F04 & F05).
-	if !cfg.SkipCompletionTracking && (len(warmupJobIDs) > 0 || len(measuredJobIDs) > 0) {
-		reconcileCtx, recCancel := context.WithTimeout(context.Background(), cfg.ReconcileTimeout)
-		defer recCancel()
+	// Reconcile BOTH warm-up AND measured accepted jobs even on caller cancel / early stop (F04-A).
+	runReconcile := !cfg.SkipCompletionTracking && cfg.WorkloadMode != ModeAdmissionOnly
+	if runReconcile {
+		rep.WarmupCohort.ReconciliationExecuted = true
+		rep.MeasuredCohort.ReconciliationExecuted = true
+		if len(warmupJobIDs) > 0 || len(measuredJobIDs) > 0 {
+			reconcileCtx, recCancel := context.WithTimeout(context.Background(), cfg.ReconcileTimeout)
+			defer recCancel()
 
-		if len(warmupJobIDs) > 0 {
-			reconcileCohortJobs(reconcileCtx, client, u.String(), bearerToken, cfg.Concurrency, warmupJobIDs, windowStart, windowEnd, &rep.WarmupCohort)
-		}
-		if len(measuredJobIDs) > 0 {
-			t7Lat, proxyLat := reconcileCohortJobs(reconcileCtx, client, u.String(), bearerToken, cfg.Concurrency, measuredJobIDs, windowStart, windowEnd, &rep.MeasuredCohort)
-			rep.DurableT7E2ELatency = summarizeLatencies("authoritative_t7_completed_history_at", t7Lat)
-			rep.JobUpdatedAtProxyLatency = summarizeLatencies("fallback_job_updated_at_proxy_less_precise", proxyLat)
-			if measuredSec > 0 {
-				// Strictly divide ONLY in-window measured-cohort completions by measuredSec (F05).
-				rep.InWindowDeliveredThroughputRPS = float64(rep.MeasuredCohort.ConfirmedCompletedInWindow) / measuredSec
+			if len(warmupJobIDs) > 0 {
+				reconcileCohortJobs(reconcileCtx, client, u.String(), bearerToken, cfg.Concurrency, warmupJobIDs, windowStart, windowEnd, &rep.WarmupCohort)
+			}
+			if len(measuredJobIDs) > 0 {
+				t7Lat, fallbackLat := reconcileCohortJobs(reconcileCtx, client, u.String(), bearerToken, cfg.Concurrency, measuredJobIDs, windowStart, windowEnd, &rep.MeasuredCohort)
+				rep.DurableT7E2ELatency = summarizeLatencies("authoritative_history_accepted_to_completed_at", t7Lat)
+				rep.FallbackProxyE2ELatency = summarizeLatencies("fallback_second_truncated_created_or_updated_at_proxy", fallbackLat)
+				if rep.MeasuredDurationSec > 0 {
+					// Strictly authoritative timeline in-window completions ONLY (never fallback estimates; F05-A).
+					rep.InWindowDeliveredThroughputRPS = float64(rep.MeasuredCohort.ConfirmedCompletedInWindow) / rep.MeasuredDurationSec
+				}
 			}
 		}
 	}
 
-	// Evaluate QualificationStatus separately from HarnessStatus (F04).
-	evaluateQualificationStatus(cfg, &rep)
+	evaluateQualificationStatus(cfg, callerCanceled, runReconcile, &rep)
 	return rep, nil
 }
 
-func evaluateQualificationStatus(cfg Config, rep *Report) {
-	var failures []string
+// evaluateQualificationStatus separates ESTIMATE_ONLY, ADMISSION_ONLY,
+// QUALIFICATION_INCOMPLETE, QUALIFICATION_FAIL, and QUALIFICATION_PASS (F04-A).
+func evaluateQualificationStatus(cfg Config, callerCanceled, reconciliationExecuted bool, rep *Report) {
+	var failReasons []string
+	var incompleteReasons []string
+
+	// Hard failure conditions apply across ALL live modes.
 	if rep.StopConditions.AutomaticTriggered {
-		failures = append(failures, fmt.Sprintf("automatic_stop_condition:%s(%s)", rep.StopConditions.AutomaticReason, rep.StopConditions.AutomaticPhase))
+		failReasons = append(failReasons, fmt.Sprintf("automatic_stop_condition:%s(%s)", rep.StopConditions.AutomaticReason, rep.StopConditions.AutomaticPhase))
 	}
 	if rep.IntegrityGateTripped {
-		failures = append(failures, "capacity_integrity_gate_tripped")
+		failReasons = append(failReasons, "capacity_integrity_gate_tripped")
 	}
 	if rep.WarmupCohort.UnresolvedUnknownOutcomes > 0 {
-		failures = append(failures, fmt.Sprintf("warmup_unresolved_unknown_outcomes:%d", rep.WarmupCohort.UnresolvedUnknownOutcomes))
+		failReasons = append(failReasons, fmt.Sprintf("warmup_unresolved_unknown_outcomes:%d", rep.WarmupCohort.UnresolvedUnknownOutcomes))
 	}
 	if rep.MeasuredCohort.UnresolvedUnknownOutcomes > 0 {
-		failures = append(failures, fmt.Sprintf("measured_unresolved_unknown_outcomes:%d", rep.MeasuredCohort.UnresolvedUnknownOutcomes))
+		failReasons = append(failReasons, fmt.Sprintf("measured_unresolved_unknown_outcomes:%d", rep.MeasuredCohort.UnresolvedUnknownOutcomes))
 	}
 	if rep.WarmupCohort.MalformedSuccessResponses > 0 || rep.MeasuredCohort.MalformedSuccessResponses > 0 {
-		failures = append(failures, fmt.Sprintf("malformed_success_responses:%d", rep.WarmupCohort.MalformedSuccessResponses+rep.MeasuredCohort.MalformedSuccessResponses))
+		failReasons = append(failReasons, fmt.Sprintf("malformed_success_responses:%d", rep.WarmupCohort.MalformedSuccessResponses+rep.MeasuredCohort.MalformedSuccessResponses))
 	}
 	if rep.WarmupCohort.RedirectRejected > 0 || rep.MeasuredCohort.RedirectRejected > 0 {
-		failures = append(failures, fmt.Sprintf("http_redirects_rejected:%d", rep.WarmupCohort.RedirectRejected+rep.MeasuredCohort.RedirectRejected))
-	}
-	if rep.WarmupCohort.Unaccounted > 0 || rep.MeasuredCohort.Unaccounted > 0 {
-		failures = append(failures, fmt.Sprintf("incomplete_durable_accounting:%d", rep.WarmupCohort.Unaccounted+rep.MeasuredCohort.Unaccounted))
-	}
-	if cfg.ExpectPositiveAdmissions && (rep.MeasuredCohort.AcceptedNew+rep.MeasuredCohort.ReconciledAccepted) == 0 {
-		failures = append(failures, "zero_valid_measured_admissions")
+		failReasons = append(failReasons, fmt.Sprintf("http_redirects_rejected:%d", rep.WarmupCohort.RedirectRejected+rep.MeasuredCohort.RedirectRejected))
 	}
 	if !cfg.AllowHistoricalReplays && (rep.WarmupCohort.HistoricalReplay > 0 || rep.MeasuredCohort.HistoricalReplay > 0) {
-		failures = append(failures, fmt.Sprintf("unexpected_historical_replays:%d", rep.WarmupCohort.HistoricalReplay+rep.MeasuredCohort.HistoricalReplay))
+		failReasons = append(failReasons, fmt.Sprintf("unexpected_historical_replays:%d", rep.WarmupCohort.HistoricalReplay+rep.MeasuredCohort.HistoricalReplay))
 	}
 
-	if len(failures) > 0 {
-		rep.QualificationStatus = "QUALIFICATION_FAIL"
-		rep.QualificationFailures = failures
-	} else {
-		rep.QualificationStatus = "QUALIFICATION_PASS"
+	// Incomplete execution conditions (caller cancel, partial window, skipped/unaccounted/still-active).
+	if callerCanceled {
+		incompleteReasons = append(incompleteReasons, "caller_context_canceled")
+	}
+	if !rep.MeasurementWindowComplete {
+		incompleteReasons = append(incompleteReasons, fmt.Sprintf("partial_measurement_window:%.3fs/%.3fs", rep.MeasuredDurationSec, rep.ConfiguredDurationSec))
+	}
+	if rep.WarmupCohort.Unaccounted > 0 || rep.MeasuredCohort.Unaccounted > 0 {
+		incompleteReasons = append(incompleteReasons, fmt.Sprintf("unaccounted_accepted_jobs:%d", rep.WarmupCohort.Unaccounted+rep.MeasuredCohort.Unaccounted))
+	}
+
+	measuredAccepted := rep.MeasuredCohort.AcceptedNew + rep.MeasuredCohort.ReconciledAccepted
+
+	switch cfg.WorkloadMode {
+	case ModeE2EPositive:
+		if !reconciliationExecuted {
+			incompleteReasons = append(incompleteReasons, "mandatory_completion_tracking_skipped")
+		}
+		if measuredAccepted == 0 {
+			failReasons = append(failReasons, "zero_valid_measured_admissions")
+		}
+		if reconciliationExecuted && measuredAccepted > 0 && rep.MeasuredCohort.ConfirmedCompleted == 0 {
+			failReasons = append(failReasons, "zero_confirmed_durable_completions")
+		}
+		if rep.WarmupCohort.TerminalFailed > 0 || rep.MeasuredCohort.TerminalFailed > 0 {
+			failReasons = append(failReasons, fmt.Sprintf("terminal_failed_jobs:%d", rep.WarmupCohort.TerminalFailed+rep.MeasuredCohort.TerminalFailed))
+		}
+		if rep.WarmupCohort.StillActive > 0 || rep.MeasuredCohort.StillActive > 0 {
+			incompleteReasons = append(incompleteReasons, fmt.Sprintf("jobs_still_active_at_reconcile_deadline:%d", rep.WarmupCohort.StillActive+rep.MeasuredCohort.StillActive))
+		}
+
+	case ModeAdmissionOnly:
+		if measuredAccepted == 0 {
+			failReasons = append(failReasons, "zero_valid_measured_admissions")
+		}
+
+	case ModeIntentionalFailure:
+		// Intentional failure experiments allow rejections/terminal failures, but
+		// still require complete accounting when completion tracking is enabled.
+		if !reconciliationExecuted && (rep.WarmupCohort.TrackedAcceptedJobs > 0 || rep.MeasuredCohort.TrackedAcceptedJobs > 0) {
+			incompleteReasons = append(incompleteReasons, "completion_tracking_skipped_with_accepted_jobs")
+		}
+	}
+
+	switch {
+	case len(failReasons) > 0:
+		rep.QualificationStatus = QualFail
+		rep.QualificationReasons = append(failReasons, incompleteReasons...)
+	case len(incompleteReasons) > 0:
+		rep.QualificationStatus = QualIncomplete
+		rep.QualificationReasons = incompleteReasons
+	case cfg.WorkloadMode == ModeAdmissionOnly:
+		rep.QualificationStatus = QualAdmission
+		rep.QualificationReasons = []string{"admission_only_mode_durable_completion_not_verified"}
+	default:
+		rep.QualificationStatus = QualPass
 	}
 }
 
-// executeAdmissionWithReconcile sends POST /api/v1/jobs with the exact canonical
-// admission envelope and, whenever transport failure or 503 DEPENDENCY_UNAVAILABLE
-// leaves the commit outcome unknown, replays the exact original Idempotency-Key
-// and byte-identical body. Subsequent non-success responses never downgrade an
-// unknown outcome to proven non-commit (F04).
 func executeAdmissionWithReconcile(
 	ctx context.Context,
 	client *http.Client,
@@ -1034,74 +1166,68 @@ func executeAdmissionWithReconcile(
 	endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/jobs"
 	start := time.Now()
 	status, loc, raw, reqErr := sendAdmissionOnce(ctx, client, endpoint, bearerToken, idemKey, immutableBody)
+	doneAt := time.Now().UTC()
 	lat := time.Since(start)
 
 	if reqErr == nil {
-		// Reject 3xx redirects unconditionally (F04).
 		if status >= 300 && status < 400 {
-			return admissionResult{kind: outcomeRedirectRejected, latency: lat}
+			return admissionResult{kind: outcomeRedirectRejected, latency: lat, completedAt: doneAt}
 		}
 		if status == http.StatusAccepted {
 			dto, valErr := validateAdmissionSuccessResponse(status, loc, raw, cfg.PipelineID)
 			if valErr != nil {
-				return admissionResult{kind: outcomeMalformedSuccess, latency: lat}
+				return admissionResult{kind: outcomeMalformedSuccess, latency: lat, completedAt: doneAt}
 			}
-			return admissionResult{kind: outcomeAcceptedNew, jobID: dto.JobID, latency: lat}
+			return admissionResult{kind: outcomeAcceptedNew, jobID: dto.JobID, latency: lat, completedAt: doneAt}
 		}
 		if status == http.StatusOK {
 			dto, valErr := validateAdmissionSuccessResponse(status, loc, raw, cfg.PipelineID)
 			if valErr != nil {
-				return admissionResult{kind: outcomeMalformedSuccess, latency: lat}
+				return admissionResult{kind: outcomeMalformedSuccess, latency: lat, completedAt: doneAt}
 			}
-			// Initial HTTP 200 without prior unknown outcome is a historical replay,
-			// NEVER counted as new accepted throughput (F04).
-			return admissionResult{kind: outcomeHistoricalReplay, jobID: dto.JobID, latency: lat}
+			return admissionResult{kind: outcomeHistoricalReplay, jobID: dto.JobID, latency: lat, completedAt: doneAt}
 		}
 		var errDTO errorResponseDTO
 		_ = json.Unmarshal(raw, &errDTO)
 		code := strings.ToUpper(strings.TrimSpace(errDTO.Code))
 		if status == http.StatusTooManyRequests && code == "CAPACITY_EXCEEDED" {
-			return admissionResult{kind: outcomeQuotaRejected, latency: lat}
+			return admissionResult{kind: outcomeQuotaRejected, latency: lat, completedAt: doneAt}
 		}
 		if status == http.StatusServiceUnavailable && code == "CAPACITY_UNAVAILABLE" {
-			return admissionResult{kind: outcomeIntegrityBlocked, latency: lat, integrityLatch: true}
+			return admissionResult{kind: outcomeIntegrityBlocked, latency: lat, completedAt: doneAt, integrityLatch: true}
 		}
 		if status >= 400 && status < 500 {
-			return admissionResult{kind: outcomeClientRejected, latency: lat}
+			return admissionResult{kind: outcomeClientRejected, latency: lat, completedAt: doneAt}
 		}
-		// 503 DEPENDENCY_UNAVAILABLE (canonical mapping for ErrAmbiguousCommit and
-		// transient DB uncertainty) enters unknown-outcome reconciliation below.
 		if status != http.StatusServiceUnavailable {
-			return admissionResult{kind: outcomeUnexpected5xx, latency: lat}
+			return admissionResult{kind: outcomeUnexpected5xx, latency: lat, completedAt: doneAt}
 		}
 	}
 
-	// Unknown outcome path (transport error, timeout, or 503 DEPENDENCY_UNAVAILABLE):
-	// replay exact original Idempotency-Key and byte-identical body.
-	// A subsequent non-success response does NOT prove the original request did not
-	// commit, so keep the outcome as UnresolvedUnknown unless authoritative 200/202 succeeds (F04).
 	integrityLatch := false
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
 			break
 		}
 		rStatus, rLoc, rRaw, rErr := sendAdmissionOnce(ctx, client, endpoint, bearerToken, idemKey, immutableBody)
+		rDoneAt := time.Now().UTC()
 		if rErr != nil {
 			continue
 		}
 		if rStatus >= 300 && rStatus < 400 {
-			return admissionResult{kind: outcomeRedirectRejected, latency: time.Since(start), hadUnknown: true}
+			return admissionResult{kind: outcomeRedirectRejected, latency: time.Since(start), completedAt: rDoneAt, hadUnknown: true}
 		}
 		if rStatus == http.StatusOK || rStatus == http.StatusAccepted {
 			dto, valErr := validateAdmissionSuccessResponse(rStatus, rLoc, rRaw, cfg.PipelineID)
 			if valErr != nil {
-				return admissionResult{kind: outcomeMalformedSuccess, latency: time.Since(start), hadUnknown: true}
+				return admissionResult{kind: outcomeMalformedSuccess, latency: time.Since(start), completedAt: rDoneAt, hadUnknown: true}
 			}
 			return admissionResult{
-				kind:       outcomeReconciledAccepted,
-				jobID:      dto.JobID,
-				latency:    time.Since(start),
-				hadUnknown: true,
+				kind:        outcomeReconciledAccepted,
+				jobID:       dto.JobID,
+				latency:     time.Since(start),
+				completedAt: rDoneAt,
+				hadUnknown:  true,
 			}
 		}
 		var rErrDTO errorResponseDTO
@@ -1114,6 +1240,7 @@ func executeAdmissionWithReconcile(
 	return admissionResult{
 		kind:           outcomeUnresolvedUnknown,
 		latency:        time.Since(start),
+		completedAt:    time.Now().UTC(),
 		hadUnknown:     true,
 		integrityLatch: integrityLatch,
 	}
@@ -1148,9 +1275,9 @@ func sendAdmissionOnce(
 	return resp.StatusCode, resp.Header.Get("Location"), raw, nil
 }
 
-// reconcileCohortJobs queries GET /api/v1/jobs/{id} (and GET /api/v1/jobs/{id}/events
-// for COMPLETED jobs to obtain authoritative T7 COMPLETED history timestamps) using
-// a bounded concurrent worker pool (F05).
+// reconcileCohortJobs classifies every tracked accepted job and computes
+// authoritative high-precision ACCEPTED->COMPLETED timeline latencies separately
+// from second-truncated JobResponse fallback estimates (F05-A).
 func reconcileCohortJobs(
 	ctx context.Context,
 	client *http.Client,
@@ -1161,7 +1288,7 @@ func reconcileCohortJobs(
 	windowStart time.Time,
 	windowEnd time.Time,
 	cohort *CohortMetrics,
-) (t7LatenciesMs []float64, updatedAtProxyMs []float64) {
+) (t7LatenciesMs []float64, fallbackLatenciesMs []float64) {
 	workers := concurrency
 	if workers < 1 {
 		workers = 1
@@ -1201,31 +1328,48 @@ func reconcileCohortJobs(
 
 				switch detail.Status {
 				case "COMPLETED":
-					t7At, hasT7 := fetchAuthoritativeCompletedAt(ctx, client, base, bearerToken, id)
+					acceptedAt, hasAccepted, completedAt, hasCompleted := fetchAuthoritativeTimelineTimestamps(ctx, client, base, bearerToken, id)
 					createdAt, hasCreated := parseTimestamp(detail.CreatedAt)
 					updatedAt, hasUpdated := parseTimestamp(detail.UpdatedAt)
 
-					var completionAt time.Time
-					var hasCompletionAt bool
-					if hasT7 {
-						completionAt = t7At
-						hasCompletionAt = true
-					} else if hasUpdated {
-						completionAt = updatedAt
-						hasCompletionAt = true
-					}
-
 					mu.Lock()
 					cohort.ConfirmedCompleted++
-					if hasCompletionAt && !completionAt.Before(windowStart) && !completionAt.After(windowEnd) {
-						cohort.ConfirmedCompletedInWindow++
+					// Authoritative window classification strictly uses timeline COMPLETED `at` (F05-A).
+					if hasCompleted {
+						switch {
+						case completedAt.Before(windowStart):
+							cohort.ConfirmedCompletedPreWindow++
+						case completedAt.After(windowEnd):
+							cohort.ConfirmedCompletedPostWindow++
+						default:
+							cohort.ConfirmedCompletedInWindow++
+						}
+					} else if hasUpdated {
+						// Fallback estimate strictly segregated from authoritative in-window count.
+						if !updatedAt.Before(windowStart) && !updatedAt.After(windowEnd) {
+							cohort.FallbackEstimatedCompletedWindow++
+						} else {
+							cohort.FallbackEstimatedCompletedOther++
+						}
 					} else {
-						cohort.PostWindowDrainCompleted++
+						cohort.ConfirmedCompletedUnknownTime++
 					}
-					if hasCreated && hasT7 && !t7At.Before(createdAt) {
-						t7LatenciesMs = append(t7LatenciesMs, float64(t7At.Sub(createdAt).Microseconds())/1000.0)
-					} else if hasCreated && hasUpdated && !updatedAt.Before(createdAt) {
-						updatedAtProxyMs = append(updatedAtProxyMs, float64(updatedAt.Sub(createdAt).Microseconds())/1000.0)
+
+					// Authoritative E2E latency requires BOTH high-precision ACCEPTED and COMPLETED timeline timestamps.
+					if hasAccepted && hasCompleted && !completedAt.Before(acceptedAt) {
+						t7LatenciesMs = append(t7LatenciesMs, float64(completedAt.Sub(acceptedAt).Microseconds())/1000.0)
+					} else {
+						// Lower-precision fallback strictly separated from authoritative DurableT7E2ELatency.
+						var endFallback time.Time
+						hasEnd := false
+						if hasCompleted {
+							endFallback, hasEnd = completedAt, true
+						} else if hasUpdated {
+							endFallback, hasEnd = updatedAt, true
+						}
+						if hasCreated && hasEnd && !endFallback.Before(createdAt) {
+							fallbackLatenciesMs = append(fallbackLatenciesMs, float64(endFallback.Sub(createdAt).Microseconds())/1000.0)
+						}
 					}
 					mu.Unlock()
 
@@ -1248,7 +1392,7 @@ func reconcileCohortJobs(
 		}()
 	}
 	wg.Wait()
-	return t7LatenciesMs, updatedAtProxyMs
+	return t7LatenciesMs, fallbackLatenciesMs
 }
 
 func fetchJobDetail(ctx context.Context, client *http.Client, base, bearerToken, id string) (jobResponseDTO, bool) {
@@ -1278,14 +1422,14 @@ func fetchJobDetail(ctx context.Context, client *http.Client, base, bearerToken,
 	return detail, true
 }
 
-// fetchAuthoritativeCompletedAt queries GET /api/v1/jobs/{id}/events (bounded
-// pagination) to retrieve the authoritative durable T7 COMPLETED job_history.at
-// timestamp (PR06 F04-A / PR07 F05).
-func fetchAuthoritativeCompletedAt(ctx context.Context, client *http.Client, base, bearerToken, id string) (time.Time, bool) {
+// fetchAuthoritativeTimelineTimestamps queries GET /api/v1/jobs/{id}/events
+// (bounded pagination) to obtain BOTH the high-precision RFC3339Nano ACCEPTED
+// admission timestamp AND COMPLETED durable T7 transition timestamp (F05-A).
+func fetchAuthoritativeTimelineTimestamps(ctx context.Context, client *http.Client, base, bearerToken, id string) (acceptedAt time.Time, hasAccepted bool, completedAt time.Time, hasCompleted bool) {
 	cursor := ""
 	for page := 0; page < maxTimelinePagesPerJob; page++ {
 		if ctx.Err() != nil {
-			return time.Time{}, false
+			return acceptedAt, hasAccepted, completedAt, hasCompleted
 		}
 		endpoint := base + "/api/v1/jobs/" + url.PathEscape(id) + "/events?limit=200"
 		if cursor != "" {
@@ -1293,37 +1437,45 @@ func fetchAuthoritativeCompletedAt(ctx context.Context, client *http.Client, bas
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			return time.Time{}, false
+			return acceptedAt, hasAccepted, completedAt, hasCompleted
 		}
 		if bearerToken != "" {
 			req.Header.Set("Authorization", "Bearer "+bearerToken)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return time.Time{}, false
+			return acceptedAt, hasAccepted, completedAt, hasCompleted
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 		resp.Body.Close()
 		if readErr != nil || resp.StatusCode != http.StatusOK {
-			return time.Time{}, false
+			return acceptedAt, hasAccepted, completedAt, hasCompleted
 		}
 		var pageDTO timelinePageDTO
 		if err := json.Unmarshal(raw, &pageDTO); err != nil {
-			return time.Time{}, false
+			return acceptedAt, hasAccepted, completedAt, hasCompleted
 		}
 		for _, entry := range pageDTO.Items {
-			if entry.Transition == "COMPLETED" {
+			if entry.Transition == "ACCEPTED" && !hasAccepted {
 				if ts, ok := parseTimestamp(entry.At); ok {
-					return ts, true
+					acceptedAt, hasAccepted = ts, true
 				}
 			}
+			if entry.Transition == "COMPLETED" && !hasCompleted {
+				if ts, ok := parseTimestamp(entry.At); ok {
+					completedAt, hasCompleted = ts, true
+				}
+			}
+		}
+		if hasAccepted && hasCompleted {
+			return acceptedAt, hasAccepted, completedAt, hasCompleted
 		}
 		if pageDTO.NextCursor == nil || strings.TrimSpace(*pageDTO.NextCursor) == "" {
 			break
 		}
 		cursor = *pageDTO.NextCursor
 	}
-	return time.Time{}, false
+	return acceptedAt, hasAccepted, completedAt, hasCompleted
 }
 
 func parseTimestamp(raw string) (time.Time, bool) {
@@ -1399,12 +1551,24 @@ func checkedAddDuration(a, b time.Duration) (time.Duration, bool) {
 	return a + b, true
 }
 
+func cliExitCode(status string) int {
+	switch status {
+	case QualEstimateOnly, QualPass, QualAdmission:
+		return 0
+	case QualIncomplete:
+		return 3
+	default:
+		return 2
+	}
+}
+
 func main() {
 	cfg := DefaultConfig()
 	flag.StringVar(&cfg.TargetURL, "target", cfg.TargetURL, "Target EventWorks base origin URL (loopback default)")
 	flag.BoolVar(&cfg.AllowAuthorizedTarget, "allow-authorized-target", false, "Explicitly permit an authorized non-loopback test target")
 	flag.StringVar(&cfg.ConfirmTargetHost, "confirm-target-host", "", "Exact hostname confirmation required for non-loopback targets")
 	flag.BoolVar(&cfg.AllowInsecureTestHTTP, "allow-insecure-test-http", false, "Allow non-loopback HTTP only on isolated test networks")
+	flag.StringVar(&cfg.WorkloadMode, "mode", cfg.WorkloadMode, "Workload mode (e2e_positive|admission_only|intentional_failure)")
 	flag.StringVar(&cfg.PipelineID, "pipeline", cfg.PipelineID, "Target pipeline ID")
 	flag.StringVar(&cfg.ProcessorProfile, "profile", cfg.ProcessorProfile, "Synthetic processor profile (transform|passthrough)")
 	flag.IntVar(&cfg.PayloadBytes, "payload-bytes", cfg.PayloadBytes, "Exact synthetic payload size in bytes (1024, 10240, 102400)")
@@ -1423,7 +1587,7 @@ func main() {
 	flag.IntVar(&cfg.StageIndex, "stage-index", cfg.StageIndex, "Current stage index in a multi-stage soak/ramp protocol")
 	flag.IntVar(&cfg.TotalStages, "total-stages", cfg.TotalStages, "Total stages in a multi-stage soak/ramp protocol")
 	flag.BoolVar(&cfg.DryRunEstimateOnly, "dry-run-estimate", false, "Validate target safety and output storage budget estimate without sending traffic")
-	flag.BoolVar(&cfg.SkipCompletionTracking, "skip-completion-tracking", false, "Skip post-stage GET /api/v1/jobs/{id} accounting")
+	flag.BoolVar(&cfg.SkipCompletionTracking, "skip-completion-tracking", false, "Skip post-stage GET /api/v1/jobs/{id} accounting (marks e2e_positive QUALIFICATION_INCOMPLETE)")
 	flag.Parse()
 
 	token := os.Getenv(cfg.BearerTokenEnv)
@@ -1439,7 +1603,5 @@ func main() {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(rep)
-	if rep.QualificationStatus == "QUALIFICATION_FAIL" {
-		os.Exit(2)
-	}
+	os.Exit(cliExitCode(rep.QualificationStatus))
 }

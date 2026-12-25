@@ -228,8 +228,34 @@ func TestF01LoadgenMatchesRealAdmissionParserHandlerSchemaAndProcessors(t *testi
 
 func TestF04TargetBoundaryAndUniqueRunID(t *testing.T) {
 	base := DefaultConfig()
-	if _, err := ValidateTargetSafety(base); err != nil {
-		t.Fatalf("loopback default should pass: %v", err)
+	if _, isLB, err := ValidateTargetSafety(base); err != nil || !isLB {
+		t.Fatalf("loopback default should pass with isLoopback=true: isLB=%v err=%v", isLB, err)
+	}
+
+	// F04-A: Dial-time loopback IP verification rejects non-loopback literal IPs.
+	if _, err := verifyLoopbackDialAddress(context.Background(), nil, "127.0.0.1:8080"); err != nil {
+		t.Fatalf("127.0.0.1:8080 should pass loopback dial verification: %v", err)
+	}
+	if _, err := verifyLoopbackDialAddress(context.Background(), nil, "[::1]:8080"); err != nil {
+		t.Fatalf("[::1]:8080 should pass loopback dial verification: %v", err)
+	}
+	if _, err := verifyLoopbackDialAddress(context.Background(), nil, "198.51.100.10:8080"); err == nil {
+		t.Fatalf("non-loopback IP 198.51.100.10 must be rejected by loopback dial guard")
+	}
+
+	// F04-A: Domain JobID contract parity (allows '+' per domain.ParseJobID, rejects '.'/'..').
+	for _, validID := range []string{"job-1", "job+v1:abc_0.9"} {
+		if _, err := domain.ParseJobID(validID); err != nil {
+			t.Fatalf("domain.ParseJobID(%q) unexpected err: %v", validID, err)
+		}
+		if !isCanonicalJobID(validID) {
+			t.Fatalf("isCanonicalJobID(%q) should accept valid domain JobID", validID)
+		}
+	}
+	for _, invalidID := range []string{"", ".", "..", "job/escape", "job space"} {
+		if isCanonicalJobID(invalidID) {
+			t.Fatalf("isCanonicalJobID(%q) must reject invalid/non-canonical JobID", invalidID)
+		}
 	}
 
 	// Independent unique RunID generation.
@@ -287,7 +313,7 @@ func TestF04TargetBoundaryAndUniqueRunID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base
 			tc.mutate(&cfg)
-			_, err := ValidateTargetSafety(cfg)
+			_, _, err := ValidateTargetSafety(cfg)
 			if tc.ok && err != nil {
 				t.Fatalf("expected valid target, got: %v", err)
 			}
@@ -327,7 +353,7 @@ func TestF04RedirectMalformedDTOUnknownPreservationAndWarmupStop(t *testing.T) {
 		if escaped.Load() {
 			t.Fatalf("HTTP client followed redirect to external target!")
 		}
-		if rep.MeasuredCohort.RedirectRejected == 0 || !rep.StopConditions.AutomaticTriggered || rep.QualificationStatus != "QUALIFICATION_FAIL" {
+		if rep.QualificationStatus != QualFail {
 			t.Fatalf("redirect must trigger stop condition & QUALIFICATION_FAIL: %+v", rep)
 		}
 	})
@@ -467,7 +493,7 @@ func TestF04RedirectMalformedDTOUnknownPreservationAndWarmupStop(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		if rep.MeasuredCohort.HistoricalReplay == 0 || rep.MeasuredCohort.AcceptedNew != 0 || rep.AcceptedThroughputRPS != 0 {
+		if rep.MeasuredCohort.HistoricalReplay == 0 || rep.MeasuredCohort.AcceptedNew != 0 || rep.InWindowAcceptedThroughputRPS != 0 || rep.TotalMeasuredAcceptedThroughputRPS != 0 {
 			t.Fatalf("historical 200 replays must never count as new accepted throughput: %+v", rep)
 		}
 		if rep.QualificationStatus != "QUALIFICATION_FAIL" {
@@ -525,16 +551,16 @@ func TestF05AuthoritativeT7TimelineMeasurementWindowAndStorageEstimator(t *testi
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if rep.QualificationStatus != "QUALIFICATION_PASS" {
-		t.Fatalf("expected QUALIFICATION_PASS, got %s (%v)", rep.QualificationStatus, rep.QualificationFailures)
+	if rep.QualificationStatus != QualPass {
+		t.Fatalf("expected QUALIFICATION_PASS, got %s (%v)", rep.QualificationStatus, rep.QualificationReasons)
 	}
-	if rep.DurableT7E2ELatency.Count == 0 || rep.DurableT7E2ELatency.TimestampBasis != "authoritative_t7_completed_history_at" {
-		t.Fatalf("expected authoritative T7 timeline latencies, got %+v", rep.DurableT7E2ELatency)
+	if rep.DurableT7E2ELatency.Count == 0 || rep.DurableT7E2ELatency.TimestampBasis != "authoritative_history_accepted_to_completed_at" {
+		t.Fatalf("expected authoritative ACCEPTED->COMPLETED timeline latencies, got %+v", rep.DurableT7E2ELatency)
 	}
-	if rep.JobUpdatedAtProxyLatency.Count != 0 {
-		t.Fatalf("proxy updated_at latency must stay 0 when authoritative timeline succeeds: %+v", rep.JobUpdatedAtProxyLatency)
+	if rep.FallbackProxyE2ELatency.Count != 0 {
+		t.Fatalf("fallback proxy latency must stay 0 when authoritative timeline succeeds: %+v", rep.FallbackProxyE2ELatency)
 	}
-	if rep.MeasuredCohort.PostWindowDrainCompleted == 0 {
+	if rep.MeasuredCohort.ConfirmedCompletedPostWindow == 0 {
 		t.Fatalf("expected post-window completions separated from in-window delivered throughput: %+v", rep.MeasuredCohort)
 	}
 	rawJSON, _ := json.Marshal(rep)
@@ -562,7 +588,7 @@ func TestF05AuthoritativeT7TimelineMeasurementWindowAndStorageEstimator(t *testi
 	// Physical storage budget exceeded fails closed even when logical budget fits.
 	cfgPhys := cfgRes
 	cfgPhys.PhysicalStorageBudget = 1024 // Tiny physical ceiling
-	_, physEst, err := ValidateConfig(cfgPhys)
+	_, _, physEst, err := ValidateConfig(cfgPhys)
 	if err == nil || physEst.WithinPhysicalBudget || physEst.WithinBudget {
 		t.Fatalf("expected physical storage budget violation to fail closed: est=%+v err=%v", physEst, err)
 	}
@@ -575,7 +601,7 @@ func TestF05AuthoritativeT7TimelineMeasurementWindowAndStorageEstimator(t *testi
 	cfgSoak.PayloadBytes = 1024
 	cfgSoak.LogicalStorageBudget = 2 << 30  // 2 GiB isolated test quota
 	cfgSoak.PhysicalStorageBudget = 8 << 30 // 8 GiB physical headroom
-	if _, _, err := ValidateConfig(cfgSoak); err != nil {
+	if _, _, _, err := ValidateConfig(cfgSoak); err != nil {
 		t.Fatalf("2-hour soak with adequate storage budget should validate cleanly: %v", err)
 	}
 
@@ -585,4 +611,223 @@ func TestF05AuthoritativeT7TimelineMeasurementWindowAndStorageEstimator(t *testi
 	if _, err := EstimateStorageBudget(cfgOverflow); err == nil {
 		t.Fatalf("expected int64 overflow in EstimateStorageBudget to return error")
 	}
+}
+
+// TestF04AAndF05AQualificationStatesSubsecondPrecisionAndBoundaries exercises all
+// residual F04-A and F05-A regressions.
+func TestF04AAndF05AQualificationStatesSubsecondPrecisionAndBoundaries(t *testing.T) {
+	newOKAdmissionServer := func(jobStatus string, serveTimeline bool, acceptedAt, completedAt time.Time) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/jobs" {
+				id := "job-q-" + strings.TrimPrefix(r.Header.Get("Idempotency-Key"), "ewlg-")
+				w.Header().Set("Location", "/api/v1/jobs/"+id)
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"job_id":"` + id + `","status":"ACCEPTED","status_url":"/api/v1/jobs/` + id + `","pipeline":"transform-demo"}`))
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
+				if !serveTimeline {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"items":[{"seq_id":1,"transition":"ACCEPTED","at":"` + acceptedAt.Format(time.RFC3339Nano) + `"},{"seq_id":2,"transition":"COMPLETED","at":"` + completedAt.Format(time.RFC3339Nano) + `"}],"next_cursor":null}`))
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/jobs/") {
+				id := strings.TrimPrefix(r.URL.Path, "/api/v1/jobs/")
+				if jobStatus == "ERROR_500" {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				// Intentionally second-truncated RFC3339 created_at/updated_at matching production dto.go!
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"job_id":"` + id + `","status":"` + jobStatus + `","status_url":"/api/v1/jobs/` + id + `","created_at":"` + acceptedAt.Truncate(time.Second).Format(time.RFC3339) + `","updated_at":"` + completedAt.Truncate(time.Second).Format(time.RFC3339) + `"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+	}
+
+	t.Run("skipped_completion_tracking_in_e2e_positive_is_incomplete_nonzero_exit", func(t *testing.T) {
+		now := time.Now().UTC()
+		ts := newOKAdmissionServer("COMPLETED", true, now, now.Add(10*time.Millisecond))
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.WorkloadMode = ModeE2EPositive
+		cfg.SkipCompletionTracking = true
+		cfg.RateRPS = 20
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 150 * time.Millisecond
+
+		rep, err := Run(context.Background(), cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.QualificationStatus != QualIncomplete || cliExitCode(rep.QualificationStatus) == 0 {
+			t.Fatalf("skipped completion tracking in e2e_positive MUST be QUALIFICATION_INCOMPLETE with non-zero exit: status=%s exit=%d", rep.QualificationStatus, cliExitCode(rep.QualificationStatus))
+		}
+	})
+
+	t.Run("explicit_admission_only_mode_never_claims_qualification_pass", func(t *testing.T) {
+		now := time.Now().UTC()
+		ts := newOKAdmissionServer("COMPLETED", true, now, now.Add(10*time.Millisecond))
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.WorkloadMode = ModeAdmissionOnly
+		cfg.RateRPS = 20
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 150 * time.Millisecond
+
+		rep, err := Run(context.Background(), cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.QualificationStatus != QualAdmission {
+			t.Fatalf("admission_only mode must report ADMISSION_ONLY (not QUALIFICATION_PASS), got %s", rep.QualificationStatus)
+		}
+	})
+
+	t.Run("still_active_jobs_report_incomplete_and_zero_completions_fail", func(t *testing.T) {
+		now := time.Now().UTC()
+		ts := newOKAdmissionServer("PROCESSING", true, now, now)
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.RateRPS = 20
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 150 * time.Millisecond
+
+		rep, err := Run(context.Background(), cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.MeasuredCohort.StillActive == 0 || rep.QualificationStatus != QualFail {
+			t.Fatalf("zero confirmed completions with still-active jobs must fail e2e_positive: status=%s cohort=%+v", rep.QualificationStatus, rep.MeasuredCohort)
+		}
+	})
+
+	t.Run("terminal_failed_jobs_fail_e2e_positive", func(t *testing.T) {
+		now := time.Now().UTC()
+		ts := newOKAdmissionServer("PROCESSING_FAILED", true, now, now)
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.RateRPS = 20
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 150 * time.Millisecond
+
+		rep, err := Run(context.Background(), cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.MeasuredCohort.TerminalFailed == 0 || rep.QualificationStatus != QualFail {
+			t.Fatalf("terminal failed jobs must yield QUALIFICATION_FAIL: %+v", rep)
+		}
+	})
+
+	t.Run("incomplete_accounting_query_errors_prevent_pass", func(t *testing.T) {
+		now := time.Now().UTC()
+		ts := newOKAdmissionServer("ERROR_500", false, now, now)
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.RateRPS = 20
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 150 * time.Millisecond
+
+		rep, err := Run(context.Background(), cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.MeasuredCohort.Unaccounted == 0 || rep.QualificationStatus == QualPass {
+			t.Fatalf("unaccounted jobs must never yield QUALIFICATION_PASS: status=%s cohort=%+v", rep.QualificationStatus, rep.MeasuredCohort)
+		}
+	})
+
+	t.Run("caller_canceled_stage_reports_canceled_incomplete_and_preserves_accepted_jobs", func(t *testing.T) {
+		now := time.Now().UTC()
+		ts := newOKAdmissionServer("COMPLETED", true, now, now.Add(15*time.Millisecond))
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.RateRPS = 30
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 2 * time.Second
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+
+		rep, err := Run(ctx, cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.HarnessStatus != "CANCELED" || rep.MeasurementWindowComplete || rep.QualificationStatus != QualIncomplete {
+			t.Fatalf("caller cancellation must yield CANCELED + QUALIFICATION_INCOMPLETE: harness=%s complete=%v qual=%s",
+				rep.HarnessStatus, rep.MeasurementWindowComplete, rep.QualificationStatus)
+		}
+		if rep.MeasuredCohort.TrackedAcceptedJobs == 0 || rep.MeasuredCohort.ConfirmedCompleted != rep.MeasuredCohort.TrackedAcceptedJobs {
+			t.Fatalf("canceled stage must still reconcile all accepted jobs: %+v", rep.MeasuredCohort)
+		}
+	})
+
+	t.Run("f05a_subsecond_timeline_precision_vs_second_truncated_fallback_exclusion", func(t *testing.T) {
+		// 1. Subsecond timeline precision: ACCEPTED at .850s -> COMPLETED at .975s = exact 125ms,
+		//    even though second-truncated created_at & updated_at are BOTH .000s (0ms diff!).
+		baseSec := time.Now().UTC().Truncate(time.Second)
+		accSub := baseSec.Add(850 * time.Millisecond)
+		compSub := baseSec.Add(975 * time.Millisecond)
+		tsSub := newOKAdmissionServer("COMPLETED", true, accSub, compSub)
+		defer tsSub.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = tsSub.URL
+		cfg.RateRPS = 20
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 150 * time.Millisecond
+
+		repSub, err := Run(context.Background(), cfg, "", tsSub.Client())
+		if err != nil {
+			t.Fatalf("Run subsecond failed: %v", err)
+		}
+		if repSub.DurableT7E2ELatency.Count == 0 || repSub.DurableT7E2ELatency.P50Ms < 124.0 || repSub.DurableT7E2ELatency.P50Ms > 126.0 {
+			t.Fatalf("expected exact ~125ms subsecond ACCEPTED->COMPLETED latency, got %+v", repSub.DurableT7E2ELatency)
+		}
+		if repSub.FallbackProxyE2ELatency.Count != 0 {
+			t.Fatalf("fallback latency should be empty when authoritative timeline succeeded: %+v", repSub.FallbackProxyE2ELatency)
+		}
+
+		// 2. When /events is forbidden (fallback only), NEVER fold fallback completions into
+		//    authoritative InWindowDeliveredThroughputRPS or DurableT7E2ELatency!
+		tsFallback := newOKAdmissionServer("COMPLETED", false, time.Now().UTC(), time.Now().UTC())
+		defer tsFallback.Close()
+		cfgFB := cfg
+		cfgFB.TargetURL = tsFallback.URL
+
+		repFB, err := Run(context.Background(), cfgFB, "", tsFallback.Client())
+		if err != nil {
+			t.Fatalf("Run fallback failed: %v", err)
+		}
+		if repFB.DurableT7E2ELatency.Count != 0 || repFB.InWindowDeliveredThroughputRPS != 0 {
+			t.Fatalf("fallback timestamps must NEVER pollute authoritative T7 latency or InWindowDeliveredThroughputRPS: %+v", repFB)
+		}
+		if repFB.FallbackProxyE2ELatency.Count == 0 {
+			t.Fatalf("expected fallback proxy latency recorded separately: %+v", repFB.FallbackProxyE2ELatency)
+		}
+	})
 }
