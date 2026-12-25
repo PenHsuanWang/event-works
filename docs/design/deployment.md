@@ -1,6 +1,6 @@
 # Deployment and environment integration blueprint
 
-Status: target PR07, no new manifests in EW-DESIGN01. Initial service is one Go binary and one container, not an infrastructure platform. No Kafka/ML system deployments. Existing Dockerfile/Compose remain unchanged until implementation. External PostgreSQL (isolated schema/role) and Kafka supplied by operator; local test infra in explicit test profiles only. Web UI deferred.
+Status: **PR07-A deployment artifacts implemented** (Decisions X, Y, Z-1, AA, AB) on `test/ew-pr07-production-qualification`: single-executable `eventworks migrate` CLI with F02 effective privilege verification, hardened `Dockerfile`/`.dockerignore`, `scripts/release-preflight.sh`, application-only Compose (`compose.yaml`, `compose.release.yaml`, `compose.business.yaml`, `compose.migrate.yaml`, `compose.ca.yaml`), application-only Kustomize (`deploy/kubernetes/{base,migrate,overlays/{dev,staging}}`), offline rendered conformance tests (`internal/archtest/deploy_conformance_test.go`), stdlib `tools/loadgen`, and [deployment](../operations/deployment-runbook.md) / [backup-restore](../operations/backup-restore.md) runbooks. PR07-B live container, Kubernetes cluster, external PostgreSQL/Kafka/OIDC, backup/restore, and load/soak qualification remain pending authorized infrastructure (no production-readiness claim). Initial service remains one Go binary and one container, not an infrastructure platform. No Kafka/ML system deployments. Web UI deferred.
 
 ## Runtime topology
 ```
