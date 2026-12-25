@@ -216,7 +216,7 @@
         "TestPR07ComposeApplicationOnlyAndShutdownBudget",
         "TestPR07RenderedKubernetesManifestsSecurityAndIsolation",
         "TestPR07EffectiveReleasePreflightF03F06F08",
-        "TestF06BEffectivePreflightIntegrityAndNegativeControls",
+        "TestF06BAndF06CEffectivePreflightBindingTopologyAndYAMLBounds",
         "TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation"
       ],
       "target_paths": [],
