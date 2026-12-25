@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -493,7 +494,7 @@ func TestF04RedirectMalformedDTOUnknownPreservationAndWarmupStop(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		if rep.MeasuredCohort.HistoricalReplay == 0 || rep.MeasuredCohort.AcceptedNew != 0 || rep.InWindowAcceptedThroughputRPS != 0 || rep.TotalMeasuredAcceptedThroughputRPS != 0 {
+		if rep.MeasuredCohort.HistoricalReplay == 0 || rep.MeasuredCohort.AcceptedNew != 0 || rep.HTTPInWindowAcceptedThroughputRPS != 0 || rep.HTTPTotalMeasuredAcceptedThroughputRPS != 0 {
 			t.Fatalf("historical 200 replays must never count as new accepted throughput: %+v", rep)
 		}
 		if rep.QualificationStatus != "QUALIFICATION_FAIL" {
@@ -813,7 +814,8 @@ func TestF04AAndF05AQualificationStatesSubsecondPrecisionAndBoundaries(t *testin
 		}
 
 		// 2. When /events is forbidden (fallback only), NEVER fold fallback completions into
-		//    authoritative InWindowDeliveredThroughputRPS or DurableT7E2ELatency!
+		//    authoritative InWindowDeliveredThroughputRPS or DurableT7E2ELatency, AND
+		//    e2e_positive MUST remain QUALIFICATION_INCOMPLETE (never QUALIFICATION_PASS; F04-B)!
 		tsFallback := newOKAdmissionServer("COMPLETED", false, time.Now().UTC(), time.Now().UTC())
 		defer tsFallback.Close()
 		cfgFB := cfg
@@ -828,6 +830,132 @@ func TestF04AAndF05AQualificationStatesSubsecondPrecisionAndBoundaries(t *testin
 		}
 		if repFB.FallbackProxyE2ELatency.Count == 0 {
 			t.Fatalf("expected fallback proxy latency recorded separately: %+v", repFB.FallbackProxyE2ELatency)
+		}
+		if repFB.AdmissionEvidenceStatus != EvidencePass || repFB.DurableAccountingStatus != EvidencePass {
+			t.Fatalf("expected AdmissionEvidenceStatus=PASS and DurableAccountingStatus=PASS, got adm=%s dur=%s",
+				repFB.AdmissionEvidenceStatus, repFB.DurableAccountingStatus)
+		}
+		if repFB.AuthoritativePerfEvidenceStatus != EvidenceIncomplete || repFB.QualificationStatus != QualIncomplete || cliExitCode(repFB.QualificationStatus) != 3 {
+			t.Fatalf("missing authoritative timeline evidence MUST yield AuthoritativePerfEvidenceStatus=INCOMPLETE and QUALIFICATION_INCOMPLETE (exit 3), got perf=%s qual=%s exit=%d reasons=%v",
+				repFB.AuthoritativePerfEvidenceStatus, repFB.QualificationStatus, cliExitCode(repFB.QualificationStatus), repFB.QualificationReasons)
+		}
+	})
+}
+
+// TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation verifies:
+//   - Separated admission, durable accounting, authoritative perf, and overall statuses;
+//   - Explicit HTTP client observation-time labeling for accepted throughput;
+//   - Non-503 HTTP 5xx (500, 502, 504) treated as uncertain admission outcomes with
+//     exact-byte Idempotency-Key reconciliation and unresolved outcome preservation.
+func TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation(t *testing.T) {
+	t.Run("ambiguous_502_504_500_reconcile_with_exact_bytes_and_complete_end_to_end", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			seenKeys   = make(map[string][]byte)
+			ambigCodes = []int{http.StatusBadGateway, http.StatusGatewayTimeout, http.StatusInternalServerError}
+			reqIdx     int
+		)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/jobs" {
+				body, _ := io.ReadAll(r.Body)
+				idemKey := r.Header.Get("Idempotency-Key")
+				mu.Lock()
+				prev, existed := seenKeys[idemKey]
+				if !existed {
+					// Simulate durable admission commit followed by proxy/server 502/504/500 on response path!
+					seenKeys[idemKey] = bytes.Clone(body)
+					code := ambigCodes[reqIdx%len(ambigCodes)]
+					reqIdx++
+					mu.Unlock()
+					w.WriteHeader(code)
+					_, _ = w.Write([]byte(`{"code":"GATEWAY_ERROR","message":"response lost after commit"}`))
+					return
+				}
+				mu.Unlock()
+				// Verify exact byte-for-byte replay of original body!
+				if !bytes.Equal(prev, body) {
+					t.Errorf("reconciliation replay mutated request body for key %s", idemKey)
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				id := "job-rec-" + strings.TrimPrefix(idemKey, "ewlg-")
+				w.Header().Set("Location", "/api/v1/jobs/"+id)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"job_id":"` + id + `","status":"ACCEPTED","status_url":"/api/v1/jobs/` + id + `","pipeline":"transform-demo"}`))
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
+				now := time.Now().UTC()
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"items":[{"seq_id":1,"transition":"ACCEPTED","at":"` + now.Add(-12*time.Millisecond).Format(time.RFC3339Nano) + `"},{"seq_id":2,"transition":"COMPLETED","at":"` + now.Format(time.RFC3339Nano) + `"}],"next_cursor":null}`))
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/jobs/") {
+				id := strings.TrimPrefix(r.URL.Path, "/api/v1/jobs/")
+				now := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"job_id":"` + id + `","status":"COMPLETED","status_url":"/api/v1/jobs/` + id + `","created_at":"` + now + `","updated_at":"` + now + `"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.RateRPS = 30
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 200 * time.Millisecond
+		cfg.ReconcileTimeout = 5 * time.Second
+
+		rep, err := Run(context.Background(), cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.MeasuredCohort.Ambiguous5xxInitial < 3 || rep.MeasuredCohort.UnknownInitialOutcomes < 3 {
+			t.Fatalf("expected 502/504/500 to be tracked as ambiguous uncertain outcomes: %+v", rep.MeasuredCohort)
+		}
+		if rep.MeasuredCohort.ReconciledAccepted != rep.MeasuredCohort.Ambiguous5xxInitial || rep.MeasuredCohort.UnresolvedUnknownOutcomes != 0 {
+			t.Fatalf("expected all 502/504/500 outcomes reconciled via exact-byte replay: %+v", rep.MeasuredCohort)
+		}
+		if rep.MeasuredCohort.ConfirmedCompleted != rep.MeasuredCohort.ReconciledAccepted {
+			t.Fatalf("all reconciled jobs must be tracked to durable COMPLETED: %+v", rep.MeasuredCohort)
+		}
+		if rep.AcceptedThroughputTimeBasis != "client_http_response_observation_time" || rep.DeliveredThroughputTimeBasis != "authoritative_history_completed_at" {
+			t.Fatalf("unexpected throughput time bases: accepted=%q delivered=%q", rep.AcceptedThroughputTimeBasis, rep.DeliveredThroughputTimeBasis)
+		}
+		if rep.HTTPInWindowAcceptedThroughputRPS <= 0 || rep.AdmissionEvidenceStatus != EvidencePass ||
+			rep.DurableAccountingStatus != EvidencePass || rep.AuthoritativePerfEvidenceStatus != EvidencePass ||
+			rep.QualificationStatus != QualPass {
+			t.Fatalf("expected full PASS after clean reconciliation + authoritative timeline: %+v", rep)
+		}
+	})
+
+	t.Run("unresolved_502_504_never_silently_dropped_and_fails_qualification", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte(`{"code":"GATEWAY_TIMEOUT","message":"upstream timed out"}`))
+		}))
+		defer ts.Close()
+
+		cfg := DefaultConfig()
+		cfg.TargetURL = ts.URL
+		cfg.RateRPS = 20
+		cfg.Concurrency = 1
+		cfg.Warmup = 0
+		cfg.Duration = 150 * time.Millisecond
+
+		rep, err := Run(context.Background(), cfg, "", ts.Client())
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.MeasuredCohort.Ambiguous5xxInitial == 0 || rep.MeasuredCohort.UnknownInitialOutcomes == 0 || rep.MeasuredCohort.UnresolvedUnknownOutcomes == 0 {
+			t.Fatalf("persistent 504 must be preserved as unresolved unknown outcome: %+v", rep.MeasuredCohort)
+		}
+		if rep.AdmissionEvidenceStatus != EvidenceFail || rep.QualificationStatus != QualFail || cliExitCode(rep.QualificationStatus) != 2 {
+			t.Fatalf("unresolved 504 must yield AdmissionEvidenceStatus=FAIL and QUALIFICATION_FAIL (exit 2): adm=%s qual=%s",
+				rep.AdmissionEvidenceStatus, rep.QualificationStatus)
 		}
 	})
 }

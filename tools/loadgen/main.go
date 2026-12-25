@@ -1,6 +1,6 @@
 // Command loadgen is a standard-library-only synthetic load and soak harness
 // for EW-PR07 capacity and resilience qualification (Decisions AA & Z-1;
-// F01, F04, F04-A, F05, F05-A).
+// F01, F04, F04-A, F04-B, F05, F05-A).
 //
 // Safety and measurement boundaries:
 //   - Produces exact canonical EventWorks admission envelopes (`pipeline`,
@@ -9,13 +9,20 @@
 //     default loopback targets actually resolve and dial ONLY loopback IPs.
 //   - Rejects redirects, URL userinfo/query/fragments/paths, placeholder hosts
 //     (*.example.invalid), production-named hosts, and unconfirmed external targets.
-//   - Distinguishes ESTIMATE_ONLY, ADMISSION_ONLY, QUALIFICATION_INCOMPLETE,
-//     QUALIFICATION_FAIL, and QUALIFICATION_PASS; never permits skipped mandatory
-//     accounting, cancelled stages, or partial measurement windows to pass.
+//   - Separates admission-only evidence, durable state accounting evidence,
+//     authoritative timeline latency/throughput evidence, and overall selected
+//     workload qualification (ESTIMATE_ONLY, ADMISSION_ONLY,
+//     QUALIFICATION_INCOMPLETE, QUALIFICATION_FAIL, QUALIFICATION_PASS).
+//   - Treats all non-CAPACITY_UNAVAILABLE HTTP 5xx responses (including 500,
+//     502, 504, and 503 DEPENDENCY_UNAVAILABLE) as uncertain admission outcomes
+//     requiring bounded exact-byte Idempotency-Key reconciliation or preservation
+//     as unresolved unknown outcomes.
 //   - Uses authoritative high-precision RFC3339Nano ACCEPTED and COMPLETED
 //     timestamps from GET /api/v1/jobs/{id}/events for durable E2E latency and
 //     in-window delivered throughput, keeping second-truncated JobResponse
-//     created_at/updated_at fallback estimates strictly separate.
+//     created_at/updated_at fallback estimates strictly separate and never
+//     promoting fallback-only estimates into QUALIFICATION_PASS.
+//   - Labels accepted throughput explicitly by HTTP client observation time.
 //   - Never reads bearer tokens from CLI flags or logs secret-bearing values.
 package main
 
@@ -63,6 +70,13 @@ const (
 	QualIncomplete   = "QUALIFICATION_INCOMPLETE"
 	QualFail         = "QUALIFICATION_FAIL"
 	QualPass         = "QUALIFICATION_PASS"
+
+	// Dimension-specific evidence statuses (F04-B).
+	EvidencePass         = "PASS"
+	EvidenceIncomplete   = "INCOMPLETE"
+	EvidenceFail         = "FAIL"
+	EvidenceSkipped      = "SKIPPED"
+	EvidenceEstimateOnly = "ESTIMATE_ONLY"
 )
 
 // Config governs one bounded synthetic qualification stage.
@@ -174,6 +188,7 @@ type CohortMetrics struct {
 	ClientRejected                   int  `json:"client_rejected"`
 	RedirectRejected                 int  `json:"redirect_rejected"`
 	Unexpected5xx                    int  `json:"unexpected_5xx"`
+	Ambiguous5xxInitial              int  `json:"ambiguous_5xx_initial"`
 	MalformedSuccessResponses        int  `json:"malformed_success_responses"`
 	UnknownInitialOutcomes           int  `json:"unknown_initial_outcomes"`
 	UnresolvedUnknownOutcomes        int  `json:"unresolved_unknown_outcomes"`
@@ -201,39 +216,45 @@ type StopConditionSummary struct {
 	OperatorMonitoredNotes []string `json:"operator_monitored_stop_conditions"`
 }
 
-// Report contains sanitized execution metrics, separate harness vs qualification
-// status, strict cohort separation, clock-precision disclosure, and zero secrets.
+// Report contains sanitized execution metrics, separated admission/durable/perf
+// evidence statuses vs overall qualification status, strict cohort separation,
+// explicit throughput/clock time-basis disclosure, and zero secrets (F04-B).
 type Report struct {
-	HarnessStatus                      string               `json:"harness_status"`
-	QualificationStatus                string               `json:"qualification_status"`
-	QualificationReasons               []string             `json:"qualification_reasons,omitempty"`
-	WorkloadMode                       string               `json:"workload_mode"`
-	RunID                              string               `json:"run_id"`
-	StageIndex                         int                  `json:"stage_index"`
-	TotalStages                        int                  `json:"total_stages"`
-	TargetHost                         string               `json:"target_host"`
-	PipelineID                         string               `json:"pipeline_id"`
-	ProcessorProfile                   string               `json:"processor_profile"`
-	PayloadBytes                       int                  `json:"payload_bytes"`
-	OfferedRateRPS                     float64              `json:"offered_rate_rps"`
-	Concurrency                        int                  `json:"concurrency"`
-	WindowStartRFC3339                 string               `json:"window_start_rfc3339,omitempty"`
-	WindowEndRFC3339                   string               `json:"window_end_rfc3339,omitempty"`
-	ConfiguredDurationSec              float64              `json:"configured_duration_sec"`
-	MeasuredDurationSec                float64              `json:"measured_duration_sec"`
-	MeasurementWindowComplete          bool                 `json:"measurement_window_complete"`
-	ClockPrecisionNote                 string               `json:"clock_precision_note"`
-	StorageEstimate                    StorageEstimate      `json:"storage_estimate"`
-	IntegrityGateTripped               bool                 `json:"integrity_gate_tripped"`
-	StopConditions                     StopConditionSummary `json:"stop_conditions"`
-	WarmupCohort                       CohortMetrics        `json:"warmup_cohort"`
-	MeasuredCohort                     CohortMetrics        `json:"measured_cohort"`
-	InWindowAcceptedThroughputRPS      float64              `json:"in_window_accepted_throughput_rps"`
-	TotalMeasuredAcceptedThroughputRPS float64              `json:"total_measured_accepted_throughput_rps"`
-	InWindowDeliveredThroughputRPS     float64              `json:"in_window_delivered_throughput_rps"`
-	AdmissionLatency                   LatencySummary       `json:"admission_latency"`
-	DurableT7E2ELatency                LatencySummary       `json:"durable_t7_e2e_latency"`
-	FallbackProxyE2ELatency            LatencySummary       `json:"fallback_proxy_e2e_latency"`
+	HarnessStatus                          string               `json:"harness_status"`
+	AdmissionEvidenceStatus                string               `json:"admission_evidence_status"`
+	DurableAccountingStatus                string               `json:"durable_accounting_status"`
+	AuthoritativePerfEvidenceStatus        string               `json:"authoritative_perf_evidence_status"`
+	QualificationStatus                    string               `json:"qualification_status"`
+	QualificationReasons                   []string             `json:"qualification_reasons,omitempty"`
+	WorkloadMode                           string               `json:"workload_mode"`
+	RunID                                  string               `json:"run_id"`
+	StageIndex                             int                  `json:"stage_index"`
+	TotalStages                            int                  `json:"total_stages"`
+	TargetHost                             string               `json:"target_host"`
+	PipelineID                             string               `json:"pipeline_id"`
+	ProcessorProfile                       string               `json:"processor_profile"`
+	PayloadBytes                           int                  `json:"payload_bytes"`
+	OfferedRateRPS                         float64              `json:"offered_rate_rps"`
+	Concurrency                            int                  `json:"concurrency"`
+	WindowStartRFC3339                     string               `json:"window_start_rfc3339,omitempty"`
+	WindowEndRFC3339                       string               `json:"window_end_rfc3339,omitempty"`
+	ConfiguredDurationSec                  float64              `json:"configured_duration_sec"`
+	MeasuredDurationSec                    float64              `json:"measured_duration_sec"`
+	MeasurementWindowComplete              bool                 `json:"measurement_window_complete"`
+	ClockPrecisionNote                     string               `json:"clock_precision_note"`
+	StorageEstimate                        StorageEstimate      `json:"storage_estimate"`
+	IntegrityGateTripped                   bool                 `json:"integrity_gate_tripped"`
+	StopConditions                         StopConditionSummary `json:"stop_conditions"`
+	WarmupCohort                           CohortMetrics        `json:"warmup_cohort"`
+	MeasuredCohort                         CohortMetrics        `json:"measured_cohort"`
+	AcceptedThroughputTimeBasis            string               `json:"accepted_throughput_time_basis"`
+	DeliveredThroughputTimeBasis           string               `json:"delivered_throughput_time_basis"`
+	HTTPInWindowAcceptedThroughputRPS      float64              `json:"http_in_window_accepted_throughput_rps"`
+	HTTPTotalMeasuredAcceptedThroughputRPS float64              `json:"http_total_measured_accepted_throughput_rps"`
+	InWindowDeliveredThroughputRPS         float64              `json:"in_window_delivered_throughput_rps"`
+	AdmissionLatency                       LatencySummary       `json:"admission_latency"`
+	DurableT7E2ELatency                    LatencySummary       `json:"durable_t7_e2e_latency"`
+	FallbackProxyE2ELatency                LatencySummary       `json:"fallback_proxy_e2e_latency"`
 }
 
 // GenerateUniqueRunID produces a crypto-random canonical run identifier so
@@ -621,6 +642,7 @@ type admissionResult struct {
 	latency        time.Duration
 	completedAt    time.Time
 	hadUnknown     bool
+	initial5xx     bool
 	integrityLatch bool
 }
 
@@ -789,21 +811,26 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 	}
 
 	rep := Report{
-		HarnessStatus:         "COMPLETED",
-		QualificationStatus:   QualEstimateOnly,
-		WorkloadMode:          cfg.WorkloadMode,
-		RunID:                 cfg.RunID,
-		StageIndex:            cfg.StageIndex,
-		TotalStages:           cfg.TotalStages,
-		TargetHost:            u.Host,
-		PipelineID:            cfg.PipelineID,
-		ProcessorProfile:      cfg.ProcessorProfile,
-		PayloadBytes:          cfg.PayloadBytes,
-		OfferedRateRPS:        cfg.RateRPS,
-		Concurrency:           cfg.Concurrency,
-		ConfiguredDurationSec: cfg.Duration.Seconds(),
-		ClockPrecisionNote:    "Authoritative durable E2E latency uses PostgreSQL UTC RFC3339Nano ACCEPTED->COMPLETED job_history.at timestamps (durable transition-time proxy, not exact WAL fsync); window membership compares PostgreSQL timeline timestamps against client UTC window boundaries (subject to host clock skew on remote targets); fallback JobResponse created_at/updated_at values are second-truncated RFC3339 and excluded from authoritative metrics.",
-		StorageEstimate:       est,
+		HarnessStatus:                   "COMPLETED",
+		AdmissionEvidenceStatus:         EvidenceEstimateOnly,
+		DurableAccountingStatus:         EvidenceEstimateOnly,
+		AuthoritativePerfEvidenceStatus: EvidenceEstimateOnly,
+		QualificationStatus:             QualEstimateOnly,
+		WorkloadMode:                    cfg.WorkloadMode,
+		RunID:                           cfg.RunID,
+		StageIndex:                      cfg.StageIndex,
+		TotalStages:                     cfg.TotalStages,
+		TargetHost:                      u.Host,
+		PipelineID:                      cfg.PipelineID,
+		ProcessorProfile:                cfg.ProcessorProfile,
+		PayloadBytes:                    cfg.PayloadBytes,
+		OfferedRateRPS:                  cfg.RateRPS,
+		Concurrency:                     cfg.Concurrency,
+		ConfiguredDurationSec:           cfg.Duration.Seconds(),
+		AcceptedThroughputTimeBasis:     "client_http_response_observation_time",
+		DeliveredThroughputTimeBasis:    "authoritative_history_completed_at",
+		ClockPrecisionNote:              "HTTP accepted throughput uses client HTTP response observation time (not PostgreSQL ACCEPTED transition time). Authoritative durable E2E latency and delivered throughput use PostgreSQL UTC RFC3339Nano ACCEPTED->COMPLETED job_history.at timestamps (durable transition-time proxy, not exact WAL fsync); window membership compares PostgreSQL timeline timestamps against client UTC window boundaries (subject to host clock skew on remote targets). Fallback JobResponse created_at/updated_at values are second-truncated RFC3339, excluded from authoritative metrics, and never promote e2e_positive runs to QUALIFICATION_PASS.",
+		StorageEstimate:                 est,
 		StopConditions: StopConditionSummary{
 			AutomaticChecks: []string{
 				"capacity_integrity_gate_503_CAPACITY_UNAVAILABLE",
@@ -855,6 +882,9 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 		c.OfferedRequests++
 		if res.hadUnknown {
 			c.UnknownInitialOutcomes++
+		}
+		if res.initial5xx {
+			c.Ambiguous5xxInitial++
 		}
 		if res.integrityLatch {
 			rep.IntegrityGateTripped = true
@@ -927,13 +957,13 @@ func Run(ctx context.Context, cfg Config, bearerToken string, baseClient *http.C
 			}
 			return
 		}
-		totalErr := c.Unexpected5xx + c.MalformedSuccessResponses
+		totalErr := c.Unexpected5xx + c.MalformedSuccessResponses + c.UnresolvedUnknownOutcomes
 		if c.OfferedRequests >= cfg.MinSamplesForAbort {
 			ratio := float64(totalErr) / float64(c.OfferedRequests)
 			if ratio > cfg.MaxUnexpected5xxRatio {
 				if !stopTriggered {
 					stopTriggered = true
-					stopReason = fmt.Sprintf("unexpected_5xx_or_malformed_ratio_exceeded_%.4f", ratio)
+					stopReason = fmt.Sprintf("unexpected_5xx_unresolved_or_malformed_ratio_exceeded_%.4f", ratio)
 					stopPhase = phase
 					cancel()
 				}
@@ -1026,8 +1056,9 @@ dispatchLoop:
 
 	measuredAcceptedTotal := rep.MeasuredCohort.AcceptedNew + rep.MeasuredCohort.ReconciledAccepted
 	if rep.MeasuredDurationSec > 0 {
-		rep.InWindowAcceptedThroughputRPS = float64(rep.MeasuredCohort.AcceptedInWindow) / rep.MeasuredDurationSec
-		rep.TotalMeasuredAcceptedThroughputRPS = float64(measuredAcceptedTotal) / rep.MeasuredDurationSec
+		// Explicitly labeled as HTTP client observation time (F04-B).
+		rep.HTTPInWindowAcceptedThroughputRPS = float64(rep.MeasuredCohort.AcceptedInWindow) / rep.MeasuredDurationSec
+		rep.HTTPTotalMeasuredAcceptedThroughputRPS = float64(measuredAcceptedTotal) / rep.MeasuredDurationSec
 	}
 	rep.AdmissionLatency = summarizeLatencies("http_admission_round_trip", admitLatencies)
 	rep.WarmupCohort.TrackedAcceptedJobs = len(warmupJobIDs)
@@ -1061,79 +1092,148 @@ dispatchLoop:
 	return rep, nil
 }
 
-// evaluateQualificationStatus separates ESTIMATE_ONLY, ADMISSION_ONLY,
-// QUALIFICATION_INCOMPLETE, QUALIFICATION_FAIL, and QUALIFICATION_PASS (F04-A).
+// evaluateQualificationStatus separates:
+//  1. Admission-only acceptance (`AdmissionEvidenceStatus`),
+//  2. Durable state accounting acceptance (`DurableAccountingStatus`),
+//  3. Authoritative timeline latency & throughput evidence (`AuthoritativePerfEvidenceStatus`), and
+//  4. Full selected workload qualification (`QualificationStatus`) (F04-A & F04-B).
 func evaluateQualificationStatus(cfg Config, callerCanceled, reconciliationExecuted bool, rep *Report) {
 	var failReasons []string
 	var incompleteReasons []string
+	var admissionFailed, admissionIncomplete bool
+	var durableFailed, durableIncomplete bool
 
-	// Hard failure conditions apply across ALL live modes.
+	// 1. Admission-layer hard failure conditions apply across ALL live modes.
 	if rep.StopConditions.AutomaticTriggered {
+		admissionFailed = true
 		failReasons = append(failReasons, fmt.Sprintf("automatic_stop_condition:%s(%s)", rep.StopConditions.AutomaticReason, rep.StopConditions.AutomaticPhase))
 	}
 	if rep.IntegrityGateTripped {
+		admissionFailed = true
 		failReasons = append(failReasons, "capacity_integrity_gate_tripped")
 	}
 	if rep.WarmupCohort.UnresolvedUnknownOutcomes > 0 {
+		admissionFailed = true
 		failReasons = append(failReasons, fmt.Sprintf("warmup_unresolved_unknown_outcomes:%d", rep.WarmupCohort.UnresolvedUnknownOutcomes))
 	}
 	if rep.MeasuredCohort.UnresolvedUnknownOutcomes > 0 {
+		admissionFailed = true
 		failReasons = append(failReasons, fmt.Sprintf("measured_unresolved_unknown_outcomes:%d", rep.MeasuredCohort.UnresolvedUnknownOutcomes))
 	}
 	if rep.WarmupCohort.MalformedSuccessResponses > 0 || rep.MeasuredCohort.MalformedSuccessResponses > 0 {
+		admissionFailed = true
 		failReasons = append(failReasons, fmt.Sprintf("malformed_success_responses:%d", rep.WarmupCohort.MalformedSuccessResponses+rep.MeasuredCohort.MalformedSuccessResponses))
 	}
 	if rep.WarmupCohort.RedirectRejected > 0 || rep.MeasuredCohort.RedirectRejected > 0 {
+		admissionFailed = true
 		failReasons = append(failReasons, fmt.Sprintf("http_redirects_rejected:%d", rep.WarmupCohort.RedirectRejected+rep.MeasuredCohort.RedirectRejected))
 	}
 	if !cfg.AllowHistoricalReplays && (rep.WarmupCohort.HistoricalReplay > 0 || rep.MeasuredCohort.HistoricalReplay > 0) {
+		admissionFailed = true
 		failReasons = append(failReasons, fmt.Sprintf("unexpected_historical_replays:%d", rep.WarmupCohort.HistoricalReplay+rep.MeasuredCohort.HistoricalReplay))
 	}
 
-	// Incomplete execution conditions (caller cancel, partial window, skipped/unaccounted/still-active).
+	measuredAccepted := rep.MeasuredCohort.AcceptedNew + rep.MeasuredCohort.ReconciledAccepted
+	if (cfg.WorkloadMode == ModeE2EPositive || cfg.WorkloadMode == ModeAdmissionOnly) && measuredAccepted == 0 {
+		admissionFailed = true
+		failReasons = append(failReasons, "zero_valid_measured_admissions")
+	}
+
+	// Incomplete window / cancellation affects admission completeness.
 	if callerCanceled {
+		admissionIncomplete = true
 		incompleteReasons = append(incompleteReasons, "caller_context_canceled")
 	}
 	if !rep.MeasurementWindowComplete {
+		admissionIncomplete = true
 		incompleteReasons = append(incompleteReasons, fmt.Sprintf("partial_measurement_window:%.3fs/%.3fs", rep.MeasuredDurationSec, rep.ConfiguredDurationSec))
 	}
-	if rep.WarmupCohort.Unaccounted > 0 || rep.MeasuredCohort.Unaccounted > 0 {
-		incompleteReasons = append(incompleteReasons, fmt.Sprintf("unaccounted_accepted_jobs:%d", rep.WarmupCohort.Unaccounted+rep.MeasuredCohort.Unaccounted))
+
+	switch {
+	case admissionFailed:
+		rep.AdmissionEvidenceStatus = EvidenceFail
+	case admissionIncomplete:
+		rep.AdmissionEvidenceStatus = EvidenceIncomplete
+	default:
+		rep.AdmissionEvidenceStatus = EvidencePass
 	}
 
-	measuredAccepted := rep.MeasuredCohort.AcceptedNew + rep.MeasuredCohort.ReconciledAccepted
+	// 2. Durable state accounting acceptance.
+	if rep.WarmupCohort.Unaccounted > 0 || rep.MeasuredCohort.Unaccounted > 0 {
+		durableIncomplete = true
+		incompleteReasons = append(incompleteReasons, fmt.Sprintf("unaccounted_accepted_jobs:%d", rep.WarmupCohort.Unaccounted+rep.MeasuredCohort.Unaccounted))
+	}
 
 	switch cfg.WorkloadMode {
 	case ModeE2EPositive:
 		if !reconciliationExecuted {
+			durableIncomplete = true
 			incompleteReasons = append(incompleteReasons, "mandatory_completion_tracking_skipped")
 		}
-		if measuredAccepted == 0 {
-			failReasons = append(failReasons, "zero_valid_measured_admissions")
-		}
 		if reconciliationExecuted && measuredAccepted > 0 && rep.MeasuredCohort.ConfirmedCompleted == 0 {
+			durableFailed = true
 			failReasons = append(failReasons, "zero_confirmed_durable_completions")
 		}
 		if rep.WarmupCohort.TerminalFailed > 0 || rep.MeasuredCohort.TerminalFailed > 0 {
+			durableFailed = true
 			failReasons = append(failReasons, fmt.Sprintf("terminal_failed_jobs:%d", rep.WarmupCohort.TerminalFailed+rep.MeasuredCohort.TerminalFailed))
 		}
 		if rep.WarmupCohort.StillActive > 0 || rep.MeasuredCohort.StillActive > 0 {
+			durableIncomplete = true
 			incompleteReasons = append(incompleteReasons, fmt.Sprintf("jobs_still_active_at_reconcile_deadline:%d", rep.WarmupCohort.StillActive+rep.MeasuredCohort.StillActive))
+		}
+		switch {
+		case durableFailed:
+			rep.DurableAccountingStatus = EvidenceFail
+		case durableIncomplete:
+			rep.DurableAccountingStatus = EvidenceIncomplete
+		default:
+			rep.DurableAccountingStatus = EvidencePass
+		}
+
+		// 3. Authoritative latency and throughput evidence (F04-B).
+		// Minimum measurement evidence (no invented production SLOs): every confirmed
+		// measured completion MUST have authoritative high-precision ACCEPTED and
+		// COMPLETED timeline timestamps, with zero fallback-only substitutions.
+		switch {
+		case !reconciliationExecuted:
+			rep.AuthoritativePerfEvidenceStatus = EvidenceIncomplete
+			incompleteReasons = append(incompleteReasons, "authoritative_perf_evidence_missing_completion_tracking_skipped")
+		case rep.MeasuredCohort.ConfirmedCompleted == 0:
+			rep.AuthoritativePerfEvidenceStatus = EvidenceIncomplete
+			incompleteReasons = append(incompleteReasons, "authoritative_perf_evidence_zero_completed_samples")
+		case rep.DurableT7E2ELatency.Count < rep.MeasuredCohort.ConfirmedCompleted ||
+			rep.MeasuredCohort.FallbackEstimatedCompletedWindow > 0 ||
+			rep.MeasuredCohort.FallbackEstimatedCompletedOther > 0 ||
+			rep.MeasuredCohort.ConfirmedCompletedUnknownTime > 0:
+			rep.AuthoritativePerfEvidenceStatus = EvidenceIncomplete
+			incompleteReasons = append(incompleteReasons,
+				fmt.Sprintf("authoritative_timeline_evidence_incomplete:%d/%d_measured_completions",
+					rep.DurableT7E2ELatency.Count, rep.MeasuredCohort.ConfirmedCompleted))
+		default:
+			rep.AuthoritativePerfEvidenceStatus = EvidencePass
 		}
 
 	case ModeAdmissionOnly:
-		if measuredAccepted == 0 {
-			failReasons = append(failReasons, "zero_valid_measured_admissions")
-		}
+		rep.DurableAccountingStatus = EvidenceSkipped
+		rep.AuthoritativePerfEvidenceStatus = EvidenceSkipped
 
 	case ModeIntentionalFailure:
 		// Intentional failure experiments allow rejections/terminal failures, but
 		// still require complete accounting when completion tracking is enabled.
 		if !reconciliationExecuted && (rep.WarmupCohort.TrackedAcceptedJobs > 0 || rep.MeasuredCohort.TrackedAcceptedJobs > 0) {
+			durableIncomplete = true
 			incompleteReasons = append(incompleteReasons, "completion_tracking_skipped_with_accepted_jobs")
 		}
+		if durableIncomplete {
+			rep.DurableAccountingStatus = EvidenceIncomplete
+		} else {
+			rep.DurableAccountingStatus = EvidencePass
+		}
+		rep.AuthoritativePerfEvidenceStatus = EvidenceSkipped
 	}
 
+	// 4. Full selected workload qualification status.
 	switch {
 	case len(failReasons) > 0:
 		rep.QualificationStatus = QualFail
@@ -1169,6 +1269,7 @@ func executeAdmissionWithReconcile(
 	doneAt := time.Now().UTC()
 	lat := time.Since(start)
 
+	initial5xx := false
 	if reqErr == nil {
 		if status >= 300 && status < 400 {
 			return admissionResult{kind: outcomeRedirectRejected, latency: lat, completedAt: doneAt}
@@ -1199,7 +1300,13 @@ func executeAdmissionWithReconcile(
 		if status >= 400 && status < 500 {
 			return admissionResult{kind: outcomeClientRejected, latency: lat, completedAt: doneAt}
 		}
-		if status != http.StatusServiceUnavailable {
+		// F04-B: ALL non-CAPACITY_UNAVAILABLE HTTP 5xx responses (including 500, 502,
+		// 504, and 503 DEPENDENCY_UNAVAILABLE) may occur AFTER durable admission commit
+		// on the response path. Treat them as uncertain admission outcomes requiring
+		// bounded exact-byte Idempotency-Key reconciliation or unresolved preservation.
+		if status >= 500 {
+			initial5xx = true
+		} else {
 			return admissionResult{kind: outcomeUnexpected5xx, latency: lat, completedAt: doneAt}
 		}
 	}
@@ -1215,12 +1322,12 @@ func executeAdmissionWithReconcile(
 			continue
 		}
 		if rStatus >= 300 && rStatus < 400 {
-			return admissionResult{kind: outcomeRedirectRejected, latency: time.Since(start), completedAt: rDoneAt, hadUnknown: true}
+			return admissionResult{kind: outcomeRedirectRejected, latency: time.Since(start), completedAt: rDoneAt, hadUnknown: true, initial5xx: initial5xx}
 		}
 		if rStatus == http.StatusOK || rStatus == http.StatusAccepted {
 			dto, valErr := validateAdmissionSuccessResponse(rStatus, rLoc, rRaw, cfg.PipelineID)
 			if valErr != nil {
-				return admissionResult{kind: outcomeMalformedSuccess, latency: time.Since(start), completedAt: rDoneAt, hadUnknown: true}
+				return admissionResult{kind: outcomeMalformedSuccess, latency: time.Since(start), completedAt: rDoneAt, hadUnknown: true, initial5xx: initial5xx}
 			}
 			return admissionResult{
 				kind:        outcomeReconciledAccepted,
@@ -1228,6 +1335,7 @@ func executeAdmissionWithReconcile(
 				latency:     time.Since(start),
 				completedAt: rDoneAt,
 				hadUnknown:  true,
+				initial5xx:  initial5xx,
 			}
 		}
 		var rErrDTO errorResponseDTO
@@ -1242,6 +1350,7 @@ func executeAdmissionWithReconcile(
 		latency:        time.Since(start),
 		completedAt:    time.Now().UTC(),
 		hadUnknown:     true,
+		initial5xx:     initial5xx,
 		integrityLatch: integrityLatch,
 	}
 }
