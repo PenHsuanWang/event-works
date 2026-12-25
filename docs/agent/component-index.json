@@ -198,6 +198,8 @@
         "compose.ca.runtime.yaml",
         "compose.ca.migrate.yaml",
         "scripts/release-preflight.sh",
+        "tools/deploycheck/main.go",
+        "tools/deploycheck/yamlparse.go",
         "deploy/kubernetes/base/kustomization.yaml",
         "deploy/kubernetes/migrate/kustomization.yaml",
         "deploy/kubernetes/overlays/dev/kustomization.yaml",
@@ -206,13 +208,16 @@
       ],
       "test_paths": [
         "internal/archtest/deploy_conformance_test.go",
+        "tools/deploycheck/main_test.go",
         "tools/loadgen/main_test.go"
       ],
       "symbols": [
         "TestPR07DockerfileAndDockerignoreHardening",
         "TestPR07ComposeApplicationOnlyAndShutdownBudget",
         "TestPR07RenderedKubernetesManifestsSecurityAndIsolation",
-        "TestPR07ReleasePreflightGateRejectsTagsAndPlaceholders"
+        "TestPR07EffectiveReleasePreflightF03F06F08",
+        "TestF06BEffectivePreflightIntegrityAndNegativeControls",
+        "TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation"
       ],
       "target_paths": [],
       "contract": "docs/operations/deployment-runbook.md",
