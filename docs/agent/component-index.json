@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_baseline": "ad22238830917154a121f48e3dbf546a020b3833",
-  "note": "EW-PR06 (Decisions S-W) candidate on feature/ew-pr06-operations based on merged EW-PR05 master ad22238830917154a121f48e3dbf546a020b3833 (tree 1c2d2d293656664a7279c7efa377eff04b361ed0). Adds 8-capability per-grant operations authorization (Decision S), HMAC-SHA256 stateless keyset pagination & retention tombstone read-side contract (Decision T), migration 0005_operations_query_support.sql (CurrentSchemaVersion=5, preserving 0001-0004 byte-for-byte), SQL-side scoped projections & READ ONLY REPEATABLE READ overview, phase-specific audited processing/publication retry endpoints with expected_generation optimistic locking and exact audit_id reconciliation (Decision U), narrow Prometheus v1.25.0 + OpenTelemetry v1.48.0 observability adapter confined strictly to internal/adapter/outbound/telemetry (Decision V), protected separate diagnostic listener (/metrics, gated /debug/pprof/*), runtime status & cached dependency observations (Decision W), updated api/openapi.yaml (v0.3.0), extended Q-ARCH-02/03 conformance checks, and real PostgreSQL 16.13 + HTTP + Prometheus/OTLP Q-06A/Q-06B qualification tests. Default Foundation runtime remains health-only (404 on /api/v1/*, /metrics, /debug/pprof/*).",
+  "source_baseline": "3475eb40d184ab5e3f8e2dacdd42c1a7eada4274",
+  "note": "EW-PR07 PR07-A deployment engineering candidate on test/ew-pr07-production-qualification based on merged EW-PR06 master 3475eb40d184ab5e3f8e2dacdd42c1a7eada4274 (tree df15d1bfe6b35df2eeda569438ad72d3e2595239). Preserves Decisions A-W, Go 1.27.5, PostgreSQL schema version 5 (migrations 0001-0005 byte-for-byte), and zero new Go dependencies. Implements Decisions X, Y, Z-1, AA, and AB: single-executable `eventworks migrate` CLI with dedicated EVENTWORKS_MIGRATOR_DSN, recursive pg_auth_members runtime-role verification, and transactional least-privilege grants; hardened Dockerfile/dockerignore and scripts/release-preflight.sh digest/placeholder gate; application-only Compose overrides (stop_grace_period: 35s) and Kustomize deploy/kubernetes/{base,migrate,overlays/{dev,staging}} with Restricted PSS, replicas: 1 Recreate strategy, and separate migration Job/NetworkPolicy; offline Kustomize & deployment conformance tests; stdlib tools/loadgen harness with target safety and Z-1 storage pre-estimation; Z-1 backup/restore and deployment runbooks. Live PR07-B container/Kubernetes/external-infra/load qualification remains pending authorized infrastructure.",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -9,9 +9,12 @@
       "actual_paths": [
         "cmd/eventworks/main.go"
       ],
-      "test_paths": [],
+      "test_paths": [
+        "cmd/eventworks/main_test.go"
+      ],
       "symbols": [
-        "main"
+        "main",
+        "runCLI"
       ],
       "target_paths": [],
       "contract": "docs/agent/code-navigation.md",
@@ -24,10 +27,13 @@
       "status": "implemented",
       "actual_paths": [
         "internal/bootstrap/server.go",
-        "internal/bootstrap/business.go"
+        "internal/bootstrap/business.go",
+        "internal/bootstrap/buildinfo.go",
+        "internal/bootstrap/migrate.go"
       ],
       "test_paths": [
         "internal/bootstrap/server_test.go",
+        "internal/bootstrap/migrate_test.go",
         "internal/bootstrap/processor_registry_test.go",
         "internal/bootstrap/admission_composition_test.go",
         "internal/bootstrap/pr05_e2e_integration_test.go",
@@ -38,6 +44,13 @@
       ],
       "symbols": [
         "Run",
+        "RunMigrate",
+        "BuildVersion",
+        "GitCommit",
+        "BuildTime",
+        "ErrInvalidCommand",
+        "WrapConfigError",
+        "ClassifyRuntimeErrorCode",
         "RunBusinessWithOptions",
         "TestBindConflict",
         "TestShutdown",
@@ -76,17 +89,22 @@
         "internal/config/kafka.go",
         "internal/config/strictjson.go",
         "internal/config/business.go",
-        "internal/config/operations.go"
+        "internal/config/operations.go",
+        "internal/config/migrate.go"
       ],
       "test_paths": [
         "internal/config/config_test.go",
         "internal/config/rest_test.go",
         "internal/config/runtime_test.go",
-        "internal/config/business_test.go"
+        "internal/config/business_test.go",
+        "internal/config/migrate_test.go"
       ],
       "symbols": [
         "Config",
         "Load",
+        "MigrateConfig",
+        "DefaultMigrateConfig",
+        "LoadMigrate",
         "HTTPAdmissionLimits",
         "DefaultHTTPAdmissionLimits",
         "JWTAuthConfig",
@@ -172,12 +190,29 @@
         ".go-version",
         "Makefile",
         "Dockerfile",
-        "compose.yaml"
+        ".dockerignore",
+        "compose.yaml",
+        "compose.business.yaml",
+        "compose.migrate.yaml",
+        "scripts/release-preflight.sh",
+        "deploy/kubernetes/base/kustomization.yaml",
+        "deploy/kubernetes/migrate/kustomization.yaml",
+        "deploy/kubernetes/overlays/dev/kustomization.yaml",
+        "deploy/kubernetes/overlays/staging/kustomization.yaml",
+        "tools/loadgen/main.go"
       ],
-      "test_paths": [],
-      "symbols": [],
+      "test_paths": [
+        "internal/archtest/deploy_conformance_test.go",
+        "tools/loadgen/main_test.go"
+      ],
+      "symbols": [
+        "TestPR07DockerfileAndDockerignoreHardening",
+        "TestPR07ComposeApplicationOnlyAndShutdownBudget",
+        "TestPR07RenderedKubernetesManifestsSecurityAndIsolation",
+        "TestPR07ReleasePreflightGateRejectsTagsAndPlaceholders"
+      ],
       "target_paths": [],
-      "contract": "docs/operations/runtime.md",
+      "contract": "docs/operations/deployment-runbook.md",
       "requirements": [
         "R-09"
       ]
@@ -396,6 +431,8 @@
       ],
       "test_paths": [
         "internal/adapter/outbound/postgres/config_test.go",
+        "internal/adapter/outbound/postgres/migrate_test.go",
+        "internal/adapter/outbound/postgres/migrate_integration_test.go",
         "internal/adapter/outbound/postgres/destructive_guard_test.go",
         "internal/adapter/outbound/postgres/integration_test.go",
         "internal/adapter/outbound/postgres/fix_integration_test.go",
@@ -405,9 +442,11 @@
       "symbols": [
         "Store",
         "OpenPool",
+        "OpenMigratorPool",
         "NewStore",
         "Stats",
         "Migrate",
+        "ApplyMigrationsAndGrants",
         "GrantRuntimeRoleSQL",
         "VerifySchemaVersion",
         "GetConfigActivationState",

@@ -39,8 +39,8 @@ The table is a navigation summary, not release certification. Implemented means 
 | Durable job admission, scoped idempotency, PostgreSQL, worker leases/fencing and atomic result/outbox | Implemented (merged PR #8; real PG 16.13 verified) | PR04 |
 | Kafka producer (`franz-go`), immutable event, ACK receipt, publication retry/recovery and gated activation | Implemented (merged PR #9 `ad22238`; real Kafka 3.9.0 verified at `29640a4`; default OFF; latest-HEAD Kafka rerun & container rebuild pending) | PR05 |
 | Scoped operations query/payload/timeline/pipeline/publication/overview/runtime APIs, audited retries, Prometheus metrics, OTel tracing, and separate protected diagnostics | Implemented (PR06 candidate; real PG 16.13 + HTTP + Prometheus/OTLP Q-06A/B verified; default OFF; latest-HEAD Kafka & container rebuild pending) | PR06 |
-| Retention, capacity limits, redaction and access control | Core admission capacity/redaction/authz implemented (PR03–05); retention/prod sizing planned | PR03–07 |
-| VM/Kubernetes qualification, security, fault recovery and load tests | Planned | PR07 |
+| Retention, capacity limits, redaction and access control | Core admission capacity/redaction/authz implemented (PR03–05); Z-1 dev/staging no-purge + backup/restore runbook (PR07-A); production retention approval remains a release blocker | PR03–07 |
+| VM/Kubernetes deployment, migration CLI, offline conformance, and stdlib load harness | PR07-A configured & offline-verified (`eventworks migrate`, `compose*.yaml`, `deploy/kubernetes/`, `tools/loadgen`, runbooks); PR07-B live container/K8s/external-infra/load qualification pending authorized infrastructure | PR07 |
 | Browser operations UI | Deferred | PR08 |
 
 The complete requirement catalog (R-01–R-12) lives in the [vision](docs/product/vision.md); detailed status/evidence lives in [implementation status](docs/implementation-status.md). Foundation basic CI has passed, but real container/shutdown qualification is still outstanding.

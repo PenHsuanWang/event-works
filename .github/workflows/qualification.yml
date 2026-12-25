@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   qualify:
-    name: race-and-container
+    name: race-manifests-and-container
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -21,12 +21,26 @@ jobs:
         with:
           go-version-file: .go-version
           cache: false
-      - run: make race
-      - name: Container smoke
+      - name: Module verification, doccheck, race & conformance suite
         run: |
+          go mod verify
+          go run ./tools/doccheck
+          make check
+          make race
+      - name: Offline Kustomize rendering verification
+        run: |
+          kubectl kustomize deploy/kubernetes/base > /dev/null
+          kubectl kustomize deploy/kubernetes/migrate > /dev/null
+          kubectl kustomize deploy/kubernetes/overlays/dev > /dev/null
+          kubectl kustomize deploy/kubernetes/overlays/staging > /dev/null
+      - name: Foundation container smoke and idle SIGTERM check
+        run: |
+          docker compose config --quiet
           docker compose up -d --build
           curl --retry 20 --retry-connrefused --retry-delay 1 --max-time 3 -fsS http://127.0.0.1:8080/healthz
           curl -fsS http://127.0.0.1:8080/readyz
+          status=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/api/v1/jobs)
+          test "${status}" = "404"
       - name: Cleanup
         if: always()
         run: docker compose down
