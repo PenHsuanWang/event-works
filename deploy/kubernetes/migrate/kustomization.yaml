@@ -3,11 +3,13 @@ kind: Kustomization
 
 # Separate pre-deployment Migration Job kustomization (Decisions X & Y).
 # Apply and verify completion BEFORE deploying deploy/kubernetes/overlays/<env>.
-commonLabels:
-  app.kubernetes.io/name: eventworks
-  app.kubernetes.io/component: migrate
-  app.kubernetes.io/part-of: eventworks
-  app.kubernetes.io/managed-by: kustomize
+labels:
+  - pairs:
+      app.kubernetes.io/name: eventworks
+      app.kubernetes.io/component: migrate
+      app.kubernetes.io/part-of: eventworks
+      app.kubernetes.io/managed-by: kustomize
+    includeSelectors: false
 
 resources:
   - serviceaccount.yaml
