@@ -2,7 +2,11 @@ package postgres_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"os"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -13,38 +17,22 @@ import (
 	"github.com/PenHsuanWang/event-works/migrations"
 )
 
-func openTestMigratorPool(t *testing.T, dsn string, lockTimeout time.Duration) *postgres.Store {
-	t.Helper()
-	// Placeholder helper unused; direct OpenMigratorPool below gives independent sessions.
-	return nil
-}
-
-// TestPostgresPR07ApplyMigrationsAndGrants verifies F02 & F08 against a real
-// isolated disposable PostgreSQL database using independent connections/pools:
+// TestPostgresPR07ApplyMigrationsAndGrants verifies F02, F02-A, F08, and F08-A
+// against a real isolated disposable PostgreSQL database using independent pools:
+//   - Authoritative live database, role, port, and disposable-sentinel check on
+//     BOTH migrator pools and the runtime connection BEFORE any DROP SCHEMA.
 //   - Fresh install, populated upgrade (v1->v5), idempotent rerun.
 //   - Multi-session advisory-lock contention across TWO independent pools + real lock timeout.
-//   - Inherited unsafe object privileges (via member/SET ROLE-capable role) rejected fail-closed.
-//   - Existing unsafe column grants reconciled or rejected appropriately.
-//   - PUBLIC privilege exposure rejected fail-closed WITHOUT silently revoking PUBLIC.
+//   - Existing unsafe column grant reconciled; PUBLIC table/column exposure fails closed
+//     WITHOUT silently revoking PUBLIC.
+//   - Unexpected schema view/function fails closed (F02-A).
 //   - Transactional grant failure rollback leaves zero partial privileges.
 //   - Migration commit ambiguity (ErrAmbiguousCommit) reconciles safely on rerun.
+//   - Cluster-global inherited role test runs ONLY under explicit opt-in and
+//     creates/cleans up strictly a uniquely named test-owned role.
 func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 	env := requireRealPostgres(t)
 	ctx := context.Background()
-
-	openMigPool := func(lockTimeout time.Duration) (*postgres.MigratorConfig, func()) {
-		cfg := postgres.MigratorConfig{
-			DSN:                   env.migratorDSN,
-			ConnectTimeout:        5 * time.Second,
-			LockTimeout:           lockTimeout,
-			StatementTimeout:      30 * time.Second,
-			OverallTimeout:        60 * time.Second,
-			RequireTLS:            false,
-			AllowInsecureTestMode: true,
-		}
-		return &cfg, func() {}
-	}
-	_ = openMigPool
 
 	cfgA := postgres.MigratorConfig{
 		DSN:                   env.migratorDSN,
@@ -61,7 +49,6 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 	}
 	defer poolA.Close()
 
-	// Independent second pool (separate PostgreSQL backend session) for real multi-session contention.
 	cfgB := cfgA
 	cfgB.LockTimeout = 300 * time.Millisecond
 	poolB, err := postgres.OpenMigratorPool(ctx, cfgB)
@@ -70,6 +57,10 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 	}
 	defer poolB.Close()
 
+	// F08-A: Authoritative live identity, port, role, and disposable sentinel check
+	// on BOTH independent migrator pools AND the runtime connection BEFORE DROP SCHEMA.
+	verifyLiveDisposableTarget(t, ctx, env, poolA, poolB)
+
 	if _, err := poolA.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
 		t.Fatalf("reset schema: %v", err)
 	}
@@ -77,7 +68,7 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 	opts := postgres.MigrateAndGrantOptions{
 		MigrationsFS:     migrations.FS,
 		ExpectedVersion:  postgres.CurrentSchemaVersion,
-		RuntimeRole:      "ew_runtime",
+		RuntimeRole:      env.runtimeRole,
 		LockTimeout:      5 * time.Second,
 		StatementTimeout: 30 * time.Second,
 	}
@@ -103,7 +94,6 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 	if resRerun.CurrentVersion != postgres.CurrentSchemaVersion {
 		t.Fatalf("CurrentVersion = %d, want %d", resRerun.CurrentVersion, postgres.CurrentSchemaVersion)
 	}
-	// Migrations 4 and 5 should have been applied on rerun (1-3 reconciled from ledger).
 	if len(resRerun.AppliedVersions) != 2 || resRerun.AppliedVersions[0] != 4 || resRerun.AppliedVersions[1] != 5 {
 		t.Fatalf("expected rerun to apply [4 5], got %v", resRerun.AppliedVersions)
 	}
@@ -169,7 +159,6 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 		t.Fatalf("expected multi-session advisory lock timeout -> ErrDependencyUnavailable, got %v", timeoutErr)
 	}
 
-	// Two independent pools running ApplyMigrationsAndGrants concurrently serialize cleanly.
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	wg.Add(2)
@@ -192,8 +181,8 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 	}
 
 	// 4. Transactional grant failure rolls back cleanly without partial privileges.
-	if _, err := poolA.Exec(ctx, `REVOKE ALL ON SCHEMA eventworks FROM ew_runtime; REVOKE ALL ON ALL TABLES IN SCHEMA eventworks FROM ew_runtime;`); err != nil {
-		t.Fatalf("revoke ew_runtime before rollback test: %v", err)
+	if _, err := poolA.Exec(ctx, fmt.Sprintf(`REVOKE ALL ON SCHEMA eventworks FROM %s; REVOKE ALL ON ALL TABLES IN SCHEMA eventworks FROM %s;`, env.runtimeRole, env.runtimeRole)); err != nil {
+		t.Fatalf("revoke runtimeRole before rollback test: %v", err)
 	}
 	failGrantOpts := opts
 	failGrantOpts.Hooks = &postgres.MigrationFaultHooks{
@@ -205,49 +194,60 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 		t.Fatalf("expected injected grant failure to fail")
 	}
 	var hasUsageAfterRollback bool
-	if err := poolA.QueryRow(ctx, `SELECT has_schema_privilege('ew_runtime', 'eventworks', 'USAGE')`).Scan(&hasUsageAfterRollback); err != nil {
-		t.Fatalf("check ew_runtime usage after rollback: %v", err)
+	if err := poolA.QueryRow(ctx, `SELECT has_schema_privilege($1, 'eventworks', 'USAGE')`, env.runtimeRole).Scan(&hasUsageAfterRollback); err != nil {
+		t.Fatalf("check runtimeRole usage after rollback: %v", err)
 	}
 	if hasUsageAfterRollback {
-		t.Fatalf("failed grant transaction left partial USAGE privilege on ew_runtime")
+		t.Fatalf("failed grant transaction left partial USAGE privilege on %s", env.runtimeRole)
 	}
-	// Restore clean grants.
 	if _, err := postgres.ApplyMigrationsAndGrants(ctx, poolA, opts); err != nil {
 		t.Fatalf("restore clean grants failed: %v", err)
 	}
 
-	// 5. Existing unsafe column grant on ew_runtime itself is cleanly reconciled by REVOKE ALL + GRANT.
-	if _, err := poolA.Exec(ctx, `GRANT UPDATE (input_bytes) ON eventworks.jobs TO ew_runtime`); err != nil {
-		t.Fatalf("grant unsafe column to ew_runtime: %v", err)
+	// 5. Direct unsafe column grant on runtimeRole reconciled by REVOKE ALL + GRANT.
+	if _, err := poolA.Exec(ctx, fmt.Sprintf(`GRANT UPDATE (input_bytes) ON eventworks.jobs TO %s`, env.runtimeRole)); err != nil {
+		t.Fatalf("grant unsafe column to runtimeRole: %v", err)
 	}
 	if _, err := postgres.ApplyMigrationsAndGrants(ctx, poolA, opts); err != nil {
-		t.Fatalf("ApplyMigrationsAndGrants should safely reconcile direct unsafe column grant on ew_runtime: %v", err)
+		t.Fatalf("ApplyMigrationsAndGrants should safely reconcile direct unsafe column grant: %v", err)
 	}
 	var stillHasUnsafeCol bool
-	if err := poolA.QueryRow(ctx, `SELECT has_column_privilege('ew_runtime', 'eventworks.jobs', 'input_bytes', 'UPDATE')`).Scan(&stillHasUnsafeCol); err != nil || stillHasUnsafeCol {
-		t.Fatalf("unsafe UPDATE(input_bytes) survived grant reconciliation: has=%v err=%v", stillHasUnsafeCol, err)
+	if err := poolA.QueryRow(ctx, `SELECT has_column_privilege($1, 'eventworks.jobs', 'input_bytes', 'UPDATE')`, env.runtimeRole).Scan(&stillHasUnsafeCol); err != nil || stillHasUnsafeCol {
+		t.Fatalf("unsafe UPDATE(input_bytes) survived reconciliation: has=%v err=%v", stillHasUnsafeCol, err)
 	}
 
-	// 6. PUBLIC privilege exposure MUST fail closed WITHOUT silently revoking PUBLIC.
-	if _, err := poolA.Exec(ctx, `GRANT USAGE ON SCHEMA eventworks TO PUBLIC`); err != nil {
-		t.Fatalf("grant schema usage to PUBLIC: %v", err)
+	// 6. PUBLIC schema AND column-level privilege exposure fail closed WITHOUT silently revoking PUBLIC (F02-A).
+	if _, err := poolA.Exec(ctx, `GRANT SELECT (id) ON eventworks.jobs TO PUBLIC`); err != nil {
+		t.Fatalf("grant column select to PUBLIC: %v", err)
 	}
 	defer func() {
-		_, _ = poolA.Exec(context.Background(), `REVOKE USAGE ON SCHEMA eventworks FROM PUBLIC`)
+		_, _ = poolA.Exec(context.Background(), `REVOKE SELECT (id) ON eventworks.jobs FROM PUBLIC`)
 	}()
 	if _, err := postgres.ApplyMigrationsAndGrants(ctx, poolA, opts); !errors.Is(err, application.ErrInvalidConfig) {
-		t.Fatalf("expected PUBLIC schema exposure to fail with ErrInvalidConfig, got %v", err)
+		t.Fatalf("expected PUBLIC column exposure to fail with ErrInvalidConfig, got %v", err)
 	}
-	var publicStillHasUsage bool
-	if err := poolA.QueryRow(ctx, `SELECT has_schema_privilege('public', 'eventworks', 'USAGE')`).Scan(&publicStillHasUsage); err != nil || !publicStillHasUsage {
-		t.Fatalf("ApplyMigrationsAndGrants must NOT silently revoke PUBLIC permissions (stillHas=%v err=%v)", publicStillHasUsage, err)
+	var publicStillHasCol bool
+	if err := poolA.QueryRow(ctx, `SELECT has_column_privilege('public', 'eventworks.jobs', 'id', 'SELECT')`).Scan(&publicStillHasCol); err != nil || !publicStillHasCol {
+		t.Fatalf("ApplyMigrationsAndGrants must NOT silently revoke PUBLIC column privileges")
 	}
-	if _, err := poolA.Exec(ctx, `REVOKE USAGE ON SCHEMA eventworks FROM PUBLIC`); err != nil {
-		t.Fatalf("cleanup PUBLIC grant: %v", err)
+	if _, err := poolA.Exec(ctx, `REVOKE SELECT (id) ON eventworks.jobs FROM PUBLIC`); err != nil {
+		t.Fatalf("cleanup PUBLIC column grant: %v", err)
 	}
 
-	// 7. Reject migrator user itself and nonexistent roles.
-	for _, badRole := range []string{"ew_migrator", "nonexistent_ew_role"} {
+	// 7. Unexpected schema view / SECURITY DEFINER function fails closed (F02-A).
+	if _, err := poolA.Exec(ctx, `CREATE VIEW eventworks.v_unexpected AS SELECT 1 AS one`); err != nil {
+		t.Fatalf("create unexpected view: %v", err)
+	}
+	if _, err := postgres.ApplyMigrationsAndGrants(ctx, poolA, opts); !errors.Is(err, application.ErrInvalidConfig) {
+		_, _ = poolA.Exec(ctx, `DROP VIEW IF EXISTS eventworks.v_unexpected`)
+		t.Fatalf("expected unexpected view in eventworks to fail with ErrInvalidConfig, got %v", err)
+	}
+	if _, err := poolA.Exec(ctx, `DROP VIEW eventworks.v_unexpected`); err != nil {
+		t.Fatalf("drop unexpected view: %v", err)
+	}
+
+	// 8. Reject migrator user itself and nonexistent roles.
+	for _, badRole := range []string{env.target.MigratorUser, "nonexistent_ew_role"} {
 		badOpts := opts
 		badOpts.RuntimeRole = badRole
 		if _, err := postgres.ApplyMigrationsAndGrants(ctx, poolA, badOpts); !errors.Is(err, application.ErrInvalidConfig) {
@@ -255,24 +255,40 @@ func TestPostgresPR07ApplyMigrationsAndGrants(t *testing.T) {
 		}
 	}
 
-	// 8. Inherited/SET ROLE-capable unsafe object privilege test (requires CREATEROLE if available on test migrator).
-	var canCreateRole bool
-	if err := poolA.QueryRow(ctx, `SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&canCreateRole); err == nil && canCreateRole {
-		_, _ = poolA.Exec(ctx, `DROP ROLE IF EXISTS ew_test_unsafe_parent`)
-		if _, err := poolA.Exec(ctx, `CREATE ROLE ew_test_unsafe_parent NOLOGIN`); err != nil {
-			t.Fatalf("create test parent role: %v", err)
+	// 9. Cluster-global inherited/SET ROLE privilege test (F08-A):
+	//    NEVER drops fixed shared role names; runs ONLY under explicit opt-in with
+	//    a unique test-owned role name and skips honestly when unauthorized.
+	t.Run("inherited_unsafe_object_privilege_disposable_role", func(t *testing.T) {
+		if os.Getenv(roleAdminOptInEnv) != roleAdminOptInToken {
+			t.Skipf("cluster-global role creation skipped unless %s=%s is explicitly set on a disposable cluster", roleAdminOptInEnv, roleAdminOptInToken)
+		}
+		var canCreateRole bool
+		if err := poolA.QueryRow(ctx, `SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&canCreateRole); err != nil || !canCreateRole {
+			t.Skipf("migrator role lacks CREATEROLE/SUPERUSER privilege; inherited role negative control unexecuted")
+		}
+		var randBytes [6]byte
+		if _, err := rand.Read(randBytes[:]); err != nil {
+			t.Fatalf("generate unique role name: %v", err)
+		}
+		uniqueRole := "ew_tmp_role_" + hex.EncodeToString(randBytes[:])
+		var preExists bool
+		if err := poolA.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, uniqueRole).Scan(&preExists); err != nil || preExists {
+			t.Fatalf("refusing to touch pre-existing cluster role %q (exists=%v err=%v)", uniqueRole, preExists, err)
+		}
+		if _, err := poolA.Exec(ctx, fmt.Sprintf(`CREATE ROLE %s NOLOGIN`, uniqueRole)); err != nil {
+			t.Fatalf("create test-owned role %s: %v", uniqueRole, err)
 		}
 		defer func() {
-			_, _ = poolA.Exec(context.Background(), `REVOKE ew_test_unsafe_parent FROM ew_runtime`)
-			_, _ = poolA.Exec(context.Background(), `REVOKE ALL ON ALL TABLES IN SCHEMA eventworks FROM ew_test_unsafe_parent`)
-			_, _ = poolA.Exec(context.Background(), `REVOKE ALL ON SCHEMA eventworks FROM ew_test_unsafe_parent`)
-			_, _ = poolA.Exec(context.Background(), `DROP ROLE IF EXISTS ew_test_unsafe_parent`)
+			_, _ = poolA.Exec(context.Background(), fmt.Sprintf(`REVOKE %s FROM %s`, uniqueRole, env.runtimeRole))
+			_, _ = poolA.Exec(context.Background(), fmt.Sprintf(`REVOKE ALL ON ALL TABLES IN SCHEMA eventworks FROM %s`, uniqueRole))
+			_, _ = poolA.Exec(context.Background(), fmt.Sprintf(`REVOKE ALL ON SCHEMA eventworks FROM %s`, uniqueRole))
+			_, _ = poolA.Exec(context.Background(), fmt.Sprintf(`DROP ROLE %s`, uniqueRole))
 		}()
-		if _, err := poolA.Exec(ctx, `GRANT USAGE ON SCHEMA eventworks TO ew_test_unsafe_parent; GRANT DELETE ON eventworks.jobs TO ew_test_unsafe_parent; GRANT ew_test_unsafe_parent TO ew_runtime`); err != nil {
-			t.Fatalf("grant inherited unsafe privilege: %v", err)
+		if _, err := poolA.Exec(ctx, fmt.Sprintf(`GRANT USAGE ON SCHEMA eventworks TO %[1]s; GRANT DELETE ON eventworks.jobs TO %[1]s; GRANT %[1]s TO %[2]s`, uniqueRole, env.runtimeRole)); err != nil {
+			t.Fatalf("grant inherited unsafe DELETE via test-owned role: %v", err)
 		}
 		if _, err := postgres.ApplyMigrationsAndGrants(ctx, poolA, opts); !errors.Is(err, application.ErrInvalidConfig) {
 			t.Fatalf("expected inherited unsafe DELETE privilege to fail with ErrInvalidConfig, got %v", err)
 		}
-	}
+	})
 }

@@ -797,31 +797,57 @@ func verifyEffectiveRuntimePrivilegesTx(ctx context.Context, tx pgx.Tx, runtimeR
 		}
 	}
 
-	// 3. Verify every actual table in eventworks is accounted for in the approved matrix.
+	// 3. Verify every non-index relation in eventworks (tables, partitioned tables,
+	//    views, materialized views, foreign tables, sequences) matches ONLY the
+	//    approved schema-v5 tables and sequence, and check for unexpected functions
+	//    or SECURITY DEFINER routines executable by PUBLIC or roleTree (F02-A).
 	matrix := ApprovedRuntimePrivilegeMatrix()
 	knownTables := make(map[string]RuntimePrivilegeSpec, len(matrix))
 	for _, spec := range matrix {
 		knownTables[spec.Table] = spec
 	}
-	tblRows, err := tx.Query(ctx, `SELECT tablename FROM pg_tables WHERE schemaname = 'eventworks' ORDER BY tablename ASC`)
+	relRows, err := tx.Query(ctx, `
+		SELECT c.relname, c.relkind::text
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'eventworks'
+		  AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+		ORDER BY c.relname ASC
+	`)
 	if err != nil {
 		return mapPgError(err)
 	}
 	var actualTables []string
-	for tblRows.Next() {
-		var tname string
-		if err := tblRows.Scan(&tname); err != nil {
-			tblRows.Close()
+	var sawHistorySeq bool
+	for relRows.Next() {
+		var rname, rkind string
+		if err := relRows.Scan(&rname, &rkind); err != nil {
+			relRows.Close()
 			return mapPgError(err)
 		}
-		actualTables = append(actualTables, tname)
+		switch rkind {
+		case "r", "p":
+			actualTables = append(actualTables, rname)
+		case "S":
+			if rname != "job_history_id_seq" {
+				relRows.Close()
+				return fmt.Errorf("unexpected sequence eventworks.%s in schema eventworks: %w", rname, application.ErrInvalidConfig)
+			}
+			sawHistorySeq = true
+		default:
+			relRows.Close()
+			return fmt.Errorf("unexpected relation eventworks.%s (relkind=%s) in schema eventworks: %w", rname, rkind, application.ErrInvalidConfig)
+		}
 	}
-	if err := tblRows.Err(); err != nil {
-		tblRows.Close()
+	if err := relRows.Err(); err != nil {
+		relRows.Close()
 		return mapPgError(err)
 	}
-	tblRows.Close()
+	relRows.Close()
 
+	if !sawHistorySeq {
+		return fmt.Errorf("required sequence eventworks.job_history_id_seq missing: %w", application.ErrInvalidConfig)
+	}
 	if len(actualTables) != len(knownTables) {
 		return fmt.Errorf("eventworks table count %d does not match approved privilege matrix (%d): %w",
 			len(actualTables), len(knownTables), application.ErrInvalidConfig)
@@ -833,11 +859,36 @@ func verifyEffectiveRuntimePrivilegesTx(ctx context.Context, tx pgx.Tx, runtimeR
 		}
 	}
 
+	// Guard against unexpected functions/procedures in schema eventworks executable
+	// by PUBLIC or any role in roleTree (including SECURITY DEFINER routines; F02-A).
+	var unsafeFuncCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'eventworks'
+		  AND (
+			  p.prosecdef
+			  OR has_function_privilege('public', p.oid, 'EXECUTE')
+			  OR EXISTS (
+				  SELECT 1
+				  FROM unnest($1::text[]) AS r(rolname)
+				  WHERE has_function_privilege(r.rolname, p.oid, 'EXECUTE')
+			  )
+		  )
+	`, roleTree).Scan(&unsafeFuncCount); err != nil {
+		return mapPgError(err)
+	}
+	if unsafeFuncCount > 0 {
+		return fmt.Errorf("schema eventworks contains %d unexpected privileged/executable function(s) accessible to PUBLIC or runtime role tree: %w",
+			unsafeFuncCount, application.ErrInvalidConfig)
+	}
+
 	// 4. Verify PUBLIC and every reachable role against the approved table & column matrix.
 	for _, spec := range matrix {
 		fqTable := "eventworks." + spec.Table
 
-		// PUBLIC must hold zero privileges on every eventworks table.
+		// PUBLIC must hold zero table-level OR column-level privileges on every eventworks table (F02-A).
 		var pubTablePriv bool
 		if err := tx.QueryRow(ctx, `
 			SELECT has_table_privilege('public', $1, 'SELECT')
@@ -847,11 +898,23 @@ func verifyEffectiveRuntimePrivilegesTx(ctx context.Context, tx pgx.Tx, runtimeR
 			    OR has_table_privilege('public', $1, 'TRUNCATE')
 			    OR has_table_privilege('public', $1, 'REFERENCES')
 			    OR has_table_privilege('public', $1, 'TRIGGER')
-		`, fqTable).Scan(&pubTablePriv); err != nil {
+			    OR EXISTS (
+				    SELECT 1
+				    FROM information_schema.columns
+				    WHERE table_schema = 'eventworks'
+				      AND table_name = $2
+				      AND (
+					      has_column_privilege('public', $1, column_name, 'SELECT')
+					   OR has_column_privilege('public', $1, column_name, 'INSERT')
+					   OR has_column_privilege('public', $1, column_name, 'UPDATE')
+					   OR has_column_privilege('public', $1, column_name, 'REFERENCES')
+				      )
+			    )
+		`, fqTable, spec.Table).Scan(&pubTablePriv); err != nil {
 			return mapPgError(err)
 		}
 		if pubTablePriv {
-			return fmt.Errorf("PUBLIC holds unsafe privileges on %s: %w", fqTable, application.ErrInvalidConfig)
+			return fmt.Errorf("PUBLIC holds unsafe table or column privileges on %s: %w", fqTable, application.ErrInvalidConfig)
 		}
 
 		for _, r := range roleTree {
@@ -865,8 +928,15 @@ func verifyEffectiveRuntimePrivilegesTx(ctx context.Context, tx pgx.Tx, runtimeR
 					    OR has_table_privilege($1, $2, 'TRUNCATE')
 					    OR has_table_privilege($1, $2, 'REFERENCES')
 					    OR has_table_privilege($1, $2, 'TRIGGER')
+					    OR EXISTS (
+						    SELECT 1
+						    FROM information_schema.columns
+						    WHERE table_schema = 'eventworks'
+						      AND table_name = $3
+						      AND has_column_privilege($1, $2, column_name, 'REFERENCES')
+					    )
 				       )
-			`, r, fqTable).Scan(&canSel, &canIns, &canUpd, &canForbidden); err != nil {
+			`, r, fqTable, spec.Table).Scan(&canSel, &canIns, &canUpd, &canForbidden); err != nil {
 				return mapPgError(err)
 			}
 			if canForbidden {
