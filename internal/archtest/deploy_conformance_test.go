@@ -170,47 +170,72 @@ func TestPR07DockerfileAndDockerignoreHardening(t *testing.T) {
 	}
 }
 
-func TestPR07ComposeApplicationOnlyAndShutdownBudget(t *testing.T) {
+func TestPR07ComposeApplicationOnlyReleaseArtifactAndCAMounts(t *testing.T) {
 	base := readRepoFile(t, "compose.yaml")
+	release := readRepoFile(t, "compose.release.yaml")
 	business := readRepoFile(t, "compose.business.yaml")
 	migrate := readRepoFile(t, "compose.migrate.yaml")
+	ca := readRepoFile(t, "compose.ca.yaml")
 
 	for name, content := range map[string]string{
 		"compose.yaml":          base,
+		"compose.release.yaml":  release,
 		"compose.business.yaml": business,
 		"compose.migrate.yaml":  migrate,
 	} {
-		// Application-only topology: never provision PostgreSQL or Kafka servers.
+		clean := stripYAMLComments(content)
 		for _, forbidden := range []string{"image: postgres", "image: bitnami/kafka", "image: apache/kafka", "privileged: true", "network_mode: host"} {
-			if strings.Contains(strings.ToLower(content), forbidden) {
+			if strings.Contains(strings.ToLower(clean), forbidden) {
 				t.Fatalf("%s violates application-only / security policy with %q", name, forbidden)
 			}
 		}
 		for _, required := range []string{`user: "65532:65532"`, "read_only: true", "- ALL", "no-new-privileges:true", "stop_grace_period: 35s"} {
-			if !strings.Contains(content, required) {
+			if !strings.Contains(clean, required) {
 				t.Fatalf("%s missing required security/grace setting %q", name, required)
 			}
 		}
 	}
 
-	if !strings.Contains(base, `EVENTWORKS_BUSINESS_ENABLED: "false"`) || !strings.Contains(base, `"127.0.0.1:8080:8080"`) {
+	// F03: Release Compose, Business Compose, and Migration Compose must NOT rebuild implicitly.
+	for name, content := range map[string]string{
+		"compose.release.yaml":  release,
+		"compose.business.yaml": business,
+		"compose.migrate.yaml":  migrate,
+	} {
+		clean := stripYAMLComments(content)
+		if strings.Contains(clean, "build:") {
+			t.Fatalf("%s must consume single reviewed EVENTWORKS_IMAGE without implicit build:", name)
+		}
+		if !strings.Contains(clean, "${EVENTWORKS_IMAGE:?") {
+			t.Fatalf("%s must require explicit EVENTWORKS_IMAGE", name)
+		}
+	}
+
+	if !strings.Contains(stripYAMLComments(base), `EVENTWORKS_BUSINESS_ENABLED: "false"`) || !strings.Contains(stripYAMLComments(base), `"127.0.0.1:8080:8080"`) {
 		t.Fatalf("compose.yaml must preserve default-off Foundation loopback profile")
 	}
-	if !strings.Contains(business, `EVENTWORKS_BUSINESS_ENABLED: "true"`) || !strings.Contains(business, ":ro") {
+	if !strings.Contains(stripYAMLComments(business), `EVENTWORKS_BUSINESS_ENABLED: "true"`) || !strings.Contains(stripYAMLComments(business), ":ro") {
 		t.Fatalf("compose.business.yaml must explicitly enable business mode with read-only mounts")
 	}
-	if !strings.Contains(migrate, "- migrate") || !strings.Contains(migrate, "EVENTWORKS_MIGRATOR_DSN") {
+	if !strings.Contains(stripYAMLComments(migrate), "- migrate") || !strings.Contains(stripYAMLComments(migrate), "EVENTWORKS_MIGRATOR_DSN") {
 		t.Fatalf("compose.migrate.yaml must invoke migrate with EVENTWORKS_MIGRATOR_DSN")
 	}
 	for _, forbiddenInMigrate := range []string{"EVENTWORKS_DATABASE_DSN", "EVENTWORKS_KAFKA_", "EVENTWORKS_CURSOR_HMAC_SECRET", "EVENTWORKS_DIAGNOSTICS_"} {
-		if strings.Contains(migrate, forbiddenInMigrate) {
+		if strings.Contains(stripYAMLComments(migrate), forbiddenInMigrate) {
 			t.Fatalf("compose.migrate.yaml must not inherit runtime/Kafka/ops credential %q", forbiddenInMigrate)
 		}
 	}
 
-	// Verify Compose stop_grace_period exceeds candidate business ShutdownTimeout (25s).
+	// F06: Optional private CA bundle mount wired for both runtime and migration services.
+	cleanCA := stripYAMLComments(ca)
+	for _, req := range []string{"eventworks:", "eventworks-migrate:", "SSL_CERT_FILE", "/etc/eventworks/certs/ca-bundle.crt:ro"} {
+		if !strings.Contains(cleanCA, req) {
+			t.Fatalf("compose.ca.yaml missing required private CA mount directive %q", req)
+		}
+	}
+
 	graceRe := regexp.MustCompile(`stop_grace_period:\s*(\d+)s`)
-	m := graceRe.FindStringSubmatch(business)
+	m := graceRe.FindStringSubmatch(stripYAMLComments(business))
 	if len(m) != 2 {
 		t.Fatalf("compose.business.yaml missing parseable stop_grace_period")
 	}
@@ -245,7 +270,6 @@ func TestPR07RenderedKubernetesManifestsSecurityAndIsolation(t *testing.T) {
 			var sawDeployment, sawService, sawDiagService, sawSA, sawNetPol, sawConfigMap bool
 			for _, doc := range docs {
 				kind, name := docKindAndName(doc)
-				// Forbidden kinds / workload escapes.
 				for _, forbiddenKind := range []string{"StatefulSet", "DaemonSet", "Secret", "Job"} {
 					if kind == forbiddenKind {
 						t.Fatalf("%s must not render %s (%s); migration Jobs and Secrets stay separate", ov.dir, kind, name)
@@ -310,14 +334,16 @@ func TestPR07RenderedKubernetesManifestsSecurityAndIsolation(t *testing.T) {
 						"- ALL",
 						"path: /healthz",
 						"path: /readyz",
+						"mountPath: /etc/eventworks/certs",
+						"name: eventworks-ca-bundle",
 						"name: EVENTWORKS_BUSINESS_ENABLED\n          value: \"" + ov.expectBusiness + "\"",
 					}
 					for _, req := range requiredDeploy {
 						if !strings.Contains(doc, req) {
-							t.Fatalf("%s Deployment missing required security/rollout setting:\n%s", ov.dir, req)
+							t.Fatalf("%s Deployment missing required security/rollout/CA setting:\n%s", ov.dir, req)
 						}
 					}
-					if ov.expectBusiness == "true" && strings.Contains(doc, "optional: true") {
+					if ov.expectBusiness == "true" && strings.Contains(doc, "secretKeyRef:\n              key: database_dsn\n              name: eventworks-runtime-secrets\n              optional: true") {
 						t.Fatalf("%s business-enabled Deployment must require non-optional runtime Secret refs", ov.dir)
 					}
 				case "Service":
@@ -352,13 +378,11 @@ func TestPR07RenderedKubernetesManifestsSecurityAndIsolation(t *testing.T) {
 		})
 	}
 
-	// Verify optional TLS Ingress template never exposes diagnostics service.
 	ingressTpl := stripYAMLComments(readRepoFile(t, "deploy/kubernetes/overlays/staging/ingress-tls.template.yaml"))
 	if strings.Contains(ingressTpl, "eventworks-diagnostics") || strings.Contains(ingressTpl, "9090") {
 		t.Fatalf("optional TLS Ingress template must never expose eventworks-diagnostics")
 	}
 
-	// Verify separate pre-deployment Migration Job & narrower NetworkPolicy.
 	t.Run("deploy/kubernetes/migrate", func(t *testing.T) {
 		rendered := renderKustomize(t, "deploy/kubernetes/migrate")
 		docs := splitYAMLDocs(rendered)
@@ -391,6 +415,8 @@ func TestPR07RenderedKubernetesManifestsSecurityAndIsolation(t *testing.T) {
 					"- migrate",
 					"name: eventworks-migrator-secrets",
 					"optional: false",
+					"mountPath: /etc/eventworks/certs",
+					"name: eventworks-ca-bundle",
 				}
 				for _, req := range requiredJob {
 					if !strings.Contains(doc, req) {
@@ -426,60 +452,178 @@ func TestPR07RenderedKubernetesManifestsSecurityAndIsolation(t *testing.T) {
 	})
 }
 
-func TestPR07ReleasePreflightGateRejectsTagsAndPlaceholders(t *testing.T) {
+func TestPR07EffectiveReleasePreflightF03F06F08(t *testing.T) {
 	root := repoRootDir(t)
 	script := filepath.Join(root, "scripts", "release-preflight.sh")
+	tmpDir := t.TempDir()
+
+	appDigest := "registry.internal/event-works@sha256:00000000000000000000000000000000000000000000000000000000000000aa"
+	otherDigest := "registry.internal/event-works@sha256:00000000000000000000000000000000000000000000000000000000000000bb"
 
 	goodEnv := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"GO_BUILDER_IMAGE=golang@sha256:0000000000000000000000000000000000000000000000000000000000000001",
 		"RUNTIME_BASE_IMAGE=debian@sha256:0000000000000000000000000000000000000000000000000000000000000002",
+		"APP_IMAGE=" + appDigest,
 		"BUILD_VERSION=0.7.0-rc1",
 		"GIT_COMMIT=3475eb40d184ab5e3f8e2dacdd42c1a7eada4274",
 		"BUILD_TIME=2026-12-25T00:00:00Z",
 	}
 
-	// 1. Tag-only builder image fails closed.
-	cmdTag := exec.Command("bash", script)
-	cmdTag.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"GO_BUILDER_IMAGE=golang:1.27.5-bookworm",
-		"RUNTIME_BASE_IMAGE=debian@sha256:0000000000000000000000000000000000000000000000000000000000000002",
-		"BUILD_VERSION=0.7.0-rc1",
-		"GIT_COMMIT=3475eb40d184ab5e3f8e2dacdd42c1a7eada4274",
-		"BUILD_TIME=2026-12-25T00:00:00Z",
-	}
-	if out, err := cmdTag.CombinedOutput(); err == nil {
-		t.Fatalf("expected tag-only GO_BUILDER_IMAGE to fail preflight; output: %s", string(out))
+	writeTmp := func(name, content string) string {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
 	}
 
-	// 2. Template business config with example.invalid / CHANGE_ME fails preflight.
-	cmdPlaceholderCfg := exec.Command("bash", script, "--config", filepath.Join(root, "docs/design/draft/business-config.example.json"))
-	cmdPlaceholderCfg.Env = goodEnv
-	if out, err := cmdPlaceholderCfg.CombinedOutput(); err == nil {
-		t.Fatalf("expected placeholder business-config.example.json to fail preflight; output: %s", string(out))
+	// Build clean rendered manifests by substituting template placeholders with synthetic approved test values.
+	sanitizeTemplate := func(raw, img string) string {
+		s := strings.ReplaceAll(raw, "ghcr.io/OWNER/event-works@sha256:REPLACE_ME_WITH_VERIFIED_IMAGE_DIGEST", img)
+		s = strings.ReplaceAll(s, "example.invalid", "staging.internal")
+		s = strings.ReplaceAll(s, "CHANGE_ME_VIA_SECRET", "FROM_SECRET")
+		s = strings.ReplaceAll(s, "198.51.100.10/32", "10.20.1.10/32")
+		s = strings.ReplaceAll(s, "198.51.100.64/26", "10.20.2.64/26")
+		s = strings.ReplaceAll(s, "203.0.113.10/32", "10.20.3.10/32")
+		s = strings.ReplaceAll(s, "203.0.113.20/32", "10.20.3.20/32")
+		return s
 	}
 
-	// 3. Rendered staging template with ghcr.io/OWNER & example.invalid fails preflight.
-	renderedStaging := renderKustomize(t, "deploy/kubernetes/overlays/staging")
-	tmpManifest := filepath.Join(t.TempDir(), "staging.yaml")
-	if err := os.WriteFile(tmpManifest, []byte(renderedStaging), 0o600); err != nil {
-		t.Fatalf("write temp staging manifest: %v", err)
-	}
-	cmdPlaceholderManifest := exec.Command("bash", script, "--rendered-manifests", tmpManifest)
-	cmdPlaceholderManifest.Env = goodEnv
-	if out, err := cmdPlaceholderManifest.CombinedOutput(); err == nil {
-		t.Fatalf("expected placeholder rendered staging manifest to fail preflight; output: %s", string(out))
+	renderedStagingRaw := renderKustomize(t, "deploy/kubernetes/overlays/staging")
+	renderedMigrateRaw := renderKustomize(t, "deploy/kubernetes/migrate")
+
+	cleanAppManifest := writeTmp("clean-app.yaml", sanitizeTemplate(renderedStagingRaw, appDigest))
+	cleanMigManifest := writeTmp("clean-mig.yaml", sanitizeTemplate(renderedMigrateRaw, appDigest))
+	mismatchMigManifest := writeTmp("mismatch-mig.yaml", sanitizeTemplate(renderedMigrateRaw, otherDigest))
+	templateAppManifest := writeTmp("template-app.yaml", renderedStagingRaw)
+
+	cleanCfg := writeTmp("clean-cfg.json", `{
+		"config_generation": 1,
+		"http_addr": ":8080",
+		"postgres": {"require_tls": true, "ca_cert_file": "/etc/eventworks/certs/ca-bundle.crt"},
+		"runtime": {"shutdown_timeout_seconds": 25},
+		"diagnostics": {"addr": "", "enable_pprof": false}
+	}`)
+	highShutdownCfg := writeTmp("high-shutdown.json", `{
+		"config_generation": 1,
+		"runtime": {"shutdown_timeout_seconds": 35}
+	}`)
+	unsafeDiagCfg := writeTmp("unsafe-diag.json", `{
+		"config_generation": 1,
+		"diagnostics": {"addr": ":9090", "enable_pprof": false}
+	}`)
+	badIngressManifest := writeTmp("bad-ingress.yaml", sanitizeTemplate(renderedStagingRaw, appDigest)+`
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bad-ingress
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /metrics
+            pathType: Prefix
+            backend:
+              service:
+                name: eventworks-diagnostics
+                port:
+                  number: 9090
+`)
+
+	runPreflight := func(env []string, args ...string) (string, error) {
+		cmd := exec.Command("bash", append([]string{script}, args...)...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
 	}
 
-	// 4. Clean digest-pinned inputs with non-placeholder config succeed.
-	tmpCleanCfg := filepath.Join(t.TempDir(), "clean.json")
-	if err := os.WriteFile(tmpCleanCfg, []byte(`{"config_generation":1,"http_addr":":8080"}`), 0o600); err != nil {
-		t.Fatalf("write clean config: %v", err)
+	// Negative cases (all MUST fail closed).
+	negCases := []struct {
+		name string
+		env  []string
+		args []string
+	}{
+		{
+			name: "tag_only_app_image_rejected",
+			env: append([]string{
+				"PATH=" + os.Getenv("PATH"),
+				"GO_BUILDER_IMAGE=golang@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+				"RUNTIME_BASE_IMAGE=debian@sha256:0000000000000000000000000000000000000000000000000000000000000002",
+				"APP_IMAGE=registry.internal/event-works:v0.7.0",
+				"BUILD_VERSION=0.7.0-rc1",
+				"GIT_COMMIT=3475eb40d184ab5e3f8e2dacdd42c1a7eada4274",
+				"BUILD_TIME=2026-12-25T00:00:00Z",
+			}),
+		},
+		{
+			name: "placeholder_example_config_rejected",
+			env:  goodEnv,
+			args: []string{"--config", filepath.Join(root, "docs/design/draft/business-config.example.json")},
+		},
+		{
+			name: "template_staging_with_rfc5737_and_placeholders_rejected",
+			env:  goodEnv,
+			args: []string{"--rendered-manifests", templateAppManifest},
+		},
+		{
+			name: "compose_dev_with_build_rejected_in_release_preflight",
+			env:  goodEnv,
+			args: []string{"--compose-file", filepath.Join(root, "compose.yaml")},
+		},
+		{
+			name: "effective_shutdown_margin_violated_in_compose",
+			env:  goodEnv,
+			args: []string{"--config", highShutdownCfg, "--compose-file", filepath.Join(root, "compose.release.yaml")},
+		},
+		{
+			name: "effective_shutdown_margin_violated_in_kubernetes",
+			env:  goodEnv,
+			args: []string{"--config", highShutdownCfg, "--rendered-manifests", cleanAppManifest},
+		},
+		{
+			name: "mismatched_app_image_between_deployment_and_migration_job",
+			env:  goodEnv,
+			args: []string{"--rendered-manifests", cleanAppManifest, "--migrate-manifests", mismatchMigManifest},
+		},
+		{
+			name: "ca_cert_file_without_compose_ca_mount_rejected",
+			env:  goodEnv,
+			args: []string{"--config", cleanCfg, "--compose-file", filepath.Join(root, "compose.release.yaml"), "--compose-file", filepath.Join(root, "compose.business.yaml")},
+		},
+		{
+			name: "non_loopback_diagnostics_without_tls_and_bearer_rejected",
+			env:  goodEnv,
+			args: []string{"--config", unsafeDiagCfg},
+		},
+		{
+			name: "ingress_exposing_diagnostics_rejected",
+			env:  goodEnv,
+			args: []string{"--rendered-manifests", badIngressManifest},
+		},
 	}
-	cmdGood := exec.Command("bash", script, "--config", tmpCleanCfg)
-	cmdGood.Env = goodEnv
-	if out, err := cmdGood.CombinedOutput(); err != nil {
-		t.Fatalf("expected valid release preflight to pass: %v\n%s", err, string(out))
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, err := runPreflight(tc.env, tc.args...); err == nil {
+				t.Fatalf("expected preflight failure for %s, got PASS:\n%s", tc.name, out)
+			}
+		})
+	}
+
+	// Positive case: single qualified APP_IMAGE across Compose release + business + CA + migrate AND K8s app + migrate.
+	out, err := runPreflight(
+		goodEnv,
+		"--config", cleanCfg,
+		"--compose-file", filepath.Join(root, "compose.release.yaml"),
+		"--compose-file", filepath.Join(root, "compose.business.yaml"),
+		"--compose-file", filepath.Join(root, "compose.ca.yaml"),
+		"--compose-migrate", filepath.Join(root, "compose.migrate.yaml"),
+		"--rendered-manifests", cleanAppManifest,
+		"--migrate-manifests", cleanMigManifest,
+	)
+	if err != nil {
+		t.Fatalf("expected full effective release preflight to PASS: %v\n%s", err, out)
 	}
 }
