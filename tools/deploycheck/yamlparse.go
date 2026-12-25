@@ -6,15 +6,38 @@ import (
 	"strings"
 )
 
-// parseYAMLDocuments parses a multi-document Kubernetes/Kustomize YAML stream
-// into structured map[string]any documents using pure Go stdlib.
-// Supports block mappings, block sequences, block literal scalars (|), quoted
-// strings, booleans, integers, empty []/{} collections, and # comments.
+// Supported rendered-artifact YAML input contract (F06-C):
+//
+// parseYAMLDocuments parses the bounded subset of YAML emitted by `kubectl kustomize`
+// for EventWorks Kubernetes manifests using pure Go stdlib (NOT a general-purpose
+// YAML 1.2 parser).
+//
+// Supported constructs:
+//   - Multi-document streams separated by `---` (and optional `...` end marker)
+//   - Space-indented block mappings (`key: value`, `key:\n  ...`)
+//   - Space-indented block sequences (`- item`, `- key: val`)
+//   - Literal block scalars (`|` and `|-`) for embedded ConfigMap JSON/schema files
+//   - Single- and double-quoted strings, plain strings, base-10 integers, booleans
+//     (`true`/`false`), `null`/`~`, empty `[]`/`{}`, and flat scalar flow sequences (`[a, b]`)
+//   - `#` comments
+//
+// Explicitly rejected constructs (fail closed rather than silently misinterpreting):
+//   - Duplicate mapping keys (at any nesting depth, including sequence mapping items)
+//   - Leading tab indentation
+//   - YAML anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
+//   - Explicit YAML tags (`!tag`, `!!type`)
+//   - Folded/other block scalar chomping forms (`>`, `>-`, `>+`, `|+`)
+//   - Non-empty flow mappings (`{k: v}`) or nested flow collections (`[[...]]`, `[{...}]`)
+//   - Unclosed single- or double-quoted scalars
+//   - Non-mapping root documents
 func parseYAMLDocuments(raw string) ([]map[string]any, error) {
 	chunks := splitYAMLDocumentChunks(raw)
 	var docs []map[string]any
 	for idx, chunk := range chunks {
-		lines := tokenizeYAMLLines(chunk)
+		lines, err := tokenizeYAMLLines(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("yaml doc[%d]: %w", idx, err)
+		}
 		if len(lines) == 0 {
 			continue
 		}
@@ -45,7 +68,8 @@ func splitYAMLDocumentChunks(raw string) []string {
 	var chunks []string
 	var cur []string
 	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		if strings.TrimSpace(line) == "---" {
+		tr := strings.TrimSpace(line)
+		if tr == "---" || tr == "..." {
 			if len(cur) > 0 {
 				chunks = append(chunks, strings.Join(cur, "\n"))
 				cur = nil
@@ -60,7 +84,7 @@ func splitYAMLDocumentChunks(raw string) []string {
 	return chunks
 }
 
-func tokenizeYAMLLines(chunk string) []yamlLine {
+func tokenizeYAMLLines(chunk string) ([]yamlLine, error) {
 	rawLines := strings.Split(chunk, "\n")
 	var out []yamlLine
 	for i := 0; i < len(rawLines); i++ {
@@ -69,49 +93,75 @@ func tokenizeYAMLLines(chunk string) []yamlLine {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
+		// Reject leading tab indentation (forbidden in YAML).
+		for p := 0; p < len(raw); p++ {
+			if raw[p] == ' ' {
+				continue
+			}
+			if raw[p] == '\t' {
+				return nil, fmt.Errorf("line %d: tab indentation is unsupported in rendered YAML", i+1)
+			}
+			break
+		}
 		indent := countLeadingSpaces(raw)
 		cleaned := stripInlineYAMLComment(strings.TrimLeft(raw, " "))
+		cleaned = strings.TrimRight(cleaned, " \t")
 		if strings.TrimSpace(cleaned) == "" {
 			continue
 		}
+		if strings.HasPrefix(cleaned, "%") {
+			return nil, fmt.Errorf("line %d: YAML directives (%q) are unsupported", i+1, cleaned)
+		}
+
+		// Detect block scalar markers (support `|` and `|-`; reject unsupported `>`, `>+`, `>-`, `|+`).
+		if key, valPart, isKV := splitYAMLKV(cleaned); isKV {
+			if valPart == "|" || valPart == "|-" {
+				blockIndent := -1
+				var blockLines []string
+				j := i + 1
+				for ; j < len(rawLines); j++ {
+					bl := rawLines[j]
+					if strings.TrimSpace(bl) == "" {
+						blockLines = append(blockLines, "")
+						continue
+					}
+					bi := countLeadingSpaces(bl)
+					if bi <= indent {
+						break
+					}
+					if blockIndent == -1 {
+						blockIndent = bi
+					}
+					if len(bl) >= blockIndent {
+						blockLines = append(blockLines, bl[blockIndent:])
+					} else {
+						blockLines = append(blockLines, strings.TrimLeft(bl, " "))
+					}
+				}
+				content := strings.TrimRight(strings.Join(blockLines, "\n"), "\n")
+				out = append(out, yamlLine{
+					indent: indent,
+					text:   strconv.Quote(key) + ": " + strconv.Quote(content),
+					raw:    raw,
+					lineNo: i + 1,
+				})
+				i = j - 1
+				continue
+			}
+			if valPart == ">" || valPart == ">-" || valPart == ">+" || valPart == "|+" ||
+				strings.HasPrefix(valPart, "|") || strings.HasPrefix(valPart, ">") {
+				return nil, fmt.Errorf("line %d: unsupported block scalar indicator %q (only `|` and `|-` are supported)", i+1, valPart)
+			}
+		}
+
 		out = append(out, yamlLine{
 			indent: indent,
-			text:   strings.TrimRight(cleaned, " "),
+			text:   cleaned,
 			raw:    raw,
 			lineNo: i + 1,
 		})
-		// Preserve literal block scalar lines verbatim inside a synthetic raw payload
-		// by keeping the remaining rawLines accessible via parseBlockScalar if needed.
-		if strings.HasSuffix(strings.TrimSpace(cleaned), ": |") || strings.HasSuffix(strings.TrimSpace(cleaned), ": |-") {
-			blockIndent := -1
-			var blockLines []string
-			j := i + 1
-			for ; j < len(rawLines); j++ {
-				bl := rawLines[j]
-				if strings.TrimSpace(bl) == "" {
-					blockLines = append(blockLines, "")
-					continue
-				}
-				bi := countLeadingSpaces(bl)
-				if bi <= indent {
-					break
-				}
-				if blockIndent == -1 {
-					blockIndent = bi
-				}
-				if len(bl) >= blockIndent {
-					blockLines = append(blockLines, bl[blockIndent:])
-				} else {
-					blockLines = append(blockLines, strings.TrimLeft(bl, " "))
-				}
-			}
-			// Replace marker with an encoded scalar value so parseYAMLNode consumes it cleanly.
-			keyPart, _, _ := strings.Cut(out[len(out)-1].text, ":")
-			out[len(out)-1].text = keyPart + ": " + strconv.Quote(strings.TrimRight(strings.Join(blockLines, "\n"), "\n"))
-			i = j - 1
-		}
 	}
-	return out
+	return out, nil
 }
 
 func countLeadingSpaces(s string) int {
@@ -190,11 +240,18 @@ func parseYAMLSeq(lines []yamlLine, idx, seqIndent int) ([]any, int, error) {
 		}
 		// Inline mapping item starting on same line as "- key: val"
 		if key, valPart, isKV := splitYAMLKV(rest); isKV {
+			if err := validateYAMLKey(key, l.lineNo); err != nil {
+				return nil, idx, err
+			}
 			itemIndent := seqIndent + 2
 			m := make(map[string]any)
 			idx++
 			if valPart != "" {
-				m[key] = parseYAMLScalar(valPart)
+				sv, err := parseYAMLScalar(valPart, l.lineNo)
+				if err != nil {
+					return nil, idx, err
+				}
+				m[key] = sv
 			} else if idx < len(lines) && lines[idx].indent > itemIndent {
 				sub, nextIdx, err := parseYAMLNode(lines, idx, lines[idx].indent)
 				if err != nil {
@@ -212,13 +269,16 @@ func parseYAMLSeq(lines []yamlLine, idx, seqIndent int) ([]any, int, error) {
 			} else {
 				m[key] = nil
 			}
-			// Consume sibling map keys indented at itemIndent.
+			// Consume sibling map keys indented at itemIndent, rejecting duplicates!
 			if idx < len(lines) && lines[idx].indent == itemIndent && !strings.HasPrefix(lines[idx].text, "- ") && lines[idx].text != "-" {
 				more, nextIdx, err := parseYAMLMap(lines, idx, itemIndent)
 				if err != nil {
 					return nil, idx, err
 				}
 				for k, v := range more {
+					if _, dup := m[k]; dup {
+						return nil, idx, fmt.Errorf("line %d: duplicate mapping key %q in sequence item", l.lineNo, k)
+					}
 					m[k] = v
 				}
 				idx = nextIdx
@@ -226,7 +286,11 @@ func parseYAMLSeq(lines []yamlLine, idx, seqIndent int) ([]any, int, error) {
 			out = append(out, m)
 			continue
 		}
-		out = append(out, parseYAMLScalar(rest))
+		sv, err := parseYAMLScalar(rest, l.lineNo)
+		if err != nil {
+			return nil, idx, err
+		}
+		out = append(out, sv)
 		idx++
 	}
 	return out, idx, nil
@@ -249,9 +313,19 @@ func parseYAMLMap(lines []yamlLine, idx, mapIndent int) (map[string]any, int, er
 		if !ok {
 			return nil, idx, fmt.Errorf("line %d: expected key: value, got %q", l.lineNo, l.text)
 		}
+		if err := validateYAMLKey(key, l.lineNo); err != nil {
+			return nil, idx, err
+		}
+		if _, dup := out[key]; dup {
+			return nil, idx, fmt.Errorf("line %d: duplicate mapping key %q", l.lineNo, key)
+		}
 		idx++
 		if valPart != "" {
-			out[key] = parseYAMLScalar(valPart)
+			sv, err := parseYAMLScalar(valPart, l.lineNo)
+			if err != nil {
+				return nil, idx, err
+			}
+			out[key] = sv
 			continue
 		}
 		if idx < len(lines) && lines[idx].indent > mapIndent {
@@ -278,6 +352,19 @@ func parseYAMLMap(lines []yamlLine, idx, mapIndent int) (map[string]any, int, er
 	return out, idx, nil
 }
 
+func validateYAMLKey(key string, lineNo int) error {
+	if key == "<<" {
+		return fmt.Errorf("line %d: YAML merge key '<<' is unsupported", lineNo)
+	}
+	if strings.HasPrefix(key, "&") || strings.HasPrefix(key, "*") || strings.HasPrefix(key, "!") {
+		return fmt.Errorf("line %d: unsupported YAML anchor/alias/tag key %q", lineNo, key)
+	}
+	if strings.HasPrefix(key, "{") || strings.HasPrefix(key, "[") || strings.HasPrefix(key, "?") {
+		return fmt.Errorf("line %d: unsupported complex YAML key %q", lineNo, key)
+	}
+	return nil
+}
+
 func splitYAMLKV(s string) (string, string, bool) {
 	inSingle := false
 	inDouble := false
@@ -302,9 +389,19 @@ func splitYAMLKV(s string) (string, string, bool) {
 		}
 		if c == ':' && !inSingle && !inDouble {
 			if i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t' {
-				k := strings.TrimSpace(s[:i])
-				if len(k) >= 2 && ((k[0] == '"' && k[len(k)-1] == '"') || (k[0] == '\'' && k[len(k)-1] == '\'')) {
-					k = k[1 : len(k)-1]
+				rawK := strings.TrimSpace(s[:i])
+				if rawK == "" {
+					return "", "", false
+				}
+				k := rawK
+				if len(rawK) >= 2 && rawK[0] == '"' && rawK[len(rawK)-1] == '"' {
+					if unq, err := strconv.Unquote(rawK); err == nil {
+						k = unq
+					} else {
+						return "", "", false
+					}
+				} else if len(rawK) >= 2 && rawK[0] == '\'' && rawK[len(rawK)-1] == '\'' {
+					k = strings.ReplaceAll(rawK[1:len(rawK)-1], "''", "'")
 				}
 				v := strings.TrimSpace(s[i+1:])
 				return k, v, k != ""
@@ -314,46 +411,71 @@ func splitYAMLKV(s string) (string, string, bool) {
 	return "", "", false
 }
 
-func parseYAMLScalar(raw string) any {
+func parseYAMLScalar(raw string, lineNo int) (any, error) {
 	s := strings.TrimSpace(raw)
 	if s == "[]" {
-		return []any{}
+		return []any{}, nil
 	}
 	if s == "{}" {
-		return map[string]any{}
+		return map[string]any{}, nil
 	}
 	if s == "null" || s == "~" {
-		return nil
+		return nil, nil
 	}
 	if s == "true" {
-		return true
+		return true, nil
 	}
 	if s == "false" {
-		return false
+		return false, nil
 	}
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		if unq, err := strconv.Unquote(s); err == nil {
-			return unq
+	// Quoted strings (must be cleanly closed).
+	if strings.HasPrefix(s, "\"") {
+		if len(s) < 2 || !strings.HasSuffix(s, "\"") {
+			return nil, fmt.Errorf("line %d: unclosed double-quoted scalar", lineNo)
 		}
-		return s[1 : len(s)-1]
+		unq, err := strconv.Unquote(s)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: invalid double-quoted scalar: %w", lineNo, err)
+		}
+		return unq, nil
 	}
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
-		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
+	if strings.HasPrefix(s, "'") {
+		if len(s) < 2 || !strings.HasSuffix(s, "'") {
+			return nil, fmt.Errorf("line %d: unclosed single-quoted scalar", lineNo)
+		}
+		return strings.ReplaceAll(s[1:len(s)-1], "''", "'"), nil
 	}
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+	// Reject unsupported YAML anchors, aliases, tags, and non-empty flow mappings.
+	if strings.HasPrefix(s, "&") || strings.HasPrefix(s, "*") || strings.HasPrefix(s, "!") {
+		return nil, fmt.Errorf("line %d: unsupported YAML anchor/alias/tag syntax %q", lineNo, s)
+	}
+	if strings.HasPrefix(s, "{") {
+		return nil, fmt.Errorf("line %d: unsupported non-empty YAML flow mapping %q", lineNo, s)
+	}
+	if strings.HasPrefix(s, "[") {
+		if !strings.HasSuffix(s, "]") {
+			return nil, fmt.Errorf("line %d: unclosed YAML flow sequence %q", lineNo, s)
+		}
 		inner := strings.TrimSpace(s[1 : len(s)-1])
 		if inner == "" {
-			return []any{}
+			return []any{}, nil
+		}
+		if strings.ContainsAny(inner, "[]{}") {
+			return nil, fmt.Errorf("line %d: unsupported nested YAML flow collection %q", lineNo, s)
 		}
 		parts := strings.Split(inner, ",")
 		out := make([]any, 0, len(parts))
 		for _, p := range parts {
-			out = append(out, parseYAMLScalar(p))
+			sv, err := parseYAMLScalar(p, lineNo)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, sv)
 		}
-		return out
+		return out, nil
 	}
 	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return iv
+		return iv, nil
 	}
-	return s
+	return s, nil
 }

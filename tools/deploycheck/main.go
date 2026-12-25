@@ -1,15 +1,23 @@
 // Command deploycheck implements the structural EW-PR07 effective release
-// preflight and offline conformance validator (Decisions X & Y; F03-A, F06-A, F06-B).
+// preflight and offline conformance validator (Decisions X & Y; F03-A, F06-A, F06-B, F06-C).
 //
-// Strict mode separation (F06-B):
-//   - Default mode (effective release preflight): NEVER injects synthetic env
-//     values; fails closed when mandatory deployment env vars or files are
-//     missing; NEVER prints raw resolved Compose YAML/JSON or secrets on failure.
+// Strict mode & artifact binding semantics (F06-B & F06-C):
+//   - Default mode (effective release preflight): requires at least one explicitly
+//     selected deployment artifact (Compose or Kubernetes); NEVER injects synthetic
+//     env values; binds validation to the actual Compose-mounted configuration file
+//     and actual Kubernetes ConfigMap referenced by the Deployment (verifying
+//     digest consistency when --config is also supplied); NEVER prints raw resolved
+//     Compose YAML/JSON or secrets on failure.
 //   - --offline-conformance: permits synthetic non-secret interpolation values
 //     exclusively for offline repository conformance tests (never live qualification).
+//   - Local preflight validates manifest Secret references (non-optional secretKeyRef
+//     and Secret volumes) and local Compose bind sources, NOT live Kubernetes cluster
+//     Secret existence or live cluster admission.
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -33,6 +41,25 @@ var (
 	rfc5737RE     = regexp.MustCompile(`(192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)`)
 )
 
+// Explicit allowed Kubernetes (apiVersion, kind) topology for EventWorks (F06-C).
+var allowedK8sAppResources = map[string]bool{
+	"v1/Namespace":                       true,
+	"v1/ServiceAccount":                  true,
+	"v1/ConfigMap":                       true,
+	"v1/Service":                         true,
+	"apps/v1/Deployment":                 true,
+	"networking.k8s.io/v1/NetworkPolicy": true,
+	"networking.k8s.io/v1/Ingress":       true,
+}
+
+var allowedK8sMigrateResources = map[string]bool{
+	"v1/Namespace":                       true,
+	"v1/ServiceAccount":                  true,
+	"v1/ConfigMap":                       true,
+	"batch/v1/Job":                       true,
+	"networking.k8s.io/v1/NetworkPolicy": true,
+}
+
 type stringList []string
 
 func (s *stringList) String() string { return strings.Join(*s, ",") }
@@ -53,9 +80,10 @@ type Options struct {
 }
 
 type effectiveConfigSummary struct {
+	CanonicalDigest    string
 	ShutdownTimeoutSec int
 	NeedsCertMount     bool
-	CertDirs           []string
+	CertFiles          []string
 	DiagAddr           string
 	DiagPort           int
 	DiagLoopback       bool
@@ -71,6 +99,8 @@ type composeDoc struct {
 type composeService struct {
 	Image           string             `json:"image"`
 	Build           json.RawMessage    `json:"build"`
+	Command         any                `json:"command"`
+	Restart         string             `json:"restart"`
 	User            string             `json:"user"`
 	ReadOnly        bool               `json:"read_only"`
 	Privileged      bool               `json:"privileged"`
@@ -80,6 +110,7 @@ type composeService struct {
 	StopGracePeriod any                `json:"stop_grace_period"`
 	Environment     map[string]*string `json:"environment"`
 	Volumes         []composeVolume    `json:"volumes"`
+	Secrets         []any              `json:"secrets"`
 }
 
 type composeVolume struct {
@@ -89,7 +120,7 @@ type composeVolume struct {
 	ReadOnly bool   `json:"read_only"`
 }
 
-// Validate executes full structural release preflight or explicit offline conformance.
+// Validate executes full structural effective release preflight or explicit offline conformance.
 func Validate(opts Options) (string, error) {
 	lookup := func(k string) string {
 		if opts.Env != nil {
@@ -129,9 +160,18 @@ func Validate(opts Options) (string, error) {
 		return "", fmt.Errorf("BUILD_TIME must be RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ)")
 	}
 
-	// 2. Parse effective business config when --config is supplied.
-	cfgSummary := effectiveConfigSummary{ShutdownTimeoutSec: 25}
-	hasExplicitConfig := false
+	// 2. Prevent empty effective preflight PASS without any selected deployment artifact (F06-C).
+	hasDeploymentArtifacts := len(opts.ComposeFiles) > 0 ||
+		len(opts.ComposeMigrateFiles) > 0 ||
+		opts.RenderedManifests != "" ||
+		opts.MigrateManifests != ""
+
+	if !opts.OfflineConformance && !hasDeploymentArtifacts {
+		return "", errors.New("effective release preflight requires at least one deployment artifact (--compose-file, --compose-migrate, --rendered-manifests, or --migrate-manifests); image metadata alone is insufficient")
+	}
+
+	// 3. Parse optional external --config (used to cross-check actual mounted/ConfigMap config!).
+	var explicitCfg *effectiveConfigSummary
 	if opts.ConfigFile != "" {
 		rawCfg, err := os.ReadFile(opts.ConfigFile)
 		if err != nil {
@@ -141,54 +181,55 @@ func Validate(opts Options) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("business config: %w", err)
 		}
-		cfgSummary = parsed
-		hasExplicitConfig = true
+		explicitCfg = &parsed
 	}
 
-	// 3. Parse rendered Kubernetes manifests structurally first so embedded ConfigMap
-	//    config.json can also supply effective shutdown/diagnostics/CA settings if --config omitted.
-	var appDocs []map[string]any
+	var validatedScopes []string
+	var configDigests []string
+
+	// 4. Validate effective Compose stacks structurally via `docker compose config --format json`.
+	if len(opts.ComposeFiles) > 0 {
+		cfgDigest, err := validateComposeStack(opts, lookup, "eventworks", opts.ComposeFiles, appImg, explicitCfg)
+		if err != nil {
+			return "", err
+		}
+		validatedScopes = append(validatedScopes, "compose_runtime")
+		if cfgDigest != "" {
+			configDigests = append(configDigests, "compose_runtime="+cfgDigest)
+		}
+	}
+	if len(opts.ComposeMigrateFiles) > 0 {
+		if _, err := validateComposeStack(opts, lookup, "eventworks-migrate", opts.ComposeMigrateFiles, appImg, nil); err != nil {
+			return "", err
+		}
+		validatedScopes = append(validatedScopes, "compose_migrate")
+	}
+
+	// 5. Validate rendered Kubernetes application manifests structurally (F06-B & F06-C).
+	//    NEVER bypass validation on an empty manifest file!
 	if opts.RenderedManifests != "" {
 		raw, err := os.ReadFile(opts.RenderedManifests)
 		if err != nil {
 			return "", fmt.Errorf("read rendered manifests: %w", err)
 		}
-		docs, err := parseYAMLDocuments(string(raw))
+		appDocs, err := parseYAMLDocuments(string(raw))
 		if err != nil {
 			return "", fmt.Errorf("parse rendered manifests YAML: %w", err)
 		}
-		appDocs = docs
-		if !hasExplicitConfig {
-			if emb, found, err := extractEmbeddedConfigMapJSON(docs); err != nil {
-				return "", fmt.Errorf("embedded ConfigMap config.json: %w", err)
-			} else if found {
-				cfgSummary = emb
-			}
+		if len(appDocs) == 0 {
+			return "", errors.New("rendered application manifests file is empty (0 YAML documents)")
 		}
-	}
-
-	minGraceSec := cfgSummary.ShutdownTimeoutSec + 10
-
-	// 4. Validate effective Compose stacks structurally via `docker compose config --format json`.
-	if len(opts.ComposeFiles) > 0 {
-		if err := validateComposeStack(opts, lookup, "eventworks", opts.ComposeFiles, appImg, cfgSummary, minGraceSec); err != nil {
+		k8sDigest, err := validateK8sAppManifests(appDocs, appImg, explicitCfg)
+		if err != nil {
 			return "", err
 		}
-	}
-	if len(opts.ComposeMigrateFiles) > 0 {
-		if err := validateComposeStack(opts, lookup, "eventworks-migrate", opts.ComposeMigrateFiles, appImg, cfgSummary, minGraceSec); err != nil {
-			return "", err
+		validatedScopes = append(validatedScopes, "k8s_app")
+		if k8sDigest != "" {
+			configDigests = append(configDigests, "k8s_app="+k8sDigest)
 		}
 	}
 
-	// 5. Validate rendered Kubernetes application manifests structurally (F06-B).
-	if len(appDocs) > 0 {
-		if err := validateK8sAppManifests(appDocs, appImg, cfgSummary, minGraceSec); err != nil {
-			return "", err
-		}
-	}
-
-	// 6. Validate rendered Kubernetes Migration Job manifests structurally (F06-B).
+	// 6. Validate rendered Kubernetes Migration Job manifests structurally (F06-B & F06-C).
 	if opts.MigrateManifests != "" {
 		raw, err := os.ReadFile(opts.MigrateManifests)
 		if err != nil {
@@ -198,8 +239,22 @@ func Validate(opts Options) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("parse migrate manifests YAML: %w", err)
 		}
+		if len(migDocs) == 0 {
+			return "", errors.New("rendered migration manifests file is empty (0 YAML documents)")
+		}
 		if err := validateK8sMigrateManifests(migDocs, appImg); err != nil {
 			return "", err
+		}
+		validatedScopes = append(validatedScopes, "k8s_migrate")
+	}
+
+	if len(validatedScopes) == 0 {
+		// Reachable only in explicit --offline-conformance mode with no deployment artifacts.
+		if explicitCfg != nil {
+			validatedScopes = append(validatedScopes, "config_only")
+			configDigests = append(configDigests, "config="+explicitCfg.CanonicalDigest)
+		} else {
+			validatedScopes = append(validatedScopes, "image_metadata_only")
 		}
 	}
 
@@ -207,8 +262,12 @@ func Validate(opts Options) (string, error) {
 	if opts.OfflineConformance {
 		modeLabel = "OFFLINE_CONFORMANCE_ONLY"
 	}
-	return fmt.Sprintf("PREFLIGHT PASS [%s]: authoritative APP_IMAGE (%s) verified structurally (shutdown=%ds, min_grace=%ds)",
-		modeLabel, appImg, cfgSummary.ShutdownTimeoutSec, minGraceSec), nil
+	digestNote := "none"
+	if len(configDigests) > 0 {
+		digestNote = strings.Join(configDigests, ",")
+	}
+	return fmt.Sprintf("PREFLIGHT PASS [%s]: scope=[%s] app_image=%s config_digests=[%s] (note: live Kubernetes Secret objects and cluster admission require live deployment verification)",
+		modeLabel, strings.Join(validatedScopes, ","), appImg, digestNote), nil
 }
 
 func inspectBusinessConfigJSON(raw []byte) (effectiveConfigSummary, error) {
@@ -219,7 +278,19 @@ func inspectBusinessConfigJSON(raw []byte) (effectiveConfigSummary, error) {
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return effectiveConfigSummary{}, fmt.Errorf("invalid JSON: %w", err)
 	}
-	res := effectiveConfigSummary{ShutdownTimeoutSec: 25}
+	if root == nil {
+		return effectiveConfigSummary{}, errors.New("business config JSON must be an object")
+	}
+	canonicalBytes, err := json.Marshal(root)
+	if err != nil {
+		return effectiveConfigSummary{}, fmt.Errorf("canonicalize config JSON: %w", err)
+	}
+	sum := sha256.Sum256(canonicalBytes)
+
+	res := effectiveConfigSummary{
+		CanonicalDigest:    "sha256:" + hex.EncodeToString(sum[:]),
+		ShutdownTimeoutSec: 25,
+	}
 
 	checkTLSObj := func(section string) error {
 		obj, ok := root[section].(map[string]any)
@@ -242,9 +313,9 @@ func inspectBusinessConfigJSON(raw []byte) (effectiveConfigSummary, error) {
 					return fmt.Errorf("%s.%s contains parent traversal", section, k)
 				}
 				res.NeedsCertMount = true
-				dir := filepath.Dir(s)
-				if !slices.Contains(res.CertDirs, dir) {
-					res.CertDirs = append(res.CertDirs, dir)
+				cleanFile := filepath.Clean(strings.TrimSpace(s))
+				if !slices.Contains(res.CertFiles, cleanFile) {
+					res.CertFiles = append(res.CertFiles, cleanFile)
 				}
 			}
 		}
@@ -310,52 +381,30 @@ func inspectBusinessConfigJSON(raw []byte) (effectiveConfigSummary, error) {
 	return res, nil
 }
 
-func extractEmbeddedConfigMapJSON(docs []map[string]any) (effectiveConfigSummary, bool, error) {
-	for _, doc := range docs {
-		if strField(doc, "kind") != "ConfigMap" {
-			continue
-		}
-		meta := mapField(doc, "metadata")
-		if strField(meta, "name") != "eventworks-config" {
-			continue
-		}
-		data := mapField(doc, "data")
-		cfgStr := strField(data, "config.json")
-		if cfgStr == "" {
-			return effectiveConfigSummary{}, false, errors.New("ConfigMap eventworks-config missing data.config.json")
-		}
-		parsed, err := inspectBusinessConfigJSON([]byte(cfgStr))
-		return parsed, true, err
-	}
-	return effectiveConfigSummary{}, false, nil
-}
-
 func validateComposeStack(
 	opts Options,
 	lookup func(string) string,
 	expectedService string,
 	files []string,
 	appImg string,
-	cfgSummary effectiveConfigSummary,
-	minGraceSec int,
-) error {
+	explicitCfg *effectiveConfigSummary,
+) (string, error) {
 	var args []string
 	args = append(args, "compose")
 	for _, cf := range files {
 		raw, err := os.ReadFile(cf)
 		if err != nil {
-			return fmt.Errorf("read compose file %s: %w", cf, err)
+			return "", fmt.Errorf("read compose file %s: %w", cf, err)
 		}
-		// Reject raw build: directive in ANY release Compose file (including mixed build+image).
 		if hasRawComposeBuild(string(raw)) {
-			return fmt.Errorf("release compose file %s contains 'build:'; release must consume single APP_IMAGE without implicit rebuild", filepath.Base(cf))
+			return "", fmt.Errorf("release compose file %s contains 'build:'; release must consume single APP_IMAGE without implicit rebuild", filepath.Base(cf))
 		}
 		args = append(args, "-f", cf)
 	}
 	args = append(args, "config", "--format", "json")
 
 	if _, err := exec.LookPath("docker"); err != nil {
-		return errors.New("docker compose CLI is required to resolve effective release Compose configuration")
+		return "", errors.New("docker compose CLI is required to resolve effective release Compose configuration")
 	}
 
 	cmdEnv := buildComposeEnv(opts, lookup, appImg)
@@ -363,102 +412,289 @@ func validateComposeStack(
 	cmd.Env = cmdEnv
 	out, err := cmd.Output()
 	if err != nil {
-		// F06-B: NEVER echo raw resolved Compose output or raw stderr containing secret env values!
-		return fmt.Errorf("docker compose config failed for %s stack (missing required effective env vars or invalid compose syntax; run in effective mode with all required env variables set)", expectedService)
+		// F06-B: NEVER echo raw resolved Compose output or stderr containing secret env values!
+		return "", fmt.Errorf("docker compose config failed for %s stack (missing required effective env vars or invalid compose syntax; run in effective mode with all required env variables set)", expectedService)
 	}
 
 	var doc composeDoc
 	if err := json.Unmarshal(out, &doc); err != nil {
-		return fmt.Errorf("parse resolved %s compose JSON: %w", expectedService, err)
+		return "", fmt.Errorf("parse resolved %s compose JSON: %w", expectedService, err)
 	}
 
 	if len(doc.Services) != 1 {
-		return fmt.Errorf("resolved %s compose stack must declare exactly 1 service (found %d)", expectedService, len(doc.Services))
+		return "", fmt.Errorf("resolved %s compose stack must declare exactly 1 service (found %d)", expectedService, len(doc.Services))
 	}
 	svc, ok := doc.Services[expectedService]
 	if !ok {
-		return fmt.Errorf("resolved compose stack missing expected service %q", expectedService)
+		return "", fmt.Errorf("resolved compose stack missing expected service %q", expectedService)
 	}
 	if len(svc.Build) > 0 && string(svc.Build) != "null" {
-		return fmt.Errorf("resolved %s compose service contains forbidden 'build' configuration", expectedService)
+		return "", fmt.Errorf("resolved %s compose service contains forbidden 'build' configuration", expectedService)
 	}
 	if svc.Image != appImg {
-		return fmt.Errorf("resolved %s compose image does not match authoritative APP_IMAGE", expectedService)
+		return "", fmt.Errorf("resolved %s compose image does not match authoritative APP_IMAGE", expectedService)
 	}
 	if svc.User != "65532:65532" {
-		return fmt.Errorf("resolved %s compose user must be 65532:65532 (got %q)", expectedService, svc.User)
+		return "", fmt.Errorf("resolved %s compose user must be 65532:65532 (got %q)", expectedService, svc.User)
 	}
 	if !svc.ReadOnly {
-		return fmt.Errorf("resolved %s compose service must set read_only=true", expectedService)
+		return "", fmt.Errorf("resolved %s compose service must set read_only=true", expectedService)
 	}
 	if svc.Privileged || strings.EqualFold(svc.NetworkMode, "host") {
-		return fmt.Errorf("resolved %s compose service contains forbidden privileged or host networking", expectedService)
+		return "", fmt.Errorf("resolved %s compose service contains forbidden privileged or host networking", expectedService)
 	}
 	if !slices.Contains(svc.CapDrop, "ALL") {
-		return fmt.Errorf("resolved %s compose service must drop ALL capabilities", expectedService)
+		return "", fmt.Errorf("resolved %s compose service must drop ALL capabilities", expectedService)
 	}
 	if !slices.Contains(svc.SecurityOpt, "no-new-privileges:true") {
-		return fmt.Errorf("resolved %s compose service must enable no-new-privileges:true", expectedService)
+		return "", fmt.Errorf("resolved %s compose service must enable no-new-privileges:true", expectedService)
 	}
 
-	graceSec, err := parseComposeGraceSeconds(svc.StopGracePeriod)
+	// Validate expected command/args and restart topology (F06-C).
+	cmdTokens, err := parseComposeCommand(svc.Command)
 	if err != nil {
-		return fmt.Errorf("resolved %s compose stop_grace_period invalid: %w", expectedService, err)
-	}
-	if graceSec < minGraceSec {
-		return fmt.Errorf("resolved %s compose stop_grace_period (%ds) < required %ds (shutdown_timeout_seconds=%ds + 10s)",
-			expectedService, graceSec, minGraceSec, cfgSummary.ShutdownTimeoutSec)
+		return "", fmt.Errorf("resolved %s compose command invalid: %w", expectedService, err)
 	}
 
-	// Verify required read-only mounts and credential isolation structurally on the resolved service model.
-	hasReadOnlyMount := func(targetPrefix string) bool {
+	findReadOnlyMount := func(containerPath string) (composeVolume, bool) {
+		cleanTarget := filepath.Clean(containerPath)
 		for _, v := range svc.Volumes {
-			if (v.Target == targetPrefix || strings.HasPrefix(v.Target, targetPrefix+"/")) && v.ReadOnly {
-				return true
+			vt := filepath.Clean(v.Target)
+			if (vt == cleanTarget || strings.HasPrefix(cleanTarget, vt+"/")) && v.ReadOnly {
+				return v, true
 			}
 		}
-		return false
+		return composeVolume{}, false
+	}
+
+	resolveHostPathForMount := func(v composeVolume, containerPath string) string {
+		vt := filepath.Clean(v.Target)
+		ct := filepath.Clean(containerPath)
+		if vt == ct {
+			return v.Source
+		}
+		rel := strings.TrimPrefix(ct, vt+"/")
+		return filepath.Join(v.Source, rel)
 	}
 
 	if expectedService == "eventworks" {
-		if envPtr, ok := svc.Environment["EVENTWORKS_BUSINESS_ENABLED"]; ok && envPtr != nil && strings.EqualFold(*envPtr, "true") {
-			if !hasReadOnlyMount("/etc/eventworks/config.json") {
-				return errors.New("resolved business compose service missing read-only /etc/eventworks/config.json mount")
-			}
-			if !hasReadOnlyMount("/etc/eventworks/schemas") {
-				return errors.New("resolved business compose service missing read-only /etc/eventworks/schemas mount")
-			}
-		}
-		if cfgSummary.NeedsCertMount {
-			for _, dir := range cfgSummary.CertDirs {
-				if !hasReadOnlyMount(dir) {
-					return fmt.Errorf("config references TLS/CA file under %s but resolved compose service has no read-only mount covering it", dir)
-				}
-			}
-		}
-		if cfgSummary.DiagBearerTokenEnv != "" {
-			if v, ok := svc.Environment[cfgSummary.DiagBearerTokenEnv]; !ok || v == nil || strings.TrimSpace(*v) == "" {
-				return fmt.Errorf("diagnostics requires %s in resolved compose service environment", cfgSummary.DiagBearerTokenEnv)
-			}
+		if err := validateRuntimeCommandTokens(cmdTokens); err != nil {
+			return "", fmt.Errorf("resolved eventworks compose command: %w", err)
 		}
 		for k := range svc.Environment {
 			if k == "EVENTWORKS_MIGRATOR_DSN" {
-				return errors.New("resolved runtime compose service must not receive EVENTWORKS_MIGRATOR_DSN")
+				return "", errors.New("resolved runtime compose service must not receive EVENTWORKS_MIGRATOR_DSN")
 			}
 		}
-	} else if expectedService == "eventworks-migrate" {
+		if err := checkComposeSecretsIsolation(svc.Secrets, false); err != nil {
+			return "", err
+		}
+
+		// Determine effective runtime configuration bound to this Compose stack (F06-C).
+		effCfg := effectiveConfigSummary{ShutdownTimeoutSec: 25}
+		businessEnabled := false
+		if envPtr, ok := svc.Environment["EVENTWORKS_BUSINESS_ENABLED"]; ok && envPtr != nil && strings.EqualFold(strings.TrimSpace(*envPtr), "true") {
+			businessEnabled = true
+		}
+
+		if businessEnabled {
+			cfgFilePtr, ok := svc.Environment["EVENTWORKS_CONFIG_FILE"]
+			if !ok || cfgFilePtr == nil || strings.TrimSpace(*cfgFilePtr) == "" {
+				return "", errors.New("resolved business compose service missing EVENTWORKS_CONFIG_FILE")
+			}
+			cfgPath := strings.TrimSpace(*cfgFilePtr)
+			cfgVol, foundCfgMount := findReadOnlyMount(cfgPath)
+			if !foundCfgMount {
+				return "", fmt.Errorf("resolved business compose service missing read-only mount covering EVENTWORKS_CONFIG_FILE (%s)", cfgPath)
+			}
+			schemasVol, foundSchemas := findReadOnlyMount("/etc/eventworks/schemas")
+			if !foundSchemas {
+				return "", errors.New("resolved business compose service missing read-only /etc/eventworks/schemas mount")
+			}
+
+			hostCfgPath := resolveHostPathForMount(cfgVol, cfgPath)
+			isSyntheticOffline := opts.OfflineConformance && hostCfgPath == "/tmp/offline-conformance-config.json"
+
+			if !opts.OfflineConformance || !isSyntheticOffline {
+				fi, statErr := os.Stat(hostCfgPath)
+				if statErr != nil {
+					return "", fmt.Errorf("actual compose-mounted config source %q missing or unreadable: %w", hostCfgPath, statErr)
+				}
+				if fi.IsDir() {
+					return "", fmt.Errorf("actual compose-mounted config source %q is a directory, expected regular JSON file", hostCfgPath)
+				}
+				actualBytes, readErr := os.ReadFile(hostCfgPath)
+				if readErr != nil {
+					return "", fmt.Errorf("read actual compose-mounted config %q: %w", hostCfgPath, readErr)
+				}
+				parsedActual, parseErr := inspectBusinessConfigJSON(actualBytes)
+				if parseErr != nil {
+					return "", fmt.Errorf("actual compose-mounted config (%s): %w", filepath.Base(hostCfgPath), parseErr)
+				}
+				if explicitCfg != nil && parsedActual.CanonicalDigest != explicitCfg.CanonicalDigest {
+					return "", fmt.Errorf("conflicting configuration: --config digest (%s) != actual compose-mounted config digest (%s)",
+						explicitCfg.CanonicalDigest, parsedActual.CanonicalDigest)
+				}
+				effCfg = parsedActual
+			} else if explicitCfg != nil {
+				effCfg = *explicitCfg
+			}
+
+			// Verify local schemas bind mount source exists in effective mode.
+			if !opts.OfflineConformance && schemasVol.Source != "" {
+				sfi, sErr := os.Stat(schemasVol.Source)
+				if sErr != nil || !sfi.IsDir() {
+					return "", fmt.Errorf("compose schemas bind source %q must be an existing readable directory", schemasVol.Source)
+				}
+			}
+		} else if explicitCfg != nil {
+			effCfg = *explicitCfg
+		}
+
+		// Validate grace period, TLS/CA mounts, and diagnostics against the ACTUAL effective config!
+		minGraceSec := effCfg.ShutdownTimeoutSec + 10
+		graceSec, err := parseComposeGraceSeconds(svc.StopGracePeriod)
+		if err != nil {
+			return "", fmt.Errorf("resolved eventworks compose stop_grace_period invalid: %w", err)
+		}
+		if graceSec < minGraceSec {
+			return "", fmt.Errorf("resolved eventworks compose stop_grace_period (%ds) < required %ds (actual shutdown_timeout_seconds=%ds + 10s)",
+				graceSec, minGraceSec, effCfg.ShutdownTimeoutSec)
+		}
+
+		if effCfg.NeedsCertMount {
+			for _, certFile := range effCfg.CertFiles {
+				certVol, ok := findReadOnlyMount(certFile)
+				if !ok {
+					return "", fmt.Errorf("actual runtime config references TLS/CA file %s but resolved compose service has no read-only mount covering it", certFile)
+				}
+				if !opts.OfflineConformance && certVol.Source != "" {
+					hostCertPath := resolveHostPathForMount(certVol, certFile)
+					if _, statErr := os.Stat(hostCertPath); statErr != nil {
+						return "", fmt.Errorf("compose TLS/CA bind source %q missing or unreadable: %w", hostCertPath, statErr)
+					}
+				}
+			}
+		}
+
+		if effCfg.DiagBearerTokenEnv != "" {
+			if v, ok := svc.Environment[effCfg.DiagBearerTokenEnv]; !ok || v == nil || strings.TrimSpace(*v) == "" {
+				return "", fmt.Errorf("diagnostics requires %s in resolved compose service environment", effCfg.DiagBearerTokenEnv)
+			}
+		}
+		return effCfg.CanonicalDigest, nil
+	}
+
+	if expectedService == "eventworks-migrate" {
+		if err := validateMigrateCommandTokens(cmdTokens); err != nil {
+			return "", fmt.Errorf("resolved eventworks-migrate compose command: %w", err)
+		}
+		if svc.Restart != "" && svc.Restart != "no" {
+			return "", fmt.Errorf("resolved eventworks-migrate compose restart must be \"no\" (got %q)", svc.Restart)
+		}
+		graceSec, err := parseComposeGraceSeconds(svc.StopGracePeriod)
+		if err != nil {
+			return "", fmt.Errorf("resolved eventworks-migrate compose stop_grace_period invalid: %w", err)
+		}
+		if graceSec < 35 {
+			return "", fmt.Errorf("resolved eventworks-migrate compose stop_grace_period (%ds) < required 35s", graceSec)
+		}
 		for k := range svc.Environment {
 			if k == "EVENTWORKS_DATABASE_DSN" || strings.HasPrefix(k, "EVENTWORKS_KAFKA_") ||
 				k == "EVENTWORKS_CURSOR_HMAC_SECRET" || strings.HasPrefix(k, "EVENTWORKS_DIAGNOSTICS_") {
-				return fmt.Errorf("resolved migration compose service leaks forbidden runtime/ops env %q", k)
+				return "", fmt.Errorf("resolved migration compose service leaks forbidden runtime/ops env %q", k)
 			}
 		}
+		if err := checkComposeSecretsIsolation(svc.Secrets, true); err != nil {
+			return "", err
+		}
 		if _, ok := svc.Environment["EVENTWORKS_MIGRATOR_DSN"]; !ok {
-			return errors.New("resolved migration compose service missing EVENTWORKS_MIGRATOR_DSN")
+			return "", errors.New("resolved migration compose service missing EVENTWORKS_MIGRATOR_DSN")
+		}
+		if !opts.OfflineConformance {
+			for _, v := range svc.Volumes {
+				if v.Type == "bind" && v.Source != "" {
+					if _, statErr := os.Stat(v.Source); statErr != nil {
+						return "", fmt.Errorf("migration compose bind source %q missing or unreadable: %w", v.Source, statErr)
+					}
+				}
+			}
 		}
 	}
 
+	return "", nil
+}
+
+func checkComposeSecretsIsolation(secrets []any, isMigrate bool) error {
+	for _, s := range secrets {
+		var name string
+		switch x := s.(type) {
+		case string:
+			name = x
+		case map[string]any:
+			name = strField(x, "source")
+		}
+		low := strings.ToLower(name)
+		if isMigrate && (strings.Contains(low, "runtime") || strings.Contains(low, "kafka") || strings.Contains(low, "diagnostics")) {
+			return fmt.Errorf("migration compose service references forbidden secret %q", name)
+		}
+		if !isMigrate && strings.Contains(low, "migrator") {
+			return fmt.Errorf("runtime compose service references forbidden migrator secret %q", name)
+		}
+	}
 	return nil
+}
+
+func parseComposeCommand(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		return strings.Fields(v), nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("non-string command token %T", item)
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unexpected command type %T", raw)
+	}
+}
+
+func validateRuntimeCommandTokens(tokens []string) error {
+	if len(tokens) == 0 {
+		return nil
+	}
+	// Runtime server uses no-argument entrypoint; reject shells or `migrate`.
+	first := filepath.Base(tokens[0])
+	if first == "sh" || first == "bash" || first == "dash" || first == "ash" {
+		return fmt.Errorf("shell command %q is forbidden for EventWorks runtime", tokens[0])
+	}
+	for _, tok := range tokens {
+		if tok == "migrate" {
+			return errors.New("runtime workload must not invoke 'migrate' subcommand")
+		}
+	}
+	if len(tokens) == 1 && first == "eventworks" {
+		return nil
+	}
+	return fmt.Errorf("unexpected runtime command/args %v (runtime must invoke EventWorks with no subcommand)", tokens)
+}
+
+func validateMigrateCommandTokens(tokens []string) error {
+	if len(tokens) == 1 && tokens[0] == "migrate" {
+		return nil
+	}
+	if len(tokens) == 2 && filepath.Base(tokens[0]) == "eventworks" && tokens[1] == "migrate" {
+		return nil
+	}
+	return fmt.Errorf("migration workload must invoke 'migrate' subcommand only (got %v)", tokens)
 }
 
 func buildComposeEnv(opts Options, lookup func(string) string, appImg string) []string {
@@ -518,7 +754,6 @@ func hasRawComposeBuild(raw string) bool {
 func parseComposeGraceSeconds(raw any) (int, error) {
 	switch v := raw.(type) {
 	case float64:
-		// Docker Compose JSON reports Duration in nanoseconds.
 		return int(time.Duration(int64(v)) / time.Second), nil
 	case string:
 		d, err := time.ParseDuration(strings.TrimSpace(v))
@@ -531,36 +766,54 @@ func parseComposeGraceSeconds(raw any) (int, error) {
 	}
 }
 
-func validateK8sAppManifests(docs []map[string]any, appImg string, cfgSummary effectiveConfigSummary, minGraceSec int) error {
-	var deployCount int
+// validateK8sAppManifests enforces the fixed EventWorks application topology,
+// resolves and validates the Deployment's ACTUAL referenced ConfigMap configuration
+// (verifying consistency with --config when supplied), and validates every
+// resource against Kubernetes's own effective configuration (F06-B & F06-C).
+func validateK8sAppManifests(docs []map[string]any, appImg string, explicitCfg *effectiveConfigSummary) (string, error) {
+	configMaps := make(map[string]map[string]any)
+	var deployDoc map[string]any
+	var deployName string
 	var sawDiagService bool
 	var diagServicePort int64
+	var ingresses []map[string]any
 
+	// Pass 1: Enforce explicit resource allowlist, placeholders, single Deployment, and collect ConfigMaps/Services/Ingresses.
 	for idx, doc := range docs {
 		if err := checkNoPlaceholdersOrRFC5737(doc, fmt.Sprintf("app doc[%d]", idx)); err != nil {
-			return err
+			return "", err
 		}
+		apiVer := strField(doc, "apiVersion")
 		kind := strField(doc, "kind")
 		name := strField(mapField(doc, "metadata"), "name")
+		gvk := apiVer + "/" + kind
+
+		if !allowedK8sAppResources[gvk] {
+			return "", fmt.Errorf("application manifests contain unapproved resource type %s (%s)", gvk, name)
+		}
 
 		switch kind {
-		case "Secret", "StatefulSet", "DaemonSet", "Job":
-			return fmt.Errorf("application manifests must not declare %s/%s", kind, name)
+		case "ConfigMap":
+			if name == "" {
+				return "", fmt.Errorf("app doc[%d]: ConfigMap missing metadata.name", idx)
+			}
+			if _, dup := configMaps[name]; dup {
+				return "", fmt.Errorf("duplicate ConfigMap %q in application manifests", name)
+			}
+			configMaps[name] = doc
 
 		case "Deployment":
-			deployCount++
-			if deployCount > 1 {
-				return fmt.Errorf("application manifests must declare exactly 1 Deployment (found unexpected Deployment/%s)", name)
+			if deployDoc != nil {
+				return "", fmt.Errorf("application manifests must declare exactly 1 Deployment (found unexpected Deployment/%s)", name)
 			}
-			if err := validateK8sDeployment(doc, appImg, cfgSummary, minGraceSec); err != nil {
-				return fmt.Errorf("Deployment/%s: %w", name, err)
-			}
+			deployDoc = doc
+			deployName = name
 
 		case "Service":
 			spec := mapField(doc, "spec")
 			svcType := strField(spec, "type")
 			if svcType == "NodePort" || svcType == "LoadBalancer" {
-				return fmt.Errorf("Service/%s uses forbidden public type %q", name, svcType)
+				return "", fmt.Errorf("Service/%s uses forbidden public type %q", name, svcType)
 			}
 			if name == "eventworks-diagnostics" {
 				sawDiagService = true
@@ -574,26 +827,195 @@ func validateK8sAppManifests(docs []map[string]any, appImg string, cfgSummary ef
 
 		case "ServiceAccount":
 			if v, ok := boolField(doc, "automountServiceAccountToken"); !ok || v {
-				return fmt.Errorf("ServiceAccount/%s must set automountServiceAccountToken=false", name)
+				return "", fmt.Errorf("ServiceAccount/%s must set automountServiceAccountToken=false", name)
 			}
 
 		case "Ingress":
-			// F06-B: Inspect EVERY Ingress document, never stopping at the first!
-			if err := validateK8sIngressNoDiagnostics(doc, cfgSummary.DiagPort); err != nil {
-				return fmt.Errorf("Ingress/%s: %w", name, err)
-			}
+			ingresses = append(ingresses, doc)
 		}
 	}
 
-	if deployCount != 1 {
-		return fmt.Errorf("application manifests must declare exactly 1 Deployment (found %d)", deployCount)
+	if deployDoc == nil {
+		return "", errors.New("application manifests must declare exactly 1 Deployment (found 0)")
 	}
-	if cfgSummary.DiagAddr != "" && !cfgSummary.DiagLoopback {
-		if !sawDiagService || (cfgSummary.DiagPort > 0 && diagServicePort != int64(cfgSummary.DiagPort)) {
-			return fmt.Errorf("non-loopback diagnostics (%s) requires ClusterIP Service/eventworks-diagnostics matching port %d", cfgSummary.DiagAddr, cfgSummary.DiagPort)
+
+	// Pass 2: Resolve the Deployment's ACTUAL effective configuration from its env -> volumeMount -> volume -> ConfigMap (F06-C).
+	k8sCfg, hasK8sCfg, err := resolveK8sDeploymentEffectiveConfig(deployDoc, configMaps)
+	if err != nil {
+		return "", fmt.Errorf("Deployment/%s effective config binding: %w", deployName, err)
+	}
+	if explicitCfg != nil {
+		if !hasK8sCfg {
+			return "", fmt.Errorf("Deployment/%s has no mounted ConfigMap configuration to match supplied --config (%s)", deployName, explicitCfg.CanonicalDigest)
+		}
+		if k8sCfg.CanonicalDigest != explicitCfg.CanonicalDigest {
+			return "", fmt.Errorf("conflicting configuration: --config digest (%s) != actual Kubernetes ConfigMap digest (%s)",
+				explicitCfg.CanonicalDigest, k8sCfg.CanonicalDigest)
 		}
 	}
-	return nil
+	if !hasK8sCfg {
+		k8sCfg = effectiveConfigSummary{ShutdownTimeoutSec: 25}
+	}
+
+	// Pass 3: Validate Deployment, diagnostics Service, and ALL Ingress documents against Kubernetes's OWN effective config.
+	minGraceSec := k8sCfg.ShutdownTimeoutSec + 10
+	if err := validateK8sDeployment(deployDoc, appImg, k8sCfg, minGraceSec); err != nil {
+		return "", fmt.Errorf("Deployment/%s: %w", deployName, err)
+	}
+
+	for _, ing := range ingresses {
+		iname := strField(mapField(ing, "metadata"), "name")
+		if err := validateK8sIngressNoDiagnostics(ing, k8sCfg.DiagPort); err != nil {
+			return "", fmt.Errorf("Ingress/%s: %w", iname, err)
+		}
+	}
+
+	if k8sCfg.DiagAddr != "" && !k8sCfg.DiagLoopback {
+		if !sawDiagService || (k8sCfg.DiagPort > 0 && diagServicePort != int64(k8sCfg.DiagPort)) {
+			return "", fmt.Errorf("non-loopback diagnostics (%s) requires ClusterIP Service/eventworks-diagnostics matching port %d", k8sCfg.DiagAddr, k8sCfg.DiagPort)
+		}
+	}
+	return k8sCfg.CanonicalDigest, nil
+}
+
+// resolveK8sDeploymentEffectiveConfig binds validation to the ACTUAL configuration
+// file referenced by the Deployment container's EVENTWORKS_CONFIG_FILE, its
+// read-only volumeMount, the backing ConfigMap volume, and the ConfigMap data key (F06-C).
+func resolveK8sDeploymentEffectiveConfig(deployDoc map[string]any, configMaps map[string]map[string]any) (effectiveConfigSummary, bool, error) {
+	podSpec := mapField(mapField(mapField(deployDoc, "spec"), "template"), "spec")
+	containers := sliceField(podSpec, "containers")
+	if len(containers) == 0 {
+		return effectiveConfigSummary{}, false, errors.New("Deployment declares zero containers")
+	}
+
+	// Locate primary runtime container ("eventworks", or first container if renamed).
+	var runtimeC map[string]any
+	for _, rawC := range containers {
+		cm, _ := rawC.(map[string]any)
+		if strField(cm, "name") == "eventworks" {
+			runtimeC = cm
+			break
+		}
+	}
+	if runtimeC == nil {
+		runtimeC, _ = containers[0].(map[string]any)
+	}
+
+	businessEnabled := false
+	configFilePath := ""
+	for _, ev := range sliceField(runtimeC, "env") {
+		em, _ := ev.(map[string]any)
+		switch strField(em, "name") {
+		case "EVENTWORKS_BUSINESS_ENABLED":
+			if strings.EqualFold(strings.TrimSpace(strField(em, "value")), "true") {
+				businessEnabled = true
+			}
+		case "EVENTWORKS_CONFIG_FILE":
+			configFilePath = strings.TrimSpace(strField(em, "value"))
+		}
+	}
+
+	if !businessEnabled && configFilePath == "" {
+		return effectiveConfigSummary{}, false, nil
+	}
+	if businessEnabled && configFilePath == "" {
+		return effectiveConfigSummary{}, false, errors.New("EVENTWORKS_BUSINESS_ENABLED=true requires EVENTWORKS_CONFIG_FILE")
+	}
+
+	cleanCfgPath := filepath.Clean(configFilePath)
+	var volName, relKey string
+	foundMount := false
+	for _, rawVM := range sliceField(runtimeC, "volumeMounts") {
+		vm, _ := rawVM.(map[string]any)
+		mp := filepath.Clean(strField(vm, "mountPath"))
+		subPath := strings.TrimSpace(strField(vm, "subPath"))
+		if mp == cleanCfgPath {
+			ro, ok := boolField(vm, "readOnly")
+			if !ok || !ro {
+				return effectiveConfigSummary{}, false, fmt.Errorf("config volumeMount %q must set readOnly=true", mp)
+			}
+			volName = strField(vm, "name")
+			if subPath != "" {
+				relKey = subPath
+			} else {
+				relKey = filepath.Base(cleanCfgPath)
+			}
+			foundMount = true
+			break
+		}
+		if strings.HasPrefix(cleanCfgPath, mp+"/") {
+			ro, ok := boolField(vm, "readOnly")
+			if !ok || !ro {
+				return effectiveConfigSummary{}, false, fmt.Errorf("config volumeMount %q must set readOnly=true", mp)
+			}
+			volName = strField(vm, "name")
+			rel := strings.TrimPrefix(cleanCfgPath, mp+"/")
+			if subPath != "" {
+				relKey = filepath.Join(subPath, rel)
+			} else {
+				relKey = rel
+			}
+			foundMount = true
+			break
+		}
+	}
+	if !foundMount || volName == "" {
+		return effectiveConfigSummary{}, false, fmt.Errorf("no read-only volumeMount covers EVENTWORKS_CONFIG_FILE (%s)", configFilePath)
+	}
+
+	// Resolve backing ConfigMap volume.
+	var cmName string
+	dataKey := relKey
+	foundVol := false
+	for _, rawV := range sliceField(podSpec, "volumes") {
+		vm, _ := rawV.(map[string]any)
+		if strField(vm, "name") != volName {
+			continue
+		}
+		foundVol = true
+		cmSpec := mapField(vm, "configMap")
+		if cmSpec == nil || strField(cmSpec, "name") == "" {
+			return effectiveConfigSummary{}, false, fmt.Errorf("config volume %q must be backed by a ConfigMap", volName)
+		}
+		if opt, ok := boolField(cmSpec, "optional"); ok && opt {
+			return effectiveConfigSummary{}, false, fmt.Errorf("config ConfigMap volume %q must not be optional=true", volName)
+		}
+		cmName = strField(cmSpec, "name")
+		// Respect explicit configMap.items path->key remapping when present.
+		items := sliceField(cmSpec, "items")
+		if len(items) > 0 {
+			mapped := false
+			for _, rawItem := range items {
+				im, _ := rawItem.(map[string]any)
+				if filepath.Clean(strField(im, "path")) == filepath.Clean(relKey) {
+					dataKey = strField(im, "key")
+					mapped = true
+					break
+				}
+			}
+			if !mapped {
+				return effectiveConfigSummary{}, false, fmt.Errorf("configMap.items on volume %q does not project %q", volName, relKey)
+			}
+		}
+		break
+	}
+	if !foundVol {
+		return effectiveConfigSummary{}, false, fmt.Errorf("config volume %q referenced by volumeMount is not declared in podSpec.volumes", volName)
+	}
+
+	cmDoc, ok := configMaps[cmName]
+	if !ok {
+		return effectiveConfigSummary{}, false, fmt.Errorf("referenced ConfigMap %q not found in rendered application manifests", cmName)
+	}
+	rawJSON := strField(mapField(cmDoc, "data"), dataKey)
+	if strings.TrimSpace(rawJSON) == "" {
+		return effectiveConfigSummary{}, false, fmt.Errorf("ConfigMap/%s missing non-empty data[%q]", cmName, dataKey)
+	}
+	parsed, err := inspectBusinessConfigJSON([]byte(rawJSON))
+	if err != nil {
+		return effectiveConfigSummary{}, false, fmt.Errorf("ConfigMap/%s[%s]: %w", cmName, dataKey, err)
+	}
+	return parsed, true, nil
 }
 
 func validateK8sDeployment(doc map[string]any, appImg string, cfgSummary effectiveConfigSummary, minGraceSec int) error {
@@ -610,11 +1032,20 @@ func validateK8sDeployment(doc map[string]any, appImg string, cfgSummary effecti
 		return err
 	}
 
-	// Reject any hostPath volume.
+	// Reject any hostPath volume and enforce runtime secret-volume isolation (F06-C).
 	for _, v := range sliceField(podSpec, "volumes") {
 		vm, _ := v.(map[string]any)
-		if vm != nil && vm["hostPath"] != nil {
+		if vm == nil {
+			continue
+		}
+		if vm["hostPath"] != nil {
 			return errors.New("hostPath volumes are forbidden")
+		}
+		if sec := mapField(vm, "secret"); sec != nil {
+			sname := strField(sec, "secretName")
+			if sname == "eventworks-migrator-secrets" || strings.Contains(strings.ToLower(sname), "migrator") {
+				return fmt.Errorf("runtime podSpec must not mount migrator Secret %q", sname)
+			}
 		}
 	}
 
@@ -624,7 +1055,7 @@ func validateK8sDeployment(doc map[string]any, appImg string, cfgSummary effecti
 		return errors.New("Deployment declares zero containers")
 	}
 
-	// Validate EVERY initContainer and EVERY container structurally (F06-B).
+	// Validate EVERY initContainer and EVERY container structurally (F06-B & F06-C).
 	for _, rawIC := range initContainers {
 		ic, _ := rawIC.(map[string]any)
 		if err := validateK8sContainerBaseline(ic, appImg, false); err != nil {
@@ -632,11 +1063,18 @@ func validateK8sDeployment(doc map[string]any, appImg string, cfgSummary effecti
 		}
 	}
 
+	sawEventworksContainer := false
 	for _, rawC := range containers {
 		c, _ := rawC.(map[string]any)
 		cname := strField(c, "name")
+		if cname == "eventworks" {
+			sawEventworksContainer = true
+		}
 		if err := validateK8sContainerBaseline(c, appImg, false); err != nil {
 			return fmt.Errorf("container/%s: %w", cname, err)
+		}
+		if err := validateRuntimeCommandTokens(k8sContainerCommandAndArgs(c)); err != nil {
+			return fmt.Errorf("container/%s command/args: %w", cname, err)
 		}
 		if err := requireReadOnlyMount(c, "/etc/eventworks/config"); err != nil {
 			return fmt.Errorf("container/%s: %w", cname, err)
@@ -645,22 +1083,10 @@ func validateK8sDeployment(doc map[string]any, appImg string, cfgSummary effecti
 			return fmt.Errorf("container/%s: %w", cname, err)
 		}
 		if cfgSummary.NeedsCertMount {
-			for _, dir := range cfgSummary.CertDirs {
-				if err := requireReadOnlyMount(c, dir); err != nil {
-					return fmt.Errorf("container/%s: config requires TLS/CA mount covering %s: %w", cname, dir, err)
+			for _, certFile := range cfgSummary.CertFiles {
+				if err := requireReadOnlyMount(c, certFile); err != nil {
+					return fmt.Errorf("container/%s: config requires TLS/CA mount covering %s: %w", cname, certFile, err)
 				}
-			}
-		}
-		// Reject migrator secret leakage in runtime container.
-		for _, ev := range sliceField(c, "env") {
-			em, _ := ev.(map[string]any)
-			ename := strField(em, "name")
-			if ename == "EVENTWORKS_MIGRATOR_DSN" {
-				return fmt.Errorf("container/%s must not reference EVENTWORKS_MIGRATOR_DSN", cname)
-			}
-			skRef := mapField(mapField(em, "valueFrom"), "secretKeyRef")
-			if strField(skRef, "name") == "eventworks-migrator-secrets" {
-				return fmt.Errorf("container/%s must not reference eventworks-migrator-secrets", cname)
 			}
 		}
 		// Verify diagnostics bearer_token_env wired strictly via non-optional secretKeyRef (never plaintext!).
@@ -679,6 +1105,9 @@ func validateK8sDeployment(doc map[string]any, appImg string, cfgSummary effecti
 			}
 		}
 	}
+	if !sawEventworksContainer {
+		return errors.New("Deployment missing expected runtime container named 'eventworks'")
+	}
 	return nil
 }
 
@@ -688,13 +1117,16 @@ func validateK8sMigrateManifests(docs []map[string]any, appImg string) error {
 		if err := checkNoPlaceholdersOrRFC5737(doc, fmt.Sprintf("migrate doc[%d]", idx)); err != nil {
 			return err
 		}
+		apiVer := strField(doc, "apiVersion")
 		kind := strField(doc, "kind")
 		name := strField(mapField(doc, "metadata"), "name")
+		gvk := apiVer + "/" + kind
+
+		if !allowedK8sMigrateResources[gvk] {
+			return fmt.Errorf("migration manifests contain unapproved resource type %s (%s)", gvk, name)
+		}
 
 		switch kind {
-		case "Deployment", "Secret", "StatefulSet", "DaemonSet", "Ingress":
-			return fmt.Errorf("migration manifests must not declare %s/%s", kind, name)
-
 		case "ServiceAccount":
 			if v, ok := boolField(doc, "automountServiceAccountToken"); !ok || v {
 				return fmt.Errorf("ServiceAccount/%s must set automountServiceAccountToken=false", name)
@@ -726,13 +1158,26 @@ func validateK8sMigrateManifests(docs []map[string]any, appImg string) error {
 				return fmt.Errorf("Job/%s must set backoffLimit=0", name)
 			}
 			podSpec := mapField(mapField(spec, "template"), "spec")
+			if rp := strField(podSpec, "restartPolicy"); rp != "Never" {
+				return fmt.Errorf("Job/%s podSpec.restartPolicy must be Never (got %q)", name, rp)
+			}
 			if err := validateK8sPodSecurityAndGrace(podSpec, 35); err != nil {
 				return fmt.Errorf("Job/%s: %w", name, err)
 			}
 			for _, v := range sliceField(podSpec, "volumes") {
 				vm, _ := v.(map[string]any)
-				if vm != nil && vm["hostPath"] != nil {
+				if vm == nil {
+					continue
+				}
+				if vm["hostPath"] != nil {
 					return fmt.Errorf("Job/%s must not use hostPath volumes", name)
+				}
+				if sec := mapField(vm, "secret"); sec != nil {
+					sname := strField(sec, "secretName")
+					low := strings.ToLower(sname)
+					if sname == "eventworks-runtime-secrets" || strings.Contains(low, "runtime") || strings.Contains(low, "diagnostics") || strings.Contains(low, "kafka") {
+						return fmt.Errorf("Job/%s must not mount runtime/diagnostics/kafka Secret %q", name, sname)
+					}
 				}
 			}
 			containers := sliceField(podSpec, "containers")
@@ -749,6 +1194,9 @@ func validateK8sMigrateManifests(docs []map[string]any, appImg string) error {
 			if err := validateK8sContainerBaseline(c, appImg, true); err != nil {
 				return fmt.Errorf("Job/%s container/%s: %w", name, strField(c, "name"), err)
 			}
+			if err := validateMigrateCommandTokens(k8sContainerCommandAndArgs(c)); err != nil {
+				return fmt.Errorf("Job/%s container/%s command/args: %w", name, strField(c, "name"), err)
+			}
 			if err := requireNonOptionalSecretEnvWithName(c, "EVENTWORKS_MIGRATOR_DSN", "eventworks-migrator-secrets"); err != nil {
 				return fmt.Errorf("Job/%s: %w", name, err)
 			}
@@ -758,6 +1206,21 @@ func validateK8sMigrateManifests(docs []map[string]any, appImg string) error {
 		return fmt.Errorf("migration manifests must declare exactly 1 Job (found %d)", jobCount)
 	}
 	return nil
+}
+
+func k8sContainerCommandAndArgs(c map[string]any) []string {
+	var tokens []string
+	for _, raw := range sliceField(c, "command") {
+		if s, ok := raw.(string); ok {
+			tokens = append(tokens, s)
+		}
+	}
+	for _, raw := range sliceField(c, "args") {
+		if s, ok := raw.(string); ok {
+			tokens = append(tokens, s)
+		}
+	}
+	return tokens
 }
 
 func validateK8sPodSecurityAndGrace(podSpec map[string]any, minGraceSec int) error {
@@ -824,6 +1287,7 @@ func validateK8sContainerBaseline(c map[string]any, appImg string, isMigrate boo
 		return errors.New("container securityContext must drop ALL capabilities")
 	}
 
+	// Enforce credential isolation across BOTH env[*].valueFrom.secretKeyRef AND envFrom[*].secretRef (F06-C).
 	if isMigrate {
 		for _, ev := range sliceField(c, "env") {
 			em, _ := ev.(map[string]any)
@@ -833,8 +1297,38 @@ func validateK8sContainerBaseline(c map[string]any, appImg string, isMigrate boo
 				return fmt.Errorf("migration container must not inherit runtime/ops env %q", ename)
 			}
 			skRef := mapField(mapField(em, "valueFrom"), "secretKeyRef")
-			if strField(skRef, "name") == "eventworks-runtime-secrets" {
-				return errors.New("migration container must not reference eventworks-runtime-secrets")
+			sname := strField(skRef, "name")
+			low := strings.ToLower(sname)
+			if sname == "eventworks-runtime-secrets" || strings.Contains(low, "runtime") || strings.Contains(low, "diagnostics") || strings.Contains(low, "kafka") {
+				return fmt.Errorf("migration container must not reference secret %q", sname)
+			}
+		}
+		for _, ef := range sliceField(c, "envFrom") {
+			efm, _ := ef.(map[string]any)
+			sname := strField(mapField(efm, "secretRef"), "name")
+			low := strings.ToLower(sname)
+			if sname != "" && (sname == "eventworks-runtime-secrets" || strings.Contains(low, "runtime") || strings.Contains(low, "diagnostics") || strings.Contains(low, "kafka")) {
+				return fmt.Errorf("migration container envFrom must not reference secret %q", sname)
+			}
+		}
+	} else {
+		for _, ev := range sliceField(c, "env") {
+			em, _ := ev.(map[string]any)
+			ename := strField(em, "name")
+			if ename == "EVENTWORKS_MIGRATOR_DSN" {
+				return errors.New("runtime container must not reference EVENTWORKS_MIGRATOR_DSN")
+			}
+			skRef := mapField(mapField(em, "valueFrom"), "secretKeyRef")
+			sname := strField(skRef, "name")
+			if sname == "eventworks-migrator-secrets" || strings.Contains(strings.ToLower(sname), "migrator") {
+				return fmt.Errorf("runtime container must not reference migrator secret %q", sname)
+			}
+		}
+		for _, ef := range sliceField(c, "envFrom") {
+			efm, _ := ef.(map[string]any)
+			sname := strField(mapField(efm, "secretRef"), "name")
+			if sname != "" && (sname == "eventworks-migrator-secrets" || strings.Contains(strings.ToLower(sname), "migrator")) {
+				return fmt.Errorf("runtime container envFrom must not reference migrator secret %q", sname)
 			}
 		}
 	}
@@ -929,22 +1423,49 @@ func requireNonOptionalSecretEnvWithName(c map[string]any, envName, wantSecretNa
 	return fmt.Errorf("missing required Secret env %s referencing %q", envName, wantSecretName)
 }
 
+// validateK8sIngressNoDiagnostics inspects BOTH spec.defaultBackend AND every
+// rule path backend across every Ingress document (F06-B & F06-C).
 func validateK8sIngressNoDiagnostics(doc map[string]any, diagPort int) error {
+	checkBackend := func(backend map[string]any, loc string) error {
+		if backend == nil {
+			return nil
+		}
+		svc := mapField(backend, "service")
+		svcName := strField(svc, "name")
+		if svcName == "" {
+			svcName = strField(backend, "serviceName")
+		}
+		portMap := mapField(svc, "port")
+		portName := strField(portMap, "name")
+		portNum, _ := intField(portMap, "number")
+		if portNum == 0 {
+			portNum, _ = intField(backend, "servicePort")
+		}
+		if portName == "" {
+			portName = strField(backend, "servicePort")
+		}
+		if strings.Contains(strings.ToLower(svcName), "diagnostics") ||
+			strings.EqualFold(portName, "diagnostics") ||
+			portNum == 9090 ||
+			(diagPort > 0 && portNum == int64(diagPort)) {
+			return fmt.Errorf("%s exposes protected diagnostics backend (service=%q port=%v/%q)", loc, svcName, portNum, portName)
+		}
+		return nil
+	}
+
 	spec := mapField(doc, "spec")
-	for _, r := range sliceField(spec, "rules") {
+	if err := checkBackend(mapField(spec, "defaultBackend"), "spec.defaultBackend"); err != nil {
+		return err
+	}
+	if err := checkBackend(mapField(spec, "backend"), "spec.backend"); err != nil {
+		return err
+	}
+	for rIdx, r := range sliceField(spec, "rules") {
 		rm, _ := r.(map[string]any)
-		for _, p := range sliceField(mapField(rm, "http"), "paths") {
+		for pIdx, p := range sliceField(mapField(rm, "http"), "paths") {
 			pm, _ := p.(map[string]any)
-			svc := mapField(mapField(pm, "backend"), "service")
-			svcName := strField(svc, "name")
-			portMap := mapField(svc, "port")
-			portName := strField(portMap, "name")
-			portNum, _ := intField(portMap, "number")
-			if strings.Contains(strings.ToLower(svcName), "diagnostics") ||
-				strings.EqualFold(portName, "diagnostics") ||
-				portNum == 9090 ||
-				(diagPort > 0 && portNum == int64(diagPort)) {
-				return fmt.Errorf("exposes protected diagnostics backend (service=%q port=%v/%q)", svcName, portNum, portName)
+			if err := checkBackend(mapField(pm, "backend"), fmt.Sprintf("spec.rules[%d].http.paths[%d].backend", rIdx, pIdx)); err != nil {
+				return err
 			}
 		}
 	}
@@ -1028,7 +1549,7 @@ func main() {
 	var opts Options
 	var composeFiles, composeMigrateFiles stringList
 	flag.BoolVar(&opts.OfflineConformance, "offline-conformance", false, "Explicitly permit synthetic Compose env interpolation for offline conformance tests only")
-	flag.StringVar(&opts.ConfigFile, "config", "", "Path to effective business config JSON")
+	flag.StringVar(&opts.ConfigFile, "config", "", "Path to approved effective business config JSON (verified for digest equality against actual mounted/ConfigMap config)")
 	flag.Var(&composeFiles, "compose-file", "Repeatable release runtime Compose file")
 	flag.Var(&composeMigrateFiles, "compose-migrate", "Repeatable release migration Compose file")
 	flag.StringVar(&opts.RenderedManifests, "rendered-manifests", "", "Path to rendered Kubernetes application YAML")

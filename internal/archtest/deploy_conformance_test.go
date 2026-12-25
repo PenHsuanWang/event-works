@@ -569,18 +569,41 @@ func TestPR07EffectiveReleasePreflightF03F06F08(t *testing.T) {
 	renderedStagingRaw := renderKustomize(t, "deploy/kubernetes/overlays/staging")
 	renderedMigrateRaw := renderKustomize(t, "deploy/kubernetes/migrate")
 
-	cleanAppManifest := writeTmp("clean-app.yaml", sanitizeTemplate(renderedStagingRaw, appDigest))
+	// Add a private CA file path inside the sanitized staging manifest's ConfigMap
+	// so ONE consistent effective configuration binds --config, Compose, and K8s (F06-C).
+	cleanAppRaw := strings.Replace(
+		sanitizeTemplate(renderedStagingRaw, appDigest),
+		`"require_tls": true`,
+		`"require_tls": true, "ca_cert_file": "/etc/eventworks/certs/ca-bundle.crt"`,
+		1,
+	)
+	cleanAppManifest := writeTmp("clean-app.yaml", cleanAppRaw)
 	cleanMigManifest := writeTmp("clean-mig.yaml", sanitizeTemplate(renderedMigrateRaw, appDigest))
 	mismatchMigManifest := writeTmp("mismatch-mig.yaml", sanitizeTemplate(renderedMigrateRaw, otherDigest))
 	templateAppManifest := writeTmp("template-app.yaml", renderedStagingRaw)
 
-	cleanCfg := writeTmp("clean-cfg.json", `{
-		"config_generation": 1,
-		"http_addr": ":8080",
-		"postgres": {"require_tls": true, "ca_cert_file": "/etc/eventworks/certs/ca-bundle.crt"},
-		"runtime": {"shutdown_timeout_seconds": 25},
-		"diagnostics": {"addr": "", "enable_pprof": false}
-	}`)
+	// Extract the exact embedded config.json from cleanAppRaw so --config matches K8s ConfigMap identically.
+	extractEmbeddedCfg := func(manifest string) string {
+		marker := "  config.json: |\n"
+		idx := strings.Index(manifest, marker)
+		if idx < 0 {
+			t.Fatalf("config.json block not found in rendered manifest")
+		}
+		rest := manifest[idx+len(marker):]
+		var lines []string
+		for _, line := range strings.Split(rest, "\n") {
+			if strings.HasPrefix(line, "    ") {
+				lines = append(lines, line[4:])
+			} else if strings.TrimSpace(line) == "" {
+				lines = append(lines, "")
+			} else {
+				break
+			}
+		}
+		return strings.TrimRight(strings.Join(lines, "\n"), "\n")
+	}
+
+	cleanCfg := writeTmp("clean-cfg.json", extractEmbeddedCfg(cleanAppRaw))
 	highShutdownCfg := writeTmp("high-shutdown.json", `{
 		"config_generation": 1,
 		"runtime": {"shutdown_timeout_seconds": 35}
