@@ -1,11 +1,16 @@
-# EventWorks Application-Only Docker Compose — Explicit Business Override (Decision Y / F03).
+# EventWorks Application-Only Docker Compose — Explicit Business Override (Decision Y / F03-A / F06-A).
+#
+# Merge strictly on top of `compose.release.yaml` (release) or `compose.yaml` (local dev),
+# which supply `user: "65532:65532"`, `read_only: true`, `cap_drop: [ALL]`,
+# `security_opt: [no-new-privileges:true]`, and loopback `ports: ["127.0.0.1:8080:8080"]`
+# without duplicating list fields during Docker Compose merge.
 #
 # Release usage (consumes single reviewed @sha256 image digest; zero implicit rebuild):
 #   EVENTWORKS_IMAGE="registry.example/event-works@sha256:..." \
 #   docker compose -f compose.release.yaml -f compose.business.yaml up -d
 #
-# Optional private CA bundle overlay (F06):
-#   docker compose -f compose.release.yaml -f compose.business.yaml -f compose.ca.yaml up -d
+# Optional private CA bundle overlay (F06-A):
+#   docker compose -f compose.release.yaml -f compose.business.yaml -f compose.ca.runtime.yaml up -d
 #
 # Local development convenience (after `docker build -t eventworks:local .`):
 #   EVENTWORKS_IMAGE="eventworks:local" \
@@ -17,6 +22,8 @@ services:
   eventworks:
     image: "${EVENTWORKS_IMAGE:?EVENTWORKS_IMAGE must be set to the qualified application image}"
     user: "65532:65532"
+    read_only: true
+    stop_grace_period: 35s
     environment:
       EVENTWORKS_HTTP_ADDR: ":8080"
       EVENTWORKS_BUSINESS_ENABLED: "true"
@@ -28,11 +35,3 @@ services:
     volumes:
       - "${EVENTWORKS_CONFIG_HOST_PATH:?EVENTWORKS_CONFIG_HOST_PATH must be set}:/etc/eventworks/config.json:ro"
       - "./schemas:/etc/eventworks/schemas:ro"
-    ports:
-      - "127.0.0.1:8080:8080"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    stop_grace_period: 35s

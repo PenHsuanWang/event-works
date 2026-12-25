@@ -175,7 +175,8 @@ func TestPR07ComposeApplicationOnlyReleaseArtifactAndCAMounts(t *testing.T) {
 	release := readRepoFile(t, "compose.release.yaml")
 	business := readRepoFile(t, "compose.business.yaml")
 	migrate := readRepoFile(t, "compose.migrate.yaml")
-	ca := readRepoFile(t, "compose.ca.yaml")
+	caRuntime := readRepoFile(t, "compose.ca.runtime.yaml")
+	caMigrate := readRepoFile(t, "compose.ca.migrate.yaml")
 
 	for name, content := range map[string]string{
 		"compose.yaml":          base,
@@ -189,14 +190,21 @@ func TestPR07ComposeApplicationOnlyReleaseArtifactAndCAMounts(t *testing.T) {
 				t.Fatalf("%s violates application-only / security policy with %q", name, forbidden)
 			}
 		}
-		for _, required := range []string{`user: "65532:65532"`, "read_only: true", "- ALL", "no-new-privileges:true", "stop_grace_period: 35s"} {
+		for _, required := range []string{`user: "65532:65532"`, "read_only: true", "stop_grace_period: 35s"} {
 			if !strings.Contains(clean, required) {
 				t.Fatalf("%s missing required security/grace setting %q", name, required)
 			}
 		}
+		if name != "compose.business.yaml" {
+			for _, listReq := range []string{"- ALL", "no-new-privileges:true"} {
+				if !strings.Contains(clean, listReq) {
+					t.Fatalf("%s missing required security list setting %q", name, listReq)
+				}
+			}
+		}
 	}
 
-	// F03: Release Compose, Business Compose, and Migration Compose must NOT rebuild implicitly.
+	// F03/F03-A: Release Compose, Business Compose, and Migration Compose must NOT rebuild implicitly.
 	for name, content := range map[string]string{
 		"compose.release.yaml":  release,
 		"compose.business.yaml": business,
@@ -208,6 +216,82 @@ func TestPR07ComposeApplicationOnlyReleaseArtifactAndCAMounts(t *testing.T) {
 		}
 		if !strings.Contains(clean, "${EVENTWORKS_IMAGE:?") {
 			t.Fatalf("%s must require explicit EVENTWORKS_IMAGE", name)
+		}
+	}
+
+	// F06-A: Separate runtime vs migration CA overrides so neither can inject the other service.
+	cleanCARuntime := stripYAMLComments(caRuntime)
+	if !strings.Contains(cleanCARuntime, "eventworks:") || strings.Contains(cleanCARuntime, "eventworks-migrate:") {
+		t.Fatalf("compose.ca.runtime.yaml must declare ONLY eventworks service")
+	}
+	if !strings.Contains(cleanCARuntime, "SSL_CERT_FILE") || !strings.Contains(cleanCARuntime, "/etc/eventworks/certs/ca-bundle.crt:ro") {
+		t.Fatalf("compose.ca.runtime.yaml missing required private CA mount directives")
+	}
+	cleanCAMigrate := stripYAMLComments(caMigrate)
+	if !strings.Contains(cleanCAMigrate, "eventworks-migrate:") || strings.Contains(cleanCAMigrate, "\n  eventworks:\n") {
+		t.Fatalf("compose.ca.migrate.yaml must declare ONLY eventworks-migrate service")
+	}
+	if !strings.Contains(cleanCAMigrate, "SSL_CERT_FILE") || !strings.Contains(cleanCAMigrate, "/etc/eventworks/certs/ca-bundle.crt:ro") {
+		t.Fatalf("compose.ca.migrate.yaml missing required private CA mount directives")
+	}
+
+	// F03-A & F06-A: Validate ALL 6 supported Compose combinations via actual `docker compose config`.
+	if _, err := exec.LookPath("docker"); err == nil {
+		root := repoRootDir(t)
+		appImg := "registry.internal/event-works@sha256:00000000000000000000000000000000000000000000000000000000000000aa"
+		composeEnv := []string{
+			"PATH=" + os.Getenv("PATH"),
+			"EVENTWORKS_IMAGE=" + appImg,
+			"EVENTWORKS_CONFIG_HOST_PATH=/tmp/test-config.json",
+			"EVENTWORKS_CA_BUNDLE_HOST_PATH=/tmp/test-ca.crt",
+			"EVENTWORKS_DATABASE_DSN=postgres://ew_runtime:pw@db.internal:5432/eventworks?sslmode=verify-full",
+			"EVENTWORKS_MIGRATOR_DSN=postgres://ew_migrator:pw@db.internal:5432/eventworks?sslmode=verify-full",
+			"EVENTWORKS_KAFKA_SASL_USERNAME=ew-user",
+			"EVENTWORKS_KAFKA_SASL_PASSWORD=ew-pass",
+			"EVENTWORKS_CURSOR_HMAC_SECRET=0123456789abcdef0123456789abcdef",
+		}
+		combos := []struct {
+			name        string
+			files       []string
+			wantService string
+			forbidSvc   string
+			wantBuild   bool
+		}{
+			{"dev_foundation", []string{"compose.yaml"}, "eventworks", "eventworks-migrate", true},
+			{"release_foundation", []string{"compose.release.yaml"}, "eventworks", "eventworks-migrate", false},
+			{"release_business", []string{"compose.release.yaml", "compose.business.yaml"}, "eventworks", "eventworks-migrate", false},
+			{"release_business_ca", []string{"compose.release.yaml", "compose.business.yaml", "compose.ca.runtime.yaml"}, "eventworks", "eventworks-migrate", false},
+			{"release_migrate", []string{"compose.migrate.yaml"}, "eventworks-migrate", "eventworks", false},
+			{"release_migrate_ca", []string{"compose.migrate.yaml", "compose.ca.migrate.yaml"}, "eventworks-migrate", "eventworks", false},
+		}
+		for _, cb := range combos {
+			t.Run("compose_config_"+cb.name, func(t *testing.T) {
+				args := []string{"compose"}
+				for _, f := range cb.files {
+					args = append(args, "-f", f)
+				}
+				args = append(args, "config")
+				cmd := exec.Command("docker", args...)
+				cmd.Dir = root
+				cmd.Env = composeEnv
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("docker compose config failed for %s: %v\n%s", cb.name, err, string(out))
+				}
+				resolved := string(out)
+				if !strings.Contains(resolved, "  "+cb.wantService+":\n") {
+					t.Fatalf("%s missing expected service %s:\n%s", cb.name, cb.wantService, resolved)
+				}
+				if strings.Contains(resolved, "  "+cb.forbidSvc+":\n") {
+					t.Fatalf("%s unexpectedly injected service %s:\n%s", cb.name, cb.forbidSvc, resolved)
+				}
+				if !cb.wantBuild && strings.Contains(resolved, "build:") {
+					t.Fatalf("%s release stack must not contain build:", cb.name)
+				}
+				if !strings.Contains(resolved, "image: "+appImg) {
+					t.Fatalf("%s did not resolve exact EVENTWORKS_IMAGE %s", cb.name, appImg)
+				}
+			})
 		}
 	}
 
@@ -223,14 +307,6 @@ func TestPR07ComposeApplicationOnlyReleaseArtifactAndCAMounts(t *testing.T) {
 	for _, forbiddenInMigrate := range []string{"EVENTWORKS_DATABASE_DSN", "EVENTWORKS_KAFKA_", "EVENTWORKS_CURSOR_HMAC_SECRET", "EVENTWORKS_DIAGNOSTICS_"} {
 		if strings.Contains(stripYAMLComments(migrate), forbiddenInMigrate) {
 			t.Fatalf("compose.migrate.yaml must not inherit runtime/Kafka/ops credential %q", forbiddenInMigrate)
-		}
-	}
-
-	// F06: Optional private CA bundle mount wired for both runtime and migration services.
-	cleanCA := stripYAMLComments(ca)
-	for _, req := range []string{"eventworks:", "eventworks-migrate:", "SSL_CERT_FILE", "/etc/eventworks/certs/ca-bundle.crt:ro"} {
-		if !strings.Contains(cleanCA, req) {
-			t.Fatalf("compose.ca.yaml missing required private CA mount directive %q", req)
 		}
 	}
 
@@ -531,6 +607,39 @@ spec:
                 port:
                   number: 9090
 `)
+	// F03-A: Additional unexpected sidecar image inside Deployment (even though primary matches APP_IMAGE).
+	extraSidecarManifest := writeTmp("extra-sidecar.yaml", strings.Replace(
+		sanitizeTemplate(renderedStagingRaw, appDigest),
+		"      containers:\n",
+		"      initContainers:\n      - name: rogue-init\n        image: "+otherDigest+"\n      containers:\n",
+		1,
+	))
+	// F03-A: Compose override forcing a different image reference.
+	overriddenImgCompose := writeTmp("override-img.yaml", `services:
+  eventworks:
+    image: `+otherDigest+`
+`)
+	// F03-A: Mixed build + image release Compose file.
+	mixedBuildCompose := writeTmp("mixed-build.yaml", `services:
+  eventworks:
+    image: `+appDigest+`
+    build: .
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 35s
+`)
+	// F06-A: Non-loopback diagnostics with TLS+bearer env in config but NOT wired into Deployment env.
+	unwiredDiagCfg := writeTmp("unwired-diag.json", `{
+		"config_generation": 1,
+		"diagnostics": {
+			"addr": ":9090",
+			"tls_cert_file": "/etc/eventworks/certs/diag.crt",
+			"tls_key_file": "/etc/eventworks/certs/diag.key",
+			"bearer_token_env": "EVENTWORKS_DIAGNOSTICS_BEARER_TOKEN"
+		}
+	}`)
 
 	runPreflight := func(env []string, args ...string) (string, error) {
 		cmd := exec.Command("bash", append([]string{script}, args...)...)
@@ -538,6 +647,8 @@ spec:
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
+
+	conflictingEnv := append(append([]string(nil), goodEnv...), "EVENTWORKS_IMAGE="+otherDigest)
 
 	// Negative cases (all MUST fail closed).
 	negCases := []struct {
@@ -556,6 +667,41 @@ spec:
 				"GIT_COMMIT=3475eb40d184ab5e3f8e2dacdd42c1a7eada4274",
 				"BUILD_TIME=2026-12-25T00:00:00Z",
 			},
+		},
+		{
+			name: "f03a_conflicting_app_image_and_eventworks_image_rejected",
+			env:  conflictingEnv,
+			args: []string{"--compose-file", filepath.Join(root, "compose.release.yaml")},
+		},
+		{
+			name: "f03a_overridden_compose_image_rejected",
+			env:  goodEnv,
+			args: []string{"--compose-file", filepath.Join(root, "compose.release.yaml"), "--compose-file", overriddenImgCompose},
+		},
+		{
+			name: "f03a_mixed_build_and_image_compose_rejected",
+			env:  goodEnv,
+			args: []string{"--compose-file", mixedBuildCompose},
+		},
+		{
+			name: "f03a_extra_unexpected_k8s_initcontainer_image_rejected",
+			env:  goodEnv,
+			args: []string{"--rendered-manifests", extraSidecarManifest},
+		},
+		{
+			name: "f06a_runtime_compose_merged_with_migrate_ca_rejected",
+			env:  goodEnv,
+			args: []string{"--compose-file", filepath.Join(root, "compose.release.yaml"), "--compose-file", filepath.Join(root, "compose.ca.migrate.yaml")},
+		},
+		{
+			name: "f06a_migrate_compose_merged_with_runtime_ca_rejected",
+			env:  goodEnv,
+			args: []string{"--compose-migrate", filepath.Join(root, "compose.migrate.yaml"), "--compose-migrate", filepath.Join(root, "compose.ca.runtime.yaml")},
+		},
+		{
+			name: "f06a_unwired_diagnostics_bearer_secret_env_rejected",
+			env:  goodEnv,
+			args: []string{"--config", unwiredDiagCfg, "--rendered-manifests", cleanAppManifest},
 		},
 		{
 			name: "placeholder_example_config_rejected",
@@ -612,14 +758,15 @@ spec:
 		})
 	}
 
-	// Positive case: single qualified APP_IMAGE across Compose release + business + CA + migrate AND K8s app + migrate.
+	// Positive case: single qualified APP_IMAGE across Compose release + business + runtime CA + migrate + migrate CA AND K8s app + migrate.
 	out, err := runPreflight(
 		goodEnv,
 		"--config", cleanCfg,
 		"--compose-file", filepath.Join(root, "compose.release.yaml"),
 		"--compose-file", filepath.Join(root, "compose.business.yaml"),
-		"--compose-file", filepath.Join(root, "compose.ca.yaml"),
+		"--compose-file", filepath.Join(root, "compose.ca.runtime.yaml"),
 		"--compose-migrate", filepath.Join(root, "compose.migrate.yaml"),
+		"--compose-migrate", filepath.Join(root, "compose.ca.migrate.yaml"),
 		"--rendered-manifests", cleanAppManifest,
 		"--migrate-manifests", cleanMigManifest,
 	)

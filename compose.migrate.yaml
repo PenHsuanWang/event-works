@@ -7,8 +7,8 @@
 #   EVENTWORKS_IMAGE="registry.example/event-works@sha256:..." \
 #   docker compose -f compose.migrate.yaml run --rm eventworks-migrate
 #
-# With optional private CA bundle (F06):
-#   docker compose -f compose.migrate.yaml -f compose.ca.yaml run --rm eventworks-migrate
+# With optional private CA bundle (F06-A):
+#   docker compose -f compose.migrate.yaml -f compose.ca.migrate.yaml run --rm eventworks-migrate
 #
 # Credential isolation: receives ONLY dedicated EVENTWORKS_MIGRATOR_DSN and
 # EVENTWORKS_RUNTIME_ROLE. Does NOT inherit runtime DSN, Kafka, OIDC, cursor HMAC,

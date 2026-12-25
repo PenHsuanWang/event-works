@@ -5,7 +5,7 @@
 # Migration Compose all execute the exact same verified image digest:
 #   Foundation: docker compose -f compose.release.yaml up -d
 #   Business:   docker compose -f compose.release.yaml -f compose.business.yaml up -d
-#   With CA:    docker compose -f compose.release.yaml -f compose.business.yaml -f compose.ca.yaml up -d
+#   With CA:    docker compose -f compose.release.yaml -f compose.business.yaml -f compose.ca.runtime.yaml up -d
 #   Migration:  docker compose -f compose.migrate.yaml run --rm eventworks-migrate
 #
 # Application-only topology: zero PostgreSQL or Kafka containers.
