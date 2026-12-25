@@ -1,0 +1,190 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eventworks-config
+  labels:
+    app.kubernetes.io/component: runtime
+data:
+  # Synthetic template configuration only (*.example.invalid).
+  # Secrets MUST NEVER be placed in ConfigMaps; inject DSN, SASL, cursor HMAC,
+  # and optional diagnostics bearer tokens strictly through Kubernetes Secret refs.
+  config.json: |
+    {
+      "config_generation": 1,
+      "http_addr": ":8080",
+      "http_limits": {
+        "max_body_bytes": 262144,
+        "max_payload_bytes": 131072,
+        "max_json_depth": 32,
+        "max_auth_header_bytes": 8192
+      },
+      "auth": {
+        "issuer": "https://idp.example.invalid",
+        "audience": "eventworks-api",
+        "allowed_algorithms": [
+          "RS256"
+        ],
+        "allowed_types": [
+          "at+jwt"
+        ],
+        "clock_skew_seconds": 30,
+        "roles_claim": "roles",
+        "scopes_claim": "scope",
+        "jwks_url": "https://idp.example.invalid/.well-known/jwks.json",
+        "jwks_timeout_seconds": 5,
+        "jwks_cache_ttl_seconds": 300,
+        "jwks_min_refresh_seconds": 15,
+        "jwks_max_response_bytes": 262144
+      },
+      "authz": {
+        "roles": {
+          "submitter": {
+            "capabilities": [
+              "jobs:submit",
+              "jobs:read:own"
+            ],
+            "allowed_pipelines": [
+              "transform-demo"
+            ]
+          },
+          "operator": {
+            "capabilities": [
+              "jobs:read:all",
+              "jobs:read:payload",
+              "jobs:retry:processing",
+              "jobs:retry:publication",
+              "ops:overview:read",
+              "ops:runtime:read"
+            ],
+            "allow_all_pipelines": true
+          }
+        }
+      },
+      "operations": {
+        "cursor_hmac_secret_env": "EVENTWORKS_CURSOR_HMAC_SECRET",
+        "backlog_probe_interval_ms": 5000,
+        "kafka_probe_interval_ms": 10000
+      },
+      "telemetry": {
+        "build_version": "0.7.0-template",
+        "require_tls": true,
+        "sample_ratio": 0.1,
+        "max_queue_size": 2048,
+        "max_export_batch_size": 512,
+        "export_timeout_ms": 3000
+      },
+      "diagnostics": {
+        "addr": "",
+        "enable_pprof": false
+      },
+      "postgres": {
+        "dsn": "postgres://ew_runtime:CHANGE_ME_VIA_SECRET@db.example.invalid:5432/eventworks?sslmode=verify-full",
+        "max_conns": 12,
+        "min_conns": 1,
+        "connect_timeout_seconds": 5,
+        "operation_timeout_seconds": 2,
+        "lock_timeout_seconds": 1,
+        "statement_timeout_seconds": 2,
+        "require_tls": true
+      },
+      "kafka": {
+        "bootstrap_brokers": [
+          "kafka-1.example.invalid:9093"
+        ],
+        "client_id": "eventworks-k8s-template",
+        "allowed_topics": [
+          "eventworks.processed.v1"
+        ],
+        "delivery_timeout_seconds": 10,
+        "request_timeout_seconds": 5,
+        "max_buffered_records": 1000,
+        "max_buffered_bytes": 16777216,
+        "max_record_bytes": 262144,
+        "max_client_retries": 2,
+        "require_tls": true,
+        "sasl_mechanism": "SCRAM-SHA-256",
+        "sasl_username": "CHANGE_ME_VIA_SECRET",
+        "sasl_password": "CHANGE_ME_VIA_SECRET"
+      },
+      "runtime": {
+        "worker_slots": 4,
+        "claim_batch_size": 4,
+        "poll_interval_ms": 250,
+        "attempt_timeout_seconds": 10,
+        "lease_duration_seconds": 30,
+        "renewal_interval_seconds": 5,
+        "reap_interval_seconds": 5,
+        "reap_batch_size": 50,
+        "max_processing_attempts": 3,
+        "processing_deadline_seconds": 120,
+        "relay_slots": 2,
+        "relay_claim_batch_size": 2,
+        "publish_delivery_timeout_seconds": 10,
+        "publication_lease_duration_seconds": 30,
+        "publication_renewal_interval_seconds": 5,
+        "max_publication_attempts": 5,
+        "publication_deadline_seconds": 600,
+        "shutdown_timeout_seconds": 25,
+        "retry_base_delay_ms": 1000,
+        "retry_max_delay_ms": 30000,
+        "max_active_jobs": 1000,
+        "max_logical_bytes": 268435456,
+        "max_result_bytes": 131072,
+        "max_event_value_bytes": 262144
+      },
+      "pipelines": [
+        {
+          "id": "transform-demo",
+          "revision": "rev-1",
+          "enabled": true,
+          "processor_id": "transform",
+          "processor_version": "1.0.0",
+          "input_schema_id": "transform-input-v1.json",
+          "input_schema_file": "/etc/eventworks/schemas/input-v1.schema.json",
+          "output_schema_id": "transform-output-v1.json",
+          "output_schema_file": "/etc/eventworks/schemas/output-v1.schema.json",
+          "destination_topic": "eventworks.processed.v1",
+          "partition_key_mode": "payload_field",
+          "partition_key_field": "entity_id",
+          "event_type": "eventworks.job.processed",
+          "max_processing_attempts": 3,
+          "processing_deadline_seconds": 120,
+          "max_publication_attempts": 5,
+          "publication_deadline_seconds": 600,
+          "max_result_bytes": 131072,
+          "max_event_value_bytes": 262144
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eventworks-schemas
+  labels:
+    app.kubernetes.io/component: runtime
+data:
+  input-v1.schema.json: |
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "transform-input-v1.json",
+      "type": "object",
+      "required": ["entity_id", "value"],
+      "properties": {
+        "entity_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "value": { "type": "number" }
+      },
+      "additionalProperties": true
+    }
+  output-v1.schema.json: |
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "transform-output-v1.json",
+      "type": "object",
+      "required": ["entity_id", "processed_value"],
+      "properties": {
+        "entity_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "processed_value": { "type": "number" }
+      },
+      "additionalProperties": true
+    }

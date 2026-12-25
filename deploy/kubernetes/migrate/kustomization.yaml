@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Separate pre-deployment Migration Job kustomization (Decisions X & Y).
+# Apply and verify completion BEFORE deploying deploy/kubernetes/overlays/<env>.
+commonLabels:
+  app.kubernetes.io/name: eventworks
+  app.kubernetes.io/component: migrate
+  app.kubernetes.io/part-of: eventworks
+  app.kubernetes.io/managed-by: kustomize
+
+resources:
+  - serviceaccount.yaml
+  - job.yaml
+  - networkpolicy.yaml

@@ -1,0 +1,29 @@
+# EventWorks Application-Only Docker Compose — Dedicated One-Shot Migration Invocation (Decisions X & Y).
+#
+# Usage (run BEFORE deploying or upgrading the application service):
+#   docker compose -f compose.migrate.yaml run --rm eventworks-migrate
+#
+# Credential isolation: receives ONLY dedicated EVENTWORKS_MIGRATOR_DSN and
+# EVENTWORKS_RUNTIME_ROLE. Does NOT inherit runtime DSN, Kafka, OIDC, cursor HMAC,
+# diagnostics, or telemetry credentials.
+services:
+  eventworks-migrate:
+    build: .
+    command:
+      - migrate
+    restart: "no"
+    user: "65532:65532"
+    environment:
+      EVENTWORKS_MIGRATOR_DSN: "${EVENTWORKS_MIGRATOR_DSN:?EVENTWORKS_MIGRATOR_DSN must be set}"
+      EVENTWORKS_RUNTIME_ROLE: "${EVENTWORKS_RUNTIME_ROLE:-ew_runtime}"
+      EVENTWORKS_MIGRATE_REQUIRE_TLS: "${EVENTWORKS_MIGRATE_REQUIRE_TLS:-true}"
+      EVENTWORKS_MIGRATE_CONNECT_TIMEOUT: "${EVENTWORKS_MIGRATE_CONNECT_TIMEOUT:-5s}"
+      EVENTWORKS_MIGRATE_LOCK_TIMEOUT: "${EVENTWORKS_MIGRATE_LOCK_TIMEOUT:-5s}"
+      EVENTWORKS_MIGRATE_STATEMENT_TIMEOUT: "${EVENTWORKS_MIGRATE_STATEMENT_TIMEOUT:-30s}"
+      EVENTWORKS_MIGRATE_TIMEOUT: "${EVENTWORKS_MIGRATE_TIMEOUT:-60s}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s

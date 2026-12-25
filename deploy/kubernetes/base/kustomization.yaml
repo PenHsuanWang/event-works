@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Application-only Kubernetes base for EventWorks (Decision Y).
+# Excludes the migration Job intentionally: run deploy/kubernetes/migrate as a
+# separate pre-deployment step before applying application overlays.
+commonLabels:
+  app.kubernetes.io/name: eventworks
+  app.kubernetes.io/part-of: eventworks
+  app.kubernetes.io/managed-by: kustomize
+
+resources:
+  - serviceaccount.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - diagnostics-service.yaml
+  - networkpolicy.yaml

@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eventworks
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  template:
+    spec:
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: eventworks
+          env:
+            - name: EVENTWORKS_HTTP_ADDR
+              value: ":8080"
+            - name: EVENTWORKS_BUSINESS_ENABLED
+              value: "true"
+            - name: EVENTWORKS_CONFIG_FILE
+              value: "/etc/eventworks/config/config.json"
+            - name: EVENTWORKS_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: database_dsn
+                  optional: false
+            - name: EVENTWORKS_KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: kafka_sasl_username
+                  optional: false
+            - name: EVENTWORKS_KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: kafka_sasl_password
+                  optional: false
+            - name: EVENTWORKS_CURSOR_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: cursor_hmac_secret
+                  optional: false
+          # Second experimental candidate profile (Decision AA); NOT production sizing.
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "1Gi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
