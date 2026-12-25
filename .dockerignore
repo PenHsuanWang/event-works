@@ -1,12 +1,23 @@
-.git
-.github
-bin
-dist
-coverage.out
-coverage.html
-.env
-.env.*
-configs/local
+# Hardened explicit build-context allowlist (Decision X).
+# Deny everything by default so local credentials, untracked delivery reports,
+# docs, environment files, certificates, and deployment overlays cannot enter
+# the Docker build context.
+*
+
+!go.mod
+!go.sum
+!cmd
+!cmd/**
+!internal
+!internal/**
+!migrations
+!migrations/**
+
+# Defense-in-depth exclusions even within allowed source trees.
 **/*.key
+**/*.pem
+**/*.crt
 **/*.p12
 **/*.pfx
+**/.env
+**/.env.*
