@@ -581,3 +581,147 @@ kind: ConfigMap
 		}
 	})
 }
+
+// TestF06DEntrypointSingleContainerAndMountOverlapRejection verifies all three
+// carried-forward F06-D corrections:
+//  1. Effective Compose entrypoint validated independently of command.
+//  2. Approved single-container topology enforced; unapproved initContainers rejected.
+//  3. Ambiguous or overlapping mounts shadowing config/schema/CA/TLS paths rejected.
+func TestF06DEntrypointSingleContainerAndMountOverlapRejection(t *testing.T) {
+	root := repoRoot(t)
+	tmp := t.TempDir()
+	appImg := "registry.internal/event-works@sha256:00000000000000000000000000000000000000000000000000000000000000aa"
+
+	writeTmp := func(name, body string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	cleanAppRaw := renderCleanKustomize(t, "deploy/kubernetes/overlays/staging", appImg)
+	cleanMigRaw := renderCleanKustomize(t, "deploy/kubernetes/migrate", appImg)
+	cleanCfg := writeTmp("clean-cfg.json", extractK8sConfigJSON(t, cleanAppRaw))
+
+	env := baseReleaseEnv(appImg)
+	env["EVENTWORKS_CONFIG_HOST_PATH"] = cleanCfg
+	env["EVENTWORKS_DATABASE_DSN"] = "postgres://ew_runtime:pw@db.internal:5432/eventworks?sslmode=verify-full"
+	env["EVENTWORKS_MIGRATOR_DSN"] = "postgres://ew_migrator:pw@db.internal:5432/eventworks?sslmode=verify-full"
+	env["EVENTWORKS_KAFKA_SASL_USERNAME"] = "ew-user"
+	env["EVENTWORKS_KAFKA_SASL_PASSWORD"] = "ew-pass"
+	env["EVENTWORKS_CURSOR_HMAC_SECRET"] = "0123456789abcdef0123456789abcdef"
+
+	t.Run("compose_runtime_shell_entrypoint_override_rejected", func(t *testing.T) {
+		override := writeTmp("shell-ep.yaml", "services:\n  eventworks:\n    entrypoint: [\"/bin/sh\", \"-c\", \"id\"]\n")
+		if _, err := Validate(Options{
+			ComposeFiles: []string{filepath.Join(root, "compose.release.yaml"), override},
+			Env:          env,
+		}); err == nil {
+			t.Fatalf("expected runtime Compose shell entrypoint override to be rejected")
+		}
+	})
+
+	t.Run("compose_runtime_migrate_entrypoint_rejected", func(t *testing.T) {
+		override := writeTmp("migrate-ep.yaml", "services:\n  eventworks:\n    entrypoint: [\"/eventworks\", \"migrate\"]\n")
+		if _, err := Validate(Options{
+			ComposeFiles: []string{filepath.Join(root, "compose.release.yaml"), override},
+			Env:          env,
+		}); err == nil {
+			t.Fatalf("expected runtime Compose migrate entrypoint override to be rejected")
+		}
+	})
+
+	t.Run("compose_migrate_shell_entrypoint_with_migrate_command_rejected", func(t *testing.T) {
+		override := writeTmp("mig-shell-ep.yaml", "services:\n  eventworks-migrate:\n    entrypoint: [\"/bin/sh\", \"-c\"]\n")
+		if _, err := Validate(Options{
+			ComposeMigrateFiles: []string{filepath.Join(root, "compose.migrate.yaml"), override},
+			Env:                 env,
+		}); err == nil {
+			t.Fatalf("expected migrate Compose shell entrypoint to be rejected even when command is migrate")
+		}
+	})
+
+	t.Run("k8s_compliant_second_sidecar_container_rejected", func(t *testing.T) {
+		compliantSidecar := strings.Replace(cleanAppRaw, "      volumes:\n", `      - name: compliant-sidecar
+        image: `+appImg+`
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsGroup: 65532
+          runAsNonRoot: true
+          runAsUser: 65532
+        volumeMounts:
+        - mountPath: /etc/eventworks/config
+          name: config
+          readOnly: true
+        - mountPath: /etc/eventworks/schemas
+          name: schemas
+          readOnly: true
+      volumes:
+`, 1)
+		if compliantSidecar == cleanAppRaw {
+			t.Fatalf("failed to inject compliant sidecar")
+		}
+		if _, err := Validate(Options{RenderedManifests: writeTmp("sidecar.yaml", compliantSidecar), Env: env}); err == nil {
+			t.Fatalf("expected even a compliant second sidecar container to be rejected under single-container policy")
+		}
+	})
+
+	t.Run("k8s_compliant_init_container_rejected_in_deployment_and_migrate_job", func(t *testing.T) {
+		initBlock := `      initContainers:
+      - name: compliant-init
+        image: ` + appImg + `
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsGroup: 65532
+          runAsNonRoot: true
+          runAsUser: 65532
+      containers:
+`
+		appWithInit := strings.Replace(cleanAppRaw, "      containers:\n", initBlock, 1)
+		if appWithInit == cleanAppRaw {
+			t.Fatalf("failed to inject Deployment initContainer")
+		}
+		if _, err := Validate(Options{RenderedManifests: writeTmp("app-init.yaml", appWithInit), Env: env}); err == nil {
+			t.Fatalf("expected unapproved Deployment initContainer to be rejected")
+		}
+
+		migWithInit := strings.Replace(cleanMigRaw, "      containers:\n", initBlock, 1)
+		if migWithInit == cleanMigRaw {
+			t.Fatalf("failed to inject Job initContainer")
+		}
+		if _, err := Validate(Options{MigrateManifests: writeTmp("mig-init.yaml", migWithInit), Env: env}); err == nil {
+			t.Fatalf("expected unapproved Migration Job initContainer to be rejected")
+		}
+	})
+
+	t.Run("overlapping_mounts_shadowing_config_or_schemas_rejected_in_compose_and_k8s", func(t *testing.T) {
+		// Compose: parent mount /etc/eventworks shadows /etc/eventworks/config.json and /etc/eventworks/schemas.
+		shadowDir := t.TempDir()
+		shadowCompose := writeTmp("shadow-compose.yaml", "services:\n  eventworks:\n    volumes:\n      - \""+shadowDir+":/etc/eventworks:ro\"\n")
+		if _, err := Validate(Options{
+			ComposeFiles: []string{filepath.Join(root, "compose.release.yaml"), filepath.Join(root, "compose.business.yaml"), shadowCompose},
+			Env:          env,
+		}); err == nil {
+			t.Fatalf("expected overlapping parent mount /etc/eventworks in Compose to be rejected")
+		}
+
+		// Kubernetes: child mount /etc/eventworks/config/config.json shadows ConfigMap mount /etc/eventworks/config.
+		shadowK8s := strings.Replace(cleanAppRaw, "        - mountPath: /etc/eventworks/schemas\n",
+			"        - mountPath: /etc/eventworks/config/config.json\n          name: schemas\n          readOnly: true\n        - mountPath: /etc/eventworks/schemas\n", 1)
+		if shadowK8s == cleanAppRaw {
+			t.Fatalf("failed to inject overlapping K8s volumeMount")
+		}
+		if _, err := Validate(Options{RenderedManifests: writeTmp("shadow-k8s.yaml", shadowK8s), Env: env}); err == nil {
+			t.Fatalf("expected overlapping K8s mount shadowing /etc/eventworks/config to be rejected")
+		}
+	})
+}

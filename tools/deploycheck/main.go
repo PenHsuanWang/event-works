@@ -99,6 +99,7 @@ type composeDoc struct {
 type composeService struct {
 	Image           string             `json:"image"`
 	Build           json.RawMessage    `json:"build"`
+	Entrypoint      any                `json:"entrypoint"`
 	Command         any                `json:"command"`
 	Restart         string             `json:"restart"`
 	User            string             `json:"user"`
@@ -450,10 +451,21 @@ func validateComposeStack(
 		return "", fmt.Errorf("resolved %s compose service must enable no-new-privileges:true", expectedService)
 	}
 
-	// Validate expected command/args and restart topology (F06-C).
+	// Validate effective Compose entrypoint independently of command (F06-D).
+	epTokens, err := parseComposeCommand(svc.Entrypoint)
+	if err != nil {
+		return "", fmt.Errorf("resolved %s compose entrypoint invalid: %w", expectedService, err)
+	}
 	cmdTokens, err := parseComposeCommand(svc.Command)
 	if err != nil {
 		return "", fmt.Errorf("resolved %s compose command invalid: %w", expectedService, err)
+	}
+
+	composeMountTargets := make([]string, 0, len(svc.Volumes))
+	for _, v := range svc.Volumes {
+		if strings.TrimSpace(v.Target) != "" {
+			composeMountTargets = append(composeMountTargets, v.Target)
+		}
 	}
 
 	findReadOnlyMount := func(containerPath string) (composeVolume, bool) {
@@ -478,8 +490,8 @@ func validateComposeStack(
 	}
 
 	if expectedService == "eventworks" {
-		if err := validateRuntimeCommandTokens(cmdTokens); err != nil {
-			return "", fmt.Errorf("resolved eventworks compose command: %w", err)
+		if err := validateComposeEntrypointAndCommand(epTokens, cmdTokens, false); err != nil {
+			return "", fmt.Errorf("resolved eventworks compose entrypoint/command: %w", err)
 		}
 		for k := range svc.Environment {
 			if k == "EVENTWORKS_MIGRATOR_DSN" {
@@ -492,6 +504,7 @@ func validateComposeStack(
 
 		// Determine effective runtime configuration bound to this Compose stack (F06-C).
 		effCfg := effectiveConfigSummary{ShutdownTimeoutSec: 25}
+		cfgPath := ""
 		businessEnabled := false
 		if envPtr, ok := svc.Environment["EVENTWORKS_BUSINESS_ENABLED"]; ok && envPtr != nil && strings.EqualFold(strings.TrimSpace(*envPtr), "true") {
 			businessEnabled = true
@@ -502,7 +515,7 @@ func validateComposeStack(
 			if !ok || cfgFilePtr == nil || strings.TrimSpace(*cfgFilePtr) == "" {
 				return "", errors.New("resolved business compose service missing EVENTWORKS_CONFIG_FILE")
 			}
-			cfgPath := strings.TrimSpace(*cfgFilePtr)
+			cfgPath = strings.TrimSpace(*cfgFilePtr)
 			cfgVol, foundCfgMount := findReadOnlyMount(cfgPath)
 			if !foundCfgMount {
 				return "", fmt.Errorf("resolved business compose service missing read-only mount covering EVENTWORKS_CONFIG_FILE (%s)", cfgPath)
@@ -551,6 +564,10 @@ func validateComposeStack(
 			effCfg = *explicitCfg
 		}
 
+		if err := checkOverlappingMounts(composeMountTargets, protectedMountPaths(cfgPath, effCfg)); err != nil {
+			return "", fmt.Errorf("resolved eventworks compose mounts: %w", err)
+		}
+
 		// Validate grace period, TLS/CA mounts, and diagnostics against the ACTUAL effective config!
 		minGraceSec := effCfg.ShutdownTimeoutSec + 10
 		graceSec, err := parseComposeGraceSeconds(svc.StopGracePeriod)
@@ -586,8 +603,11 @@ func validateComposeStack(
 	}
 
 	if expectedService == "eventworks-migrate" {
-		if err := validateMigrateCommandTokens(cmdTokens); err != nil {
-			return "", fmt.Errorf("resolved eventworks-migrate compose command: %w", err)
+		if err := validateComposeEntrypointAndCommand(epTokens, cmdTokens, true); err != nil {
+			return "", fmt.Errorf("resolved eventworks-migrate compose entrypoint/command: %w", err)
+		}
+		if err := checkOverlappingMounts(composeMountTargets, protectedMountPaths("", effectiveConfigSummary{})); err != nil {
+			return "", fmt.Errorf("resolved eventworks-migrate compose mounts: %w", err)
 		}
 		if svc.Restart != "" && svc.Restart != "no" {
 			return "", fmt.Errorf("resolved eventworks-migrate compose restart must be \"no\" (got %q)", svc.Restart)
@@ -695,6 +715,108 @@ func validateMigrateCommandTokens(tokens []string) error {
 		return nil
 	}
 	return fmt.Errorf("migration workload must invoke 'migrate' subcommand only (got %v)", tokens)
+}
+
+// validateComposeEntrypointAndCommand validates effective Compose entrypoint
+// independently of command so an entrypoint override (e.g. /bin/sh or migrate)
+// cannot bypass command checks (F06-D).
+func validateComposeEntrypointAndCommand(entrypoint, cmd []string, isMigrate bool) error {
+	if len(entrypoint) > 0 {
+		bin := filepath.Base(entrypoint[0])
+		if bin != "eventworks" {
+			return fmt.Errorf("entrypoint %q is forbidden (must be empty or EventWorks binary)", entrypoint[0])
+		}
+		if !isMigrate {
+			if len(entrypoint) > 1 {
+				return fmt.Errorf("runtime entrypoint must not pass extra args %v", entrypoint[1:])
+			}
+			if len(cmd) > 0 {
+				return fmt.Errorf("runtime command must be empty when entrypoint is set (got %v)", cmd)
+			}
+			return nil
+		}
+		// Migrate service with explicit EventWorks entrypoint: combined trailing args must be ["migrate"].
+		combinedArgs := append(append([]string(nil), entrypoint[1:]...), cmd...)
+		if len(combinedArgs) != 1 || combinedArgs[0] != "migrate" {
+			return fmt.Errorf("migration entrypoint+command must invoke 'migrate' only (got entrypoint=%v command=%v)", entrypoint, cmd)
+		}
+		return nil
+	}
+	if isMigrate {
+		return validateMigrateCommandTokens(cmd)
+	}
+	return validateRuntimeCommandTokens(cmd)
+}
+
+func protectedMountPaths(configFilePath string, cfg effectiveConfigSummary) []string {
+	paths := []string{
+		"/etc/eventworks",
+		"/etc/eventworks/config",
+		"/etc/eventworks/schemas",
+		"/etc/eventworks/certs",
+	}
+	if strings.TrimSpace(configFilePath) != "" {
+		paths = append(paths, filepath.Clean(configFilePath))
+	}
+	for _, f := range cfg.CertFiles {
+		if strings.TrimSpace(f) != "" {
+			paths = append(paths, filepath.Clean(f))
+		}
+	}
+	for _, f := range []string{cfg.DiagTLSCertFile, cfg.DiagTLSKeyFile} {
+		if strings.TrimSpace(f) != "" {
+			paths = append(paths, filepath.Clean(f))
+		}
+	}
+	return paths
+}
+
+func isAncestorOrSamePath(parent, child string) bool {
+	p := filepath.Clean(parent)
+	c := filepath.Clean(child)
+	if p == c {
+		return true
+	}
+	if p == "/" {
+		return strings.HasPrefix(c, "/")
+	}
+	return strings.HasPrefix(c, p+"/")
+}
+
+func pathsOverlap(a, b string) bool {
+	return isAncestorOrSamePath(a, b) || isAncestorOrSamePath(b, a)
+}
+
+// checkOverlappingMounts rejects duplicate mount targets and any ancestor/child
+// mount overlap touching protected EventWorks config, schema, CA, or TLS paths (F06-D).
+func checkOverlappingMounts(targets []string, protected []string) error {
+	clean := make([]string, 0, len(targets))
+	seen := make(map[string]bool, len(targets))
+	for _, raw := range targets {
+		t := filepath.Clean(strings.TrimSpace(raw))
+		if t == "" || t == "." {
+			continue
+		}
+		if seen[t] {
+			return fmt.Errorf("ambiguous duplicate mount target %q", t)
+		}
+		seen[t] = true
+		clean = append(clean, t)
+	}
+	for i := 0; i < len(clean); i++ {
+		for j := i + 1; j < len(clean); j++ {
+			a, b := clean[i], clean[j]
+			if !pathsOverlap(a, b) {
+				continue
+			}
+			for _, p := range protected {
+				if pathsOverlap(a, p) || pathsOverlap(b, p) {
+					return fmt.Errorf("ambiguous overlapping mounts %q and %q can shadow protected path %q", a, b, p)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func buildComposeEnv(opts Options, lookup func(string) string, appImg string) []string {
@@ -1051,62 +1173,62 @@ func validateK8sDeployment(doc map[string]any, appImg string, cfgSummary effecti
 
 	containers := sliceField(podSpec, "containers")
 	initContainers := sliceField(podSpec, "initContainers")
-	if len(containers) == 0 {
-		return errors.New("Deployment declares zero containers")
+	// F06-D: Enforce approved single-container topology and reject unapproved initContainers.
+	if len(initContainers) > 0 {
+		return fmt.Errorf("Deployment must not declare unapproved initContainers (found %d)", len(initContainers))
+	}
+	if len(containers) != 1 {
+		return fmt.Errorf("Deployment must declare exactly 1 runtime container (found %d)", len(containers))
 	}
 
-	// Validate EVERY initContainer and EVERY container structurally (F06-B & F06-C).
-	for _, rawIC := range initContainers {
-		ic, _ := rawIC.(map[string]any)
-		if err := validateK8sContainerBaseline(ic, appImg, false); err != nil {
-			return fmt.Errorf("initContainer/%s: %w", strField(ic, "name"), err)
+	c, _ := containers[0].(map[string]any)
+	cname := strField(c, "name")
+	if cname != "eventworks" {
+		return fmt.Errorf("Deployment runtime container must be named 'eventworks' (got %q)", cname)
+	}
+	if err := validateK8sContainerBaseline(c, appImg, false); err != nil {
+		return fmt.Errorf("container/%s: %w", cname, err)
+	}
+	if err := validateRuntimeCommandTokens(k8sContainerCommandAndArgs(c)); err != nil {
+		return fmt.Errorf("container/%s command/args: %w", cname, err)
+	}
+	cfgFilePath := ""
+	for _, ev := range sliceField(c, "env") {
+		em, _ := ev.(map[string]any)
+		if strField(em, "name") == "EVENTWORKS_CONFIG_FILE" {
+			cfgFilePath = strings.TrimSpace(strField(em, "value"))
 		}
 	}
-
-	sawEventworksContainer := false
-	for _, rawC := range containers {
-		c, _ := rawC.(map[string]any)
-		cname := strField(c, "name")
-		if cname == "eventworks" {
-			sawEventworksContainer = true
-		}
-		if err := validateK8sContainerBaseline(c, appImg, false); err != nil {
-			return fmt.Errorf("container/%s: %w", cname, err)
-		}
-		if err := validateRuntimeCommandTokens(k8sContainerCommandAndArgs(c)); err != nil {
-			return fmt.Errorf("container/%s command/args: %w", cname, err)
-		}
-		if err := requireReadOnlyMount(c, "/etc/eventworks/config"); err != nil {
-			return fmt.Errorf("container/%s: %w", cname, err)
-		}
-		if err := requireReadOnlyMount(c, "/etc/eventworks/schemas"); err != nil {
-			return fmt.Errorf("container/%s: %w", cname, err)
-		}
-		if cfgSummary.NeedsCertMount {
-			for _, certFile := range cfgSummary.CertFiles {
-				if err := requireReadOnlyMount(c, certFile); err != nil {
-					return fmt.Errorf("container/%s: config requires TLS/CA mount covering %s: %w", cname, certFile, err)
-				}
-			}
-		}
-		// Verify diagnostics bearer_token_env wired strictly via non-optional secretKeyRef (never plaintext!).
-		if cfgSummary.DiagBearerTokenEnv != "" {
-			if err := requireNonOptionalSecretEnv(c, cfgSummary.DiagBearerTokenEnv); err != nil {
-				return fmt.Errorf("container/%s diagnostics bearer secret: %w", cname, err)
-			}
-		}
-		// Verify diagnostics TLS material (cert/key) is mounted read-only from a non-optional Secret volume (F06-B).
-		for _, tlsPath := range []string{cfgSummary.DiagTLSCertFile, cfgSummary.DiagTLSKeyFile} {
-			if strings.TrimSpace(tlsPath) == "" {
-				continue
-			}
-			if err := requireReadOnlySecretVolumeMount(c, podSpec, filepath.Dir(tlsPath)); err != nil {
-				return fmt.Errorf("container/%s diagnostics TLS secret mount (%s): %w", cname, tlsPath, err)
+	if err := checkOverlappingMounts(k8sMountPaths(c), protectedMountPaths(cfgFilePath, cfgSummary)); err != nil {
+		return fmt.Errorf("container/%s mounts: %w", cname, err)
+	}
+	if err := requireReadOnlyMount(c, "/etc/eventworks/config"); err != nil {
+		return fmt.Errorf("container/%s: %w", cname, err)
+	}
+	if err := requireReadOnlyMount(c, "/etc/eventworks/schemas"); err != nil {
+		return fmt.Errorf("container/%s: %w", cname, err)
+	}
+	if cfgSummary.NeedsCertMount {
+		for _, certFile := range cfgSummary.CertFiles {
+			if err := requireReadOnlyMount(c, certFile); err != nil {
+				return fmt.Errorf("container/%s: config requires TLS/CA mount covering %s: %w", cname, certFile, err)
 			}
 		}
 	}
-	if !sawEventworksContainer {
-		return errors.New("Deployment missing expected runtime container named 'eventworks'")
+	// Verify diagnostics bearer_token_env wired strictly via non-optional secretKeyRef (never plaintext!).
+	if cfgSummary.DiagBearerTokenEnv != "" {
+		if err := requireNonOptionalSecretEnv(c, cfgSummary.DiagBearerTokenEnv); err != nil {
+			return fmt.Errorf("container/%s diagnostics bearer secret: %w", cname, err)
+		}
+	}
+	// Verify diagnostics TLS material (cert/key) is mounted read-only from a non-optional Secret volume (F06-B).
+	for _, tlsPath := range []string{cfgSummary.DiagTLSCertFile, cfgSummary.DiagTLSKeyFile} {
+		if strings.TrimSpace(tlsPath) == "" {
+			continue
+		}
+		if err := requireReadOnlySecretVolumeMount(c, podSpec, filepath.Dir(tlsPath)); err != nil {
+			return fmt.Errorf("container/%s diagnostics TLS secret mount (%s): %w", cname, tlsPath, err)
+		}
 	}
 	return nil
 }
@@ -1181,14 +1303,12 @@ func validateK8sMigrateManifests(docs []map[string]any, appImg string) error {
 				}
 			}
 			containers := sliceField(podSpec, "containers")
+			initContainers := sliceField(podSpec, "initContainers")
+			if len(initContainers) > 0 {
+				return fmt.Errorf("Job/%s must not declare unapproved initContainers (found %d)", name, len(initContainers))
+			}
 			if len(containers) != 1 {
 				return fmt.Errorf("Job/%s must declare exactly 1 container (found %d)", name, len(containers))
-			}
-			for _, rawIC := range sliceField(podSpec, "initContainers") {
-				ic, _ := rawIC.(map[string]any)
-				if err := validateK8sContainerBaseline(ic, appImg, true); err != nil {
-					return fmt.Errorf("Job/%s initContainer/%s: %w", name, strField(ic, "name"), err)
-				}
 			}
 			c, _ := containers[0].(map[string]any)
 			if err := validateK8sContainerBaseline(c, appImg, true); err != nil {
@@ -1196,6 +1316,9 @@ func validateK8sMigrateManifests(docs []map[string]any, appImg string) error {
 			}
 			if err := validateMigrateCommandTokens(k8sContainerCommandAndArgs(c)); err != nil {
 				return fmt.Errorf("Job/%s container/%s command/args: %w", name, strField(c, "name"), err)
+			}
+			if err := checkOverlappingMounts(k8sMountPaths(c), protectedMountPaths("", effectiveConfigSummary{})); err != nil {
+				return fmt.Errorf("Job/%s container/%s mounts: %w", name, strField(c, "name"), err)
 			}
 			if err := requireNonOptionalSecretEnvWithName(c, "EVENTWORKS_MIGRATOR_DSN", "eventworks-migrator-secrets"); err != nil {
 				return fmt.Errorf("Job/%s: %w", name, err)
@@ -1221,6 +1344,17 @@ func k8sContainerCommandAndArgs(c map[string]any) []string {
 		}
 	}
 	return tokens
+}
+
+func k8sMountPaths(c map[string]any) []string {
+	var out []string
+	for _, vm := range sliceField(c, "volumeMounts") {
+		m, _ := vm.(map[string]any)
+		if mp := strField(m, "mountPath"); mp != "" {
+			out = append(out, mp)
+		}
+	}
+	return out
 }
 
 func validateK8sPodSecurityAndGrace(podSpec map[string]any, minGraceSec int) error {
