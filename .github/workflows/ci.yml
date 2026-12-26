@@ -1,34 +1,456 @@
 name: CI
+
 on:
   pull_request:
     branches: [master]
   push:
     branches: [master]
   workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
 jobs:
-  check:
+  go-check:
     name: go-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Check exact toolchain, module hygiene, formatting and vet
+        run: |
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+          go mod verify
+          make fmt-check
+          make vet
+      - name: Run unit & architecture suite with structured JSON evidence
+        run: |
+          ./scripts/ci/run-go-suite.sh \
+            --suite go-check \
+            --job go-check \
+            --out-dir ci-evidence \
+            --coverprofile ci-evidence/go-check.cover.out \
+            -- ./...
+      - name: Build static EventWorks binary
+        run: make build
+      - name: Upload go-check evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-go-check
+          path: |
+            ci-evidence/go-check.json
+            ci-evidence/go-check.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  go-race:
+    name: go-race
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Verify exact Go toolchain
+        run: test "$(go env GOVERSION)" = "go$(cat .go-version)"
+      - name: Run race detector suite with structured JSON evidence
+        run: |
+          ./scripts/ci/run-go-suite.sh \
+            --suite go-race \
+            --job go-race \
+            --out-dir ci-evidence \
+            -- -race ./...
+      - name: Upload go-race evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-go-race
+          path: |
+            ci-evidence/go-race.json
+            ci-evidence/go-race.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  contract-check:
+    name: contract-check
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     env:
       GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: .go-version
-          cache: false # No dependencies/go.sum at foundation stage.
-      - name: Check toolchain and module hygiene
+          cache: true
+      - uses: actions/setup-node@6044e13b5dc448478fd5baf05154b17699197238 # v6.2.0
+        with:
+          node-version: "22"
+      - name: Validate canonical documentation and OpenAPI 3.1.0 semantics
+        run: |
+          mkdir -p ci-evidence
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          OVERALL=0
+          DOC_STATUS="PASS"
+          OPENAPI_STATUS="PASS"
+          if ! (go run ./tools/doccheck && go test -race -count=1 ./tools/doccheck); then
+            DOC_STATUS="FAIL"
+            OVERALL=1
+          fi
+          if ! npx --yes @redocly/cli@2.99.0 lint --extends=minimal api/openapi.yaml; then
+            OPENAPI_STATUS="FAIL"
+            OVERALL=1
+          fi
+          go run ./tools/testevidence record-check \
+            --job contract-check \
+            --commit "${GITHUB_SHA}" \
+            --ref "${GITHUB_REF}" \
+            --workflow "${GITHUB_WORKFLOW}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --go-version "$(go env GOVERSION)" \
+            --scope "canonical-doccheck-and-openapi-3.1-semantic-lint" \
+            --tool "redocly=@redocly/cli@2.99.0" \
+            --check "tools_doccheck=${DOC_STATUS}" \
+            --check "openapi_redocly_minimal_lint=${OPENAPI_STATUS}" \
+            --exit-code "${OVERALL}" \
+            --out-json ci-evidence/contract-check.json \
+            --out-md ci-evidence/contract-check.md
+          cat ci-evidence/contract-check.md >> "${GITHUB_STEP_SUMMARY}"
+          exit "${OVERALL}"
+      - name: Upload contract-check evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-contract-check
+          path: |
+            ci-evidence/contract-check.json
+            ci-evidence/contract-check.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  dependency-security:
+    name: dependency-security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Verify Go modules and run pinned govulncheck v1.9.0
+        run: |
+          mkdir -p ci-evidence
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          OVERALL=0
+          MOD_STATUS="PASS"
+          VULN_STATUS="PASS"
+          if ! go mod verify; then
+            MOD_STATUS="FAIL"
+            OVERALL=1
+          fi
+          if ! go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...; then
+            VULN_STATUS="FAIL"
+            OVERALL=1
+          fi
+          go run ./tools/testevidence record-check \
+            --job dependency-security \
+            --commit "${GITHUB_SHA}" \
+            --ref "${GITHUB_REF}" \
+            --workflow "${GITHUB_WORKFLOW}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --go-version "$(go env GOVERSION)" \
+            --scope "go-module-checksum-and-govulncheck-vulnerability-scan" \
+            --tool "govulncheck=v1.9.0" \
+            --check "go_mod_verify=${MOD_STATUS}" \
+            --check "govulncheck_v1.9.0=${VULN_STATUS}" \
+            --exit-code "${OVERALL}" \
+            --out-json ci-evidence/dependency-security.json \
+            --out-md ci-evidence/dependency-security.md
+          cat ci-evidence/dependency-security.md >> "${GITHUB_STEP_SUMMARY}"
+          exit "${OVERALL}"
+      - name: Upload dependency-security evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-dependency-security
+          path: |
+            ci-evidence/dependency-security.json
+            ci-evidence/dependency-security.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  postgres-integration:
+    name: postgres-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      EW_CI_PG_IMAGE: postgres:16.13
+      EW_CI_PG_PORT: "15432"
+      EW_CI_PG_DB: eventworks_ci_test
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Provision disposable PostgreSQL 16.13 fixture
         run: |
           test "$(go env GOVERSION)" = "go$(cat .go-version)"
-          go mod tidy
-          git diff --exit-code -- go.mod go.sum
-          test -z "$(git ls-files --others --exclude-standard -- go.sum)"
-      - run: make check
+          ./scripts/ci/setup-pg-fixture.sh
+      - name: Run mandatory serialized PostgreSQL 16.13 integration suite
+        env:
+          EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE: YES_DROP_EVENTWORKS_TEST_SCHEMA
+          EVENTWORKS_TEST_PG_ALLOW_ROLE_ADMIN: YES_CREATE_DISPOSABLE_TEST_ROLE
+          EVENTWORKS_TEST_PG_RUNTIME_ROLE: ew_runtime
+          EVENTWORKS_TEST_PG_MIGRATOR_DSN: postgres://ew_migrator:ci_disposable_mig_pw_01@127.0.0.1:15432/eventworks_ci_test?sslmode=disable
+          EVENTWORKS_TEST_PG_RUNTIME_DSN: postgres://ew_runtime:ci_disposable_run_pw_01@127.0.0.1:15432/eventworks_ci_test?sslmode=disable
+        run: |
+          ./scripts/ci/run-go-suite.sh \
+            --suite postgres-integration \
+            --job postgres-integration \
+            --out-dir ci-evidence \
+            --fixture "${EW_CI_PG_IMAGE}" \
+            -- -p 1 -run '^(TestPostgres|TestPR06)' ./internal/adapter/outbound/postgres ./internal/bootstrap
+      - name: Cleanup disposable PostgreSQL container
+        if: always()
+        run: docker rm -f ew-ci-postgres >/dev/null 2>&1 || true
+      - name: Upload postgres-integration evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-postgres-integration
+          path: |
+            ci-evidence/postgres-integration.json
+            ci-evidence/postgres-integration.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  kafka-integration:
+    name: kafka-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      EW_CI_PG_IMAGE: postgres:16.13
+      EW_CI_PG_CONTAINER: ew-ci-kafka-pg
+      EW_CI_PG_PORT: "15433"
+      EW_CI_PG_DB: eventworks_kafka_test
+      EW_CI_KAFKA_IMAGE: apache/kafka:3.9.0
+      EW_CI_KAFKA_PORT: "19092"
+      EW_CI_KAFKA_ACL_PORT: "19094"
+      EW_CI_KAFKA_TOPIC: eventworks.test.ci.v1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Provision disposable PostgreSQL 16.13 and Kafka 3.9.0 KRaft fixtures
+        run: |
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          ./scripts/ci/setup-pg-fixture.sh
+          ./scripts/ci/setup-kafka-fixture.sh
+      - name: Run mandatory serialized Kafka E2E, ACK-before-T7 SIGKILL and ACL suite
+        env:
+          EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE: YES_DROP_EVENTWORKS_TEST_SCHEMA
+          EVENTWORKS_TEST_PG_RUNTIME_ROLE: ew_runtime
+          EVENTWORKS_TEST_PG_MIGRATOR_DSN: postgres://ew_migrator:ci_disposable_mig_pw_01@127.0.0.1:15433/eventworks_kafka_test?sslmode=disable
+          EVENTWORKS_TEST_PG_RUNTIME_DSN: postgres://ew_runtime:ci_disposable_run_pw_01@127.0.0.1:15433/eventworks_kafka_test?sslmode=disable
+          EVENTWORKS_TEST_KAFKA_ALLOW_ISOLATED: YES_ISOLATED_TEST_KAFKA
+          EVENTWORKS_TEST_KAFKA_BROKERS: 127.0.0.1:19092
+          EVENTWORKS_TEST_KAFKA_TOPIC: eventworks.test.ci.v1
+          EVENTWORKS_TEST_KAFKA_ACL_BROKERS: 127.0.0.1:19094
+          EVENTWORKS_TEST_KAFKA_ACL_DENIED_TOPIC: eventworks.test.acl.denied.v1
+        run: |
+          ./scripts/ci/run-go-suite.sh \
+            --suite kafka-integration \
+            --job kafka-integration \
+            --out-dir ci-evidence \
+            --fixture "${EW_CI_PG_IMAGE}" \
+            --fixture "${EW_CI_KAFKA_IMAGE}" \
+            -- -p 1 -run '^TestPR05' ./internal/bootstrap
+      - name: Cleanup disposable Kafka and PostgreSQL containers
+        if: always()
+        run: docker rm -f ew-ci-kafka ew-ci-kafka-acl ew-ci-kafka-pg >/dev/null 2>&1 || true
+      - name: Upload kafka-integration evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-kafka-integration
+          path: |
+            ci-evidence/kafka-integration.json
+            ci-evidence/kafka-integration.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  deployment-conformance:
+    name: deployment-conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Verify mandatory deployment tools (kubectl, docker compose, kubeconform v0.7.0)
+        run: |
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          command -v kubectl >/dev/null 2>&1 || { echo "FATAL: kubectl missing on runner" >&2; exit 1; }
+          command -v docker >/dev/null 2>&1 || { echo "FATAL: docker missing on runner" >&2; exit 1; }
+          kubectl version --client
+          docker compose version
+          GOBIN="${RUNNER_TEMP}/ci-tools" go install github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0
+          echo "${RUNNER_TEMP}/ci-tools" >> "${GITHUB_PATH}"
+      - name: Render Kustomize targets and validate Kubernetes schemas strictly with kubeconform
+        run: |
+          for target in deploy/kubernetes/base deploy/kubernetes/migrate deploy/kubernetes/overlays/dev deploy/kubernetes/overlays/staging; do
+            echo "=== Rendering & validating ${target} ==="
+            kubectl kustomize "${target}" | kubeconform -strict -summary -kubernetes-version 1.31.0
+          done
+      - name: Run mandatory deployment conformance, deploycheck (F06-B/C/D) and loadgen suites
+        run: |
+          KUBECTL_VER="$(kubectl version --client -o json | grep -o '"gitVersion":"[^"]*"' | head -n 1 || echo 'kubectl')"
+          COMPOSE_VER="$(docker compose version --short || echo 'compose')"
+          ./scripts/ci/run-go-suite.sh \
+            --suite deployment-conformance \
+            --job deployment-conformance \
+            --out-dir ci-evidence \
+            --tool "kubectl=${KUBECTL_VER}" \
+            --tool "docker_compose=${COMPOSE_VER}" \
+            --tool "kubeconform=v0.7.0" \
+            -- -race ./internal/archtest ./tools/deploycheck ./tools/loadgen
+      - name: Upload deployment-conformance evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-deployment-conformance
+          path: |
+            ci-evidence/deployment-conformance.json
+            ci-evidence/deployment-conformance.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  container-smoke:
+    name: container-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Build candidate Dockerfile and execute Foundation & migration CLI smoke assertions
+        run: |
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          ./scripts/ci/container-smoke.sh
+      - name: Upload container-smoke evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-container-smoke
+          path: |
+            ci-evidence/container-smoke.json
+            ci-evidence/container-smoke.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  ci-required:
+    name: ci-required
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - go-check
+      - go-race
+      - contract-check
+      - dependency-security
+      - postgres-integration
+      - kafka-integration
+      - deployment-conformance
+      - container-smoke
+    env:
+      GOTOOLCHAIN: local
+      NEEDS_JSON: ${{ toJSON(needs) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Download all job evidence artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        continue-on-error: true
+        with:
+          pattern: evidence-*
+          path: ci-evidence-all
+      - name: Enforce mandatory CI jobs and structured evidence integrity
+        run: |
+          mkdir -p ci-evidence
+          printf '%s\n' "${NEEDS_JSON}" > "${RUNNER_TEMP}/ci-needs.json"
+          GATE_EXIT=0
+          go run ./tools/testevidence aggregate \
+            --manifest ci/mandatory-tests.json \
+            --needs-json "@${RUNNER_TEMP}/ci-needs.json" \
+            --evidence-dir ci-evidence-all \
+            --expected-commit "${GITHUB_SHA}" \
+            --out-json ci-evidence/ci-required.json \
+            --out-md ci-evidence/ci-required.md || GATE_EXIT=$?
+          if [[ -f ci-evidence/ci-required.md ]]; then
+            cat ci-evidence/ci-required.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${GATE_EXIT}"
+      - name: Upload aggregate ci-required evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-ci-required
+          path: |
+            ci-evidence/ci-required.json
+            ci-evidence/ci-required.md
+          retention-days: 14
+          if-no-files-found: warn
