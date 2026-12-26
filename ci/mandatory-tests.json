@@ -1,0 +1,233 @@
+{
+  "schema_version": 1,
+  "description": "Machine-readable mandatory test manifest and optional-skip classification for EventWorks CIH-PR01 automated qualification gates.",
+  "required_ci_jobs": [
+    "go-check",
+    "go-race",
+    "contract-check",
+    "dependency-security",
+    "postgres-integration",
+    "kafka-integration",
+    "deployment-conformance",
+    "container-smoke"
+  ],
+  "suites": {
+    "go-check": {
+      "scope": "fast-unit-and-architecture-without-live-fixtures",
+      "required_packages": [
+        "github.com/PenHsuanWang/event-works/cmd/eventworks",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/authjwt",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/httpapi",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/kafka",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/schema",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/telemetry",
+        "github.com/PenHsuanWang/event-works/internal/application",
+        "github.com/PenHsuanWang/event-works/internal/application/execution",
+        "github.com/PenHsuanWang/event-works/internal/application/publication",
+        "github.com/PenHsuanWang/event-works/internal/archtest",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap",
+        "github.com/PenHsuanWang/event-works/internal/config",
+        "github.com/PenHsuanWang/event-works/internal/domain",
+        "github.com/PenHsuanWang/event-works/internal/processor/passthrough",
+        "github.com/PenHsuanWang/event-works/internal/processor/transform",
+        "github.com/PenHsuanWang/event-works/tools/deploycheck",
+        "github.com/PenHsuanWang/event-works/tools/doccheck",
+        "github.com/PenHsuanWang/event-works/tools/loadgen",
+        "github.com/PenHsuanWang/event-works/tools/testevidence"
+      ],
+      "mandatory_tests": [
+        "github.com/PenHsuanWang/event-works/cmd/eventworks::TestRunCLIDispatchAndCommandRejection",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/authjwt::TestJWTVerifierAccessTokenPolicyAndSecurityMatrix",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/authjwt::TestJWKSRedirectTrustBoundaryAndMalformedDocs",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/authjwt::TestJWKSRefreshCoordinationCooldownCancellationAndExpiry",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/httpapi::TestRoutes",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/httpapi::TestLiveFoundationRouterDoesNotExposeBusinessJobs",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/httpapi::TestF02AExplicitPublicFailureCodeAllowlist",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/kafka::TestKafkaConfigSecurityAndRedaction",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/kafka::TestKafkaProducerRejectsUnauthorizedTopicAndOversizedValueBeforeDial",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestApprovedRuntimePrivilegeMatrixConsistency",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestF05BAndF11DestructiveIntegrationGuard",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestF08ALiveDBIdentityNegativeControls",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/schema::TestReferenceInputAndOutputSchemas",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/telemetry::TestF04BExactMaximumApplicationMetricSeriesBudget",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/telemetry::TestProtectedDiagnosticsServerPolicyTLSAndCompletePprofBounds",
+        "github.com/PenHsuanWang/event-works/internal/application::TestDecisionSPerGrantScopeEquivalenceAndAntiEscalation",
+        "github.com/PenHsuanWang/event-works/internal/application::TestDecisionTCursorIntegrityAndTraceParentAndRetryValidation",
+        "github.com/PenHsuanWang/event-works/internal/application/execution::TestWorkerF01TimeoutCancellationLeaseLossAndF06Reconciliation",
+        "github.com/PenHsuanWang/event-works/internal/application/publication::TestF13RelayPoolDispatchesCommittedClaimsWhenIsolationFails",
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestRepositoryArchitectureConformance",
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestDependencyPolicyPositiveAndNegativeFixtures",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestF04IntegrationTestIsolationGuards",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestF11KafkaDialerRejectsMetadataAdvertisedEndpoints",
+        "github.com/PenHsuanWang/event-works/internal/domain::TestJobTransitionMatrix",
+        "github.com/PenHsuanWang/event-works/internal/domain::TestPublicationTransitionMatrixAndGuardHardening",
+        "github.com/PenHsuanWang/event-works/internal/processor/passthrough::TestPassThroughValidPayloadsAndNumericFidelity",
+        "github.com/PenHsuanWang/event-works/internal/processor/transform::TestTransformReferenceAndNumericFidelity",
+        "github.com/PenHsuanWang/event-works/tools/doccheck::TestRepositoryKnowledge",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF01LoadgenMatchesRealAdmissionParserHandlerSchemaAndProcessors",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation",
+        "github.com/PenHsuanWang/event-works/tools/testevidence::TestVerifyAndAggregateGates"
+      ],
+      "allowed_optional_skips": [
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgres*",
+          "reason": "Requires live disposable PostgreSQL 16.13 fixture; enforced as mandatory in postgres-integration job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05*",
+          "reason": "Requires live disposable PostgreSQL + Kafka KRaft fixture; enforced as mandatory in kafka-integration job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR06*",
+          "reason": "Requires live disposable PostgreSQL fixture; enforced as mandatory in postgres-integration job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/archtest::TestPR07*",
+          "reason": "Requires kubectl/docker compose on PATH; enforced as mandatory in deployment-conformance job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/tools/deploycheck::TestF06*",
+          "reason": "Requires kubectl/docker compose on PATH; enforced as mandatory in deployment-conformance job."
+        }
+      ]
+    },
+    "go-race": {
+      "scope": "race-detector-unit-and-architecture-without-live-fixtures",
+      "required_packages": [
+        "github.com/PenHsuanWang/event-works/cmd/eventworks",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/authjwt",
+        "github.com/PenHsuanWang/event-works/internal/adapter/inbound/httpapi",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/kafka",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/schema",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/telemetry",
+        "github.com/PenHsuanWang/event-works/internal/application",
+        "github.com/PenHsuanWang/event-works/internal/application/execution",
+        "github.com/PenHsuanWang/event-works/internal/application/publication",
+        "github.com/PenHsuanWang/event-works/internal/archtest",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap",
+        "github.com/PenHsuanWang/event-works/internal/config",
+        "github.com/PenHsuanWang/event-works/internal/domain",
+        "github.com/PenHsuanWang/event-works/internal/processor/passthrough",
+        "github.com/PenHsuanWang/event-works/internal/processor/transform",
+        "github.com/PenHsuanWang/event-works/tools/deploycheck",
+        "github.com/PenHsuanWang/event-works/tools/doccheck",
+        "github.com/PenHsuanWang/event-works/tools/loadgen",
+        "github.com/PenHsuanWang/event-works/tools/testevidence"
+      ],
+      "mandatory_tests": [
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/telemetry::TestPrometheusMetricsCardinalityConcurrencyAndSeriesBudget",
+        "github.com/PenHsuanWang/event-works/internal/application::TestProcessorRegistryConcurrentReads",
+        "github.com/PenHsuanWang/event-works/internal/application/execution::TestAdmissionF06AdvancedStateReconcileAndF07ConcurrentReplayDuringValidation",
+        "github.com/PenHsuanWang/event-works/internal/application/publication::TestRelayPoolRespectsFixedSlotBoundAndCleanlyJoins",
+        "github.com/PenHsuanWang/event-works/internal/processor/passthrough::TestPassThroughConcurrency",
+        "github.com/PenHsuanWang/event-works/internal/processor/transform::TestTransformMutableOwnershipCancellationAndConcurrency",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation",
+        "github.com/PenHsuanWang/event-works/tools/testevidence::TestVerifyAndAggregateGates"
+      ],
+      "allowed_optional_skips": [
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgres*",
+          "reason": "Requires live disposable PostgreSQL 16.13 fixture; enforced as mandatory in postgres-integration job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05*",
+          "reason": "Requires live disposable PostgreSQL + Kafka KRaft fixture; enforced as mandatory in kafka-integration job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR06*",
+          "reason": "Requires live disposable PostgreSQL fixture; enforced as mandatory in postgres-integration job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/internal/archtest::TestPR07*",
+          "reason": "Requires kubectl/docker compose on PATH; enforced as mandatory in deployment-conformance job."
+        },
+        {
+          "pattern": "github.com/PenHsuanWang/event-works/tools/deploycheck::TestF06*",
+          "reason": "Requires kubectl/docker compose on PATH; enforced as mandatory in deployment-conformance job."
+        }
+      ]
+    },
+    "postgres-integration": {
+      "scope": "real-postgresql-16.13-disposable-integration",
+      "required_packages": [
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap"
+      ],
+      "mandatory_tests": [
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF01ProcessingDeadlineAndLastAttempt",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF02T4PinnedRevisionIntegrity",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF03CapacityReconciliationAndFailClosedGate",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF05PairedStateAndArtifactIntegrity",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF06ExactAmbiguousReconciliation",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF07RenewalLockWait",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF08RenewalLockWaitAndLastAttemptSuccess",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF09SharedDurableCapacityIntegrityGate",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF09ConfigSetFencingAndScopedClaimEligibility",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF10IndependentReservationAndArtifactReconciliation",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresF13CorruptPublicationIsolationOutcomes",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresQ04EMigrationsAndLeastPrivilegeRoles",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresWP02ImmutablePipelineRevisions",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresQ04ADurableAdmissionAndIdempotency",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresQ04BCapacityAccountingAndReconciliation",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresQ04CFencedClaimsRenewalsAndReaper",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresQ04DEndToEndAtomicOutboxAndFaultInjection",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresPR05PublicationT6T7T8T9AndIntegrityGate",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresPR06Migration0005PrivilegesAndExplainPlans",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresPR06OverviewSnapshotAndAuditReconciliation",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresPR07ApplyMigrationsAndGrants",
+        "github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres::TestPostgresPR07ApplyMigrationsAndGrants/inherited_unsafe_object_privilege_disposable_role",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR06Q06AAndQ06BRealPostgreSQLAndHTTPAndTelemetry",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR06F03DiagnosticsTLSStartupActivationAtomicityAndLifecycle"
+      ],
+      "allowed_optional_skips": []
+    },
+    "kafka-integration": {
+      "scope": "real-kafka-3.9.0-kraft-and-postgresql-16.13-e2e-integration",
+      "required_packages": [
+        "github.com/PenHsuanWang/event-works/internal/bootstrap"
+      ],
+      "mandatory_tests": [
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05RealKafkaQ05AAndQ05B",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05RealSubprocessKillACKBeforeT7",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05FullEndToEndHTTPAndDefaultOffActivation",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F01StartupPipelineActivationConsistency",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F02BusinessAdmissionReadiness",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F03ActiveDrainStopClaimAndGraceExpiry",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F08KafkaResponseStallBufferPressureOutageAndACL",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F08KafkaResponseStallBufferPressureOutageAndACL/real_broker_acl_denial",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F09LiveStaleRunningInstanceReadinessAndAdmissionFence",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F10ShutdownResourceErrorsAndBoundedBudget",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F10SubprocessBoundedTerminationOnNoncooperativeProcessor",
+        "github.com/PenHsuanWang/event-works/internal/bootstrap::TestPR05F12DirectActiveHTTPAndKafkaACKDrainAndProduceStall"
+      ],
+      "allowed_optional_skips": []
+    },
+    "deployment-conformance": {
+      "scope": "offline-compose-kustomize-kubeconform-deploycheck-loadgen-conformance",
+      "required_packages": [
+        "github.com/PenHsuanWang/event-works/internal/archtest",
+        "github.com/PenHsuanWang/event-works/tools/deploycheck",
+        "github.com/PenHsuanWang/event-works/tools/loadgen"
+      ],
+      "mandatory_tests": [
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestRepositoryArchitectureConformance",
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestDependencyPolicyPositiveAndNegativeFixtures",
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestPR07DockerfileAndDockerignoreHardening",
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestPR07ComposeApplicationOnlyReleaseArtifactAndCAMounts",
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestPR07RenderedKubernetesManifestsSecurityAndIsolation",
+        "github.com/PenHsuanWang/event-works/internal/archtest::TestPR07EffectiveReleasePreflightF03F06F08",
+        "github.com/PenHsuanWang/event-works/tools/deploycheck::TestF06BAndF06CEffectivePreflightBindingTopologyAndYAMLBounds",
+        "github.com/PenHsuanWang/event-works/tools/deploycheck::TestF06DEntrypointSingleContainerAndMountOverlapRejection",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF01LoadgenMatchesRealAdmissionParserHandlerSchemaAndProcessors",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF04TargetBoundaryAndUniqueRunID",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF04RedirectMalformedDTOUnknownPreservationAndWarmupStop",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF05AuthoritativeT7TimelineMeasurementWindowAndStorageEstimator",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF04AAndF05AQualificationStatesSubsecondPrecisionAndBoundaries",
+        "github.com/PenHsuanWang/event-works/tools/loadgen::TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation"
+      ],
+      "allowed_optional_skips": []
+    }
+  }
+}
