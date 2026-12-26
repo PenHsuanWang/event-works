@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_baseline": "3475eb40d184ab5e3f8e2dacdd42c1a7eada4274",
-  "note": "EW-PR07 PR07-A deployment engineering candidate on test/ew-pr07-production-qualification based on merged EW-PR06 master 3475eb40d184ab5e3f8e2dacdd42c1a7eada4274 (tree df15d1bfe6b35df2eeda569438ad72d3e2595239). Preserves Decisions A-W, Go 1.27.5, PostgreSQL schema version 5 (migrations 0001-0005 byte-for-byte), and zero new Go dependencies. Implements Decisions X, Y, Z-1, AA, and AB: single-executable `eventworks migrate` CLI with dedicated EVENTWORKS_MIGRATOR_DSN, recursive pg_auth_members runtime-role verification, and transactional least-privilege grants; hardened Dockerfile/dockerignore and scripts/release-preflight.sh digest/placeholder gate; application-only Compose overrides (stop_grace_period: 35s) and Kustomize deploy/kubernetes/{base,migrate,overlays/{dev,staging}} with Restricted PSS, replicas: 1 Recreate strategy, and separate migration Job/NetworkPolicy; offline Kustomize & deployment conformance tests; stdlib tools/loadgen harness with target safety and Z-1 storage pre-estimation; Z-1 backup/restore and deployment runbooks. Live PR07-B container/Kubernetes/external-infra/load qualification remains pending authorized infrastructure.",
+  "source_baseline": "6ae97f44238e49bd437e323f35f5a898362b6291",
+  "note": "CIH-PR01 automated CI and qualification hardening candidate on ci/harden-automated-qualification based on merged EW-PR07 master 6ae97f44238e49bd437e323f35f5a898362b6291 (tree 4097806176da847a4381d530aaaaef93bba8e0a2). Preserves Decisions A-AB, Go 1.27.5, PostgreSQL schema version 5 (migrations 0001-0005 byte-for-byte), and zero new Go dependencies. Implements 8 parallel automatic CI jobs (go-check, go-race, contract-check, dependency-security, postgres-integration, kafka-integration, deployment-conformance, container-smoke) plus stable ci-required aggregate gate, pure-stdlib tools/testevidence + ci/mandatory-tests.json strict accounting, F06-D deploycheck hardening (Compose entrypoint, single-container topology, overlapping mounts), disposable PG 16.13 / Kafka 3.9.0 KRaft / container-smoke scripts, and hardened manual release qualification workflow (Syft v1.26.1, Trivy v0.62.1, persistent broker restart). Remote CI workflow execution and live PR07-B external infrastructure gates remain pending.",
   "components": [
     {
       "id": "CMP-ENTRY",
@@ -217,6 +217,7 @@
         "TestPR07RenderedKubernetesManifestsSecurityAndIsolation",
         "TestPR07EffectiveReleasePreflightF03F06F08",
         "TestF06BAndF06CEffectivePreflightBindingTopologyAndYAMLBounds",
+        "TestF06DEntrypointSingleContainerAndMountOverlapRejection",
         "TestF04BEvidenceSeparationThroughputTimeBasisAndAmbiguous5xxReconciliation"
       ],
       "target_paths": [],
@@ -227,15 +228,28 @@
     },
     {
       "id": "CMP-CI",
-      "status": "configured",
+      "status": "implemented",
       "actual_paths": [
         ".github/workflows/ci.yml",
-        ".github/workflows/qualification.yml"
+        ".github/workflows/qualification.yml",
+        "ci/mandatory-tests.json",
+        "scripts/ci/run-go-suite.sh",
+        "scripts/ci/setup-pg-fixture.sh",
+        "scripts/ci/setup-kafka-fixture.sh",
+        "scripts/ci/container-smoke.sh",
+        "tools/testevidence/main.go",
+        "docs/engineering/ci-qualification.md"
       ],
-      "test_paths": [],
-      "symbols": [],
+      "test_paths": [
+        "tools/testevidence/main_test.go"
+      ],
+      "symbols": [
+        "VerifyGoTestEvents",
+        "EvaluateAggregateGate",
+        "TestVerifyAndAggregateGates"
+      ],
       "target_paths": [],
-      "contract": "docs/verification.md",
+      "contract": "docs/engineering/ci-qualification.md",
       "requirements": [
         "R-09",
         "R-12"
