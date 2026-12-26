@@ -44,7 +44,9 @@ GO_CMD=(go test -count=1 -json)
 if [[ -n "${COVER_FILE}" ]]; then
   GO_CMD+=(-coverprofile="${COVER_FILE}")
 fi
-GO_CMD+=("${EXTRA_TEST_ARGS[@]}")
+if [[ ${#EXTRA_TEST_ARGS[@]} -gt 0 ]]; then
+  GO_CMD+=("${EXTRA_TEST_ARGS[@]}")
+fi
 
 # Preserve exact go test exit code; never mask via pipe/tee.
 TEST_EXIT=0
@@ -68,12 +70,16 @@ VERIFY_CMD=(
 if [[ -n "${COVER_FILE}" && -f "${COVER_FILE}" ]]; then
   VERIFY_CMD+=(--coverage-file "${COVER_FILE}")
 fi
-for f in "${FIXTURES[@]}"; do
-  VERIFY_CMD+=(--fixture "${f}")
-done
-for t in "${TOOLS[@]}"; do
-  VERIFY_CMD+=(--tool "${t}")
-done
+if [[ ${#FIXTURES[@]} -gt 0 ]]; then
+  for f in "${FIXTURES[@]}"; do
+    VERIFY_CMD+=(--fixture "${f}")
+  done
+fi
+if [[ ${#TOOLS[@]} -gt 0 ]]; then
+  for t in "${TOOLS[@]}"; do
+    VERIFY_CMD+=(--tool "${t}")
+  done
+fi
 
 VERIFY_EXIT=0
 "${VERIFY_CMD[@]}" || VERIFY_EXIT=$?
