@@ -1,0 +1,37 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: eventworks-migrate
+  annotations:
+    # Strictly narrower than runtime NetworkPolicy: PostgreSQL + DNS only.
+    # Zero ingress, zero Kafka, zero OIDC, zero OTLP access.
+    eventworks.io/network-boundary: "postgresql-and-dns-only"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: eventworks
+      app.kubernetes.io/component: migrate
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # External PostgreSQL 16+ only (replace RFC 5737 template CIDR in environment overlay).
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.10/32
+      ports:
+        - protocol: TCP
+          port: 5432

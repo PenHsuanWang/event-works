@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Synthetic staging overlay template (*.example.invalid).
+# Activates the business profile explicitly (EVENTWORKS_BUSINESS_ENABLED=true)
+# with mandatory Kubernetes Secret refs and single-replica Recreate rollout.
+#
+# Pre-deployment requirement (Decision Y):
+#   1. Run scripts/release-preflight.sh on verified digest-pinned image & overlay.
+#   2. Execute deploy/kubernetes/migrate Job and wait for confirmed completion.
+#   3. Deploy Foundation profile (overlays/dev) and verify /healthz & /readyz.
+#   4. Apply approved staging overlay with real operator-managed Secrets and CIDRs.
+namespace: eventworks-staging
+
+resources:
+  - ../../base
+
+patches:
+  - path: deployment-patch.yaml

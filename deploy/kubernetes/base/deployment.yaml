@@ -1,0 +1,142 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eventworks
+  labels:
+    app.kubernetes.io/component: runtime
+spec:
+  # Single-replica default with no-overlap Recreate strategy until single-replica
+  # and controlled two-replica fenced qualification succeed (Decisions Y & AB).
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: eventworks
+      app.kubernetes.io/component: runtime
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: eventworks
+        app.kubernetes.io/component: runtime
+    spec:
+      serviceAccountName: eventworks
+      automountServiceAccountToken: false
+      # 40s provides a 15s margin above the candidate 25s ShutdownTimeout (Decision Y).
+      # Operators MUST increase terminationGracePeriodSeconds if shutdown_timeout_seconds rises.
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: eventworks
+          # Template digest placeholder — intentionally fails release-preflight.sh
+          # until replaced with a verified immutable image digest.
+          image: ghcr.io/OWNER/event-works@sha256:REPLACE_ME_WITH_VERIFIED_IMAGE_DIGEST
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: EVENTWORKS_HTTP_ADDR
+              value: ":8080"
+            # Default-off Foundation profile; activate explicitly in approved overlays
+            # only after pre-deployment migration and Foundation health checks pass.
+            - name: EVENTWORKS_BUSINESS_ENABLED
+              value: "false"
+            - name: EVENTWORKS_CONFIG_FILE
+              value: "/etc/eventworks/config/config.json"
+            - name: EVENTWORKS_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: database_dsn
+                  optional: true
+            - name: EVENTWORKS_KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: kafka_sasl_username
+                  optional: true
+            - name: EVENTWORKS_KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: kafka_sasl_password
+                  optional: true
+            - name: EVENTWORKS_CURSOR_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-runtime-secrets
+                  key: cursor_hmac_secret
+                  optional: true
+          # Experimental unqualified starting points (Decision AA); NOT production sizing.
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/eventworks/config
+              readOnly: true
+            - name: schemas
+              mountPath: /etc/eventworks/schemas
+              readOnly: true
+            # Optional private CA bundle mount (F06): absent ConfigMap is harmless;
+            # when provisioned, certificates appear read-only at /etc/eventworks/certs/.
+            - name: ca-bundle
+              mountPath: /etc/eventworks/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: eventworks-config
+            defaultMode: 0444
+        - name: schemas
+          configMap:
+            name: eventworks-schemas
+            defaultMode: 0444
+        - name: ca-bundle
+          configMap:
+            name: eventworks-ca-bundle
+            defaultMode: 0444
+            optional: true

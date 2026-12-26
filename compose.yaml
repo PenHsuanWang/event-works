@@ -1,12 +1,28 @@
+# EventWorks Application-Only Docker Compose — Local Development Foundation Profile (default-off).
+#
+# Preserves health-only Foundation mode (EVENTWORKS_BUSINESS_ENABLED=false) with
+# zero PostgreSQL or Kafka infrastructure containers, and retains `build: .` for
+# local developer convenience.
+#
+# For release deployment/qualification using ONE verified immutable @sha256 image
+# digest without implicit rebuilds, use `compose.release.yaml` (Decision X / F03).
+#
+# stop_grace_period (35s) provides a 10s margin over the candidate 25s business
+# ShutdownTimeout (DEP-02). Operators MUST increase stop_grace_period if
+# runtime.shutdown_timeout_seconds is raised above 25s.
 services:
   eventworks:
+    image: "${EVENTWORKS_IMAGE:-eventworks:local}"
     build: .
+    user: "65532:65532"
     environment:
       EVENTWORKS_HTTP_ADDR: ":8080"
+      EVENTWORKS_BUSINESS_ENABLED: "false"
     ports:
       - "127.0.0.1:8080:8080"
     read_only: true
-    cap_drop: [ALL]
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
-    stop_grace_period: 15s
+    stop_grace_period: 35s

@@ -89,39 +89,8 @@ func resetAndMigrate(t *testing.T, env pgEnv) (*pgxpool.Pool, *postgres.Store) {
 	}
 	t.Cleanup(migPool.Close)
 
-	// F05-B & F11: Verify live database identity, effective port, distinct roles, AND
-	// PostgreSQL isolation marker on BOTH migrator and runtime connections BEFORE DROP SCHEMA.
-	verifyLiveConn := func(label string, pool *pgxpool.Pool, wantUser string) int {
-		var actualDB, actualUser string
-		var srvPort int
-		var dbComment *string
-		if err := pool.QueryRow(ctx, `
-			SELECT current_database(), current_user, COALESCE(inet_server_port(), 0), shobj_description(oid, 'pg_database')
-			FROM pg_database
-			WHERE datname = current_database()`,
-		).Scan(&actualDB, &actualUser, &srvPort, &dbComment); err != nil {
-			t.Fatalf("F11 verify live %s connection identity: %v", label, err)
-		}
-		if actualDB != env.target.Database || actualUser != wantUser || dbComment == nil || *dbComment != disposableDBCommentTag {
-			gotComment := "<nil>"
-			if dbComment != nil {
-				gotComment = *dbComment
-			}
-			t.Fatalf("F11 refused destructive reset (%s): db=%q (want %q), user=%q (want %q), comment=%q (want %q)",
-				label, actualDB, env.target.Database, actualUser, wantUser, gotComment, disposableDBCommentTag)
-		}
-		return srvPort
-	}
-	migPort := verifyLiveConn("migrator", migPool, env.target.MigratorUser)
-	rtCheckPool, err := postgres.OpenPool(ctx, testPGConfig(env.runtimeDSN))
-	if err != nil {
-		t.Fatalf("F11 open runtime check pool: %v", err)
-	}
-	rtPort := verifyLiveConn("runtime", rtCheckPool, env.target.RuntimeUser)
-	rtCheckPool.Close()
-	if migPort != rtPort {
-		t.Fatalf("F11 refused destructive reset: live migrator port (%d) != runtime port (%d)", migPort, rtPort)
-	}
+	// F05-B, F11, F08-A: Authoritative live DB identity, role, port, and disposable-sentinel check.
+	verifyLiveDisposableTarget(t, ctx, env, migPool)
 
 	if _, err := migPool.Exec(ctx, `DROP SCHEMA IF EXISTS eventworks CASCADE`); err != nil {
 		t.Fatalf("drop eventworks schema: %v", err)

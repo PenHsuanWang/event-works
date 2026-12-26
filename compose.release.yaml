@@ -1,0 +1,27 @@
+# EventWorks Application-Only Docker Compose — Release Artifact Base (F03).
+#
+# Consumes ONE reviewed, digest-pinned application image artifact without any
+# implicit `build:` step so Foundation qualification, Business deployment, and
+# Migration Compose all execute the exact same verified image digest:
+#   Foundation: docker compose -f compose.release.yaml up -d
+#   Business:   docker compose -f compose.release.yaml -f compose.business.yaml up -d
+#   With CA:    docker compose -f compose.release.yaml -f compose.business.yaml -f compose.ca.runtime.yaml up -d
+#   Migration:  docker compose -f compose.migrate.yaml run --rm eventworks-migrate
+#
+# Application-only topology: zero PostgreSQL or Kafka containers.
+services:
+  eventworks:
+    image: "${EVENTWORKS_IMAGE:?EVENTWORKS_IMAGE must be set to a verified immutable @sha256 release image digest}"
+    pull_policy: if_not_present
+    user: "65532:65532"
+    environment:
+      EVENTWORKS_HTTP_ADDR: ":8080"
+      EVENTWORKS_BUSINESS_ENABLED: "false"
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s

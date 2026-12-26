@@ -1,9 +1,9 @@
 SHELL := /bin/sh
 .PHONY: fmt fmt-check vet test race build check run tidy
 fmt:
-	gofmt -w cmd internal
+	gofmt -w cmd internal tools
 fmt-check:
-	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
+	@test -z "$$(gofmt -l cmd internal tools)" || { gofmt -l cmd internal tools; exit 1; }
 vet:
 	go vet ./...
 test:

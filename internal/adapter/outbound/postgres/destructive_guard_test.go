@@ -1,16 +1,21 @@
 package postgres_test
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PenHsuanWang/event-works/internal/adapter/outbound/postgres"
 )
 
 const (
 	destructiveOptInEnv    = "EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE"
 	destructiveOptInToken  = "YES_DROP_EVENTWORKS_TEST_SCHEMA"
+	roleAdminOptInEnv      = "EVENTWORKS_TEST_PG_ALLOW_ROLE_ADMIN"
+	roleAdminOptInToken    = "YES_CREATE_DISPOSABLE_TEST_ROLE"
 	disposableDBCommentTag = "eventworks_disposable_test_db"
 )
 
@@ -93,6 +98,82 @@ func validateDestructiveTestEnv(optIn, migratorDSN, runtimeDSN, expectedRuntimeR
 	}, nil
 }
 
+// validateLiveDBIdentity verifies observed live PostgreSQL server identity
+// values against the expected disposable test target (F08-A).
+func validateLiveDBIdentity(
+	target validatedDestructiveTarget,
+	label string,
+	actualDB string,
+	actualUser string,
+	actualPort int,
+	actualComment *string,
+	expectedUser string,
+	referencePort int,
+) error {
+	if actualDB != target.Database {
+		return fmt.Errorf("F08-A refused destructive reset (%s): live db=%q (want %q)", label, actualDB, target.Database)
+	}
+	if actualUser != expectedUser {
+		return fmt.Errorf("F08-A refused destructive reset (%s): live user=%q (want %q)", label, actualUser, expectedUser)
+	}
+	if actualComment == nil || *actualComment != disposableDBCommentTag {
+		got := "<nil>"
+		if actualComment != nil {
+			got = *actualComment
+		}
+		return fmt.Errorf("F08-A refused destructive reset (%s): live db comment=%q (want %q)", label, got, disposableDBCommentTag)
+	}
+	if actualPort <= 0 {
+		return fmt.Errorf("F08-A refused destructive reset (%s): invalid live server port %d", label, actualPort)
+	}
+	if referencePort > 0 && actualPort != referencePort {
+		return fmt.Errorf("F08-A refused destructive reset (%s): live server port (%d) != reference port (%d)", label, actualPort, referencePort)
+	}
+	return nil
+}
+
+// verifyLiveDisposableTarget enforces the authoritative F05-B / F11 / F08-A live
+// database identity, role, port, and disposable-sentinel check across every
+// provided migrator pool AND a live runtime connection BEFORE any DROP SCHEMA.
+func verifyLiveDisposableTarget(t *testing.T, ctx context.Context, env pgEnv, migratorPools ...*pgxpool.Pool) {
+	t.Helper()
+	if len(migratorPools) == 0 {
+		t.Fatalf("F08-A verifyLiveDisposableTarget requires at least one migrator pool")
+	}
+
+	checkPool := func(label string, pool *pgxpool.Pool, wantUser string, refPort int) int {
+		var actualDB, actualUser string
+		var srvPort int
+		var dbComment *string
+		if err := pool.QueryRow(ctx, `
+			SELECT current_database(), current_user, COALESCE(inet_server_port(), 0), shobj_description(oid, 'pg_database')
+			FROM pg_database
+			WHERE datname = current_database()`,
+		).Scan(&actualDB, &actualUser, &srvPort, &dbComment); err != nil {
+			t.Fatalf("F08-A verify live %s connection identity: %v", label, err)
+		}
+		if err := validateLiveDBIdentity(env.target, label, actualDB, actualUser, srvPort, dbComment, wantUser, refPort); err != nil {
+			t.Fatalf("%v", err)
+		}
+		return srvPort
+	}
+
+	refPort := 0
+	for i, mp := range migratorPools {
+		p := checkPool(fmt.Sprintf("migrator[%d]", i), mp, env.target.MigratorUser, refPort)
+		if refPort == 0 {
+			refPort = p
+		}
+	}
+
+	rtCheckPool, err := postgres.OpenPool(ctx, testPGConfig(env.runtimeDSN))
+	if err != nil {
+		t.Fatalf("F08-A open runtime check pool: %v", err)
+	}
+	defer rtCheckPool.Close()
+	_ = checkPool("runtime", rtCheckPool, env.target.RuntimeUser, refPort)
+}
+
 func TestF05BAndF11DestructiveIntegrationGuard(t *testing.T) {
 	validMig := "postgres://ew_migrator:pw@127.0.0.1:55432/eventworks_test?sslmode=disable"
 	validRun := "postgres://ew_runtime:pw@127.0.0.1:55432/eventworks_test?sslmode=disable"
@@ -129,6 +210,46 @@ func TestF05BAndF11DestructiveIntegrationGuard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := validateDestructiveTestEnv(tc.optIn, tc.mig, tc.run, tc.role); err == nil {
 				t.Fatalf("%s: expected destructive guard rejection", tc.name)
+			}
+		})
+	}
+}
+
+func TestF08ALiveDBIdentityNegativeControls(t *testing.T) {
+	target := validatedDestructiveTarget{
+		Database:     "eventworks_test",
+		Host:         "127.0.0.1",
+		Port:         55432,
+		MigratorUser: "ew_migrator",
+		RuntimeUser:  "ew_runtime",
+	}
+	goodTag := disposableDBCommentTag
+	wrongTag := "some_other_comment"
+
+	if err := validateLiveDBIdentity(target, "migrator[0]", "eventworks_test", "ew_migrator", 55432, &goodTag, "ew_migrator", 55432); err != nil {
+		t.Fatalf("valid live identity rejected: %v", err)
+	}
+
+	negCases := []struct {
+		name    string
+		db      string
+		user    string
+		port    int
+		comment *string
+		wantU   string
+		refPort int
+	}{
+		{"missing_live_sentinel_nil", "eventworks_test", "ew_migrator", 55432, nil, "ew_migrator", 55432},
+		{"wrong_live_sentinel_tag", "eventworks_test", "ew_migrator", 55432, &wrongTag, "ew_migrator", 55432},
+		{"mismatched_live_database", "eventworks_prod", "ew_migrator", 55432, &goodTag, "ew_migrator", 55432},
+		{"incorrect_runtime_role", "eventworks_test", "postgres", 55432, &goodTag, "ew_runtime", 55432},
+		{"mismatched_pool_server_port", "eventworks_test", "ew_migrator", 55433, &goodTag, "ew_migrator", 55432},
+		{"invalid_zero_server_port", "eventworks_test", "ew_migrator", 0, &goodTag, "ew_migrator", 0},
+	}
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateLiveDBIdentity(target, tc.name, tc.db, tc.user, tc.port, tc.comment, tc.wantU, tc.refPort); err == nil {
+				t.Fatalf("%s: expected live identity guard rejection", tc.name)
 			}
 		})
 	}

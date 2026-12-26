@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eventworks
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  template:
+    spec:
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: eventworks
+          env:
+            - name: EVENTWORKS_BUSINESS_ENABLED
+              value: "false"
+          # Candidate experimental dev profile (Decision AA); NOT production sizing.
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"

@@ -62,12 +62,17 @@ func RunBusinessWithOptions(ctx context.Context, cfg config.Config, logger *slog
 	return runBusinessWithOptions(ctx, cfg, logger, opts)
 }
 
-// ClassifyRuntimeErrorCode maps startup or shutdown errors strictly to allowlisted
-// operational codes so raw OS, TLS, DB, or broker error text is never logged at exit (F02).
+// ClassifyRuntimeErrorCode maps startup, migration, or shutdown errors strictly
+// to allowlisted operational codes so raw OS, TLS, DB, or broker error text is
+// never logged at exit (F02 / Decision X).
 func ClassifyRuntimeErrorCode(err error) string {
 	switch {
+	case errors.Is(err, ErrInvalidCommand):
+		return "INVALID_COMMAND"
 	case errors.Is(err, application.ErrInvalidConfig):
 		return "INVALID_CONFIG"
+	case errors.Is(err, application.ErrAmbiguousCommit):
+		return "AMBIGUOUS_COMMIT"
 	case errors.Is(err, application.ErrCapacityDrift):
 		return "CAPACITY_DRIFT"
 	case errors.Is(err, application.ErrRevisionConflict):

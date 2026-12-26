@@ -1,0 +1,27 @@
+# Optional Approved TLS Ingress Template (Decision Y).
+# Not included in overlays/staging/kustomization.yaml by default; include only
+# when an approved Ingress controller, TLS certificate Secret, and hostname are
+# authorized for the target environment. Never expose eventworks-diagnostics here.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: eventworks
+  annotations:
+    eventworks.io/template-only: "replace-host-and-tls-secret-before-use"
+spec:
+  ingressClassName: approved-ingress-class
+  tls:
+    - hosts:
+        - api.eventworks.example.invalid
+      secretName: eventworks-ingress-tls
+  rules:
+    - host: api.eventworks.example.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: eventworks
+                port:
+                  name: http

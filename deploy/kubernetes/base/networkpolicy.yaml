@@ -1,0 +1,80 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: eventworks-runtime
+  labels:
+    app.kubernetes.io/component: runtime
+  annotations:
+    # Standard Kubernetes NetworkPolicy filters by IP CIDR or namespace/pod selectors,
+    # NOT arbitrary DNS FQDNs. Replace RFC 5737 documentation CIDRs (198.51.100.0/24,
+    # 203.0.113.0/24) in environment overlays with approved dependency CIDRs covering
+    # BOTH Kafka bootstrap brokers AND all metadata-advertised broker addresses.
+    eventworks.io/network-boundary: "explicit-cidr-including-kafka-advertised-brokers"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: eventworks
+      app.kubernetes.io/component: runtime
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Public/API traffic strictly from approved ingress proxy pods.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              eventworks.io/ingress-allowed: "true"
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Separately protected diagnostics/metrics scrape from monitoring namespace only.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              eventworks.io/monitoring-allowed: "true"
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    # Cluster DNS resolution.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # External PostgreSQL 16+ (replace RFC 5737 template CIDR in environment overlay).
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.10/32
+      ports:
+        - protocol: TCP
+          port: 5432
+    # External Kafka bootstrap AND metadata-advertised broker subnet
+    # (replace RFC 5737 template CIDR with actual approved broker CIDRs).
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.64/26
+      ports:
+        - protocol: TCP
+          port: 9093
+    # External OIDC / JWKS HTTPS endpoint (replace RFC 5737 template CIDR).
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.10/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # Optional external OTLP/HTTPS trace collector (replace or remove if tracing disabled).
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.20/32
+      ports:
+        - protocol: TCP
+          port: 4318

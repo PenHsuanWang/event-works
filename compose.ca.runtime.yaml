@@ -1,0 +1,15 @@
+# EventWorks Application-Only Docker Compose — Optional Private CA Bundle Mount for Runtime (F06-A).
+#
+# Scoped strictly to `services.eventworks` so merging with `compose.release.yaml` +
+# `compose.business.yaml` can never introduce an unconfigured migration service.
+#
+# Usage:
+#   EVENTWORKS_IMAGE="registry.example/event-works@sha256:..." \
+#   EVENTWORKS_CA_BUNDLE_HOST_PATH=/etc/pki/eventworks/ca-bundle.crt \
+#   docker compose -f compose.release.yaml -f compose.business.yaml -f compose.ca.runtime.yaml up -d
+services:
+  eventworks:
+    environment:
+      SSL_CERT_FILE: "/etc/eventworks/certs/ca-bundle.crt"
+    volumes:
+      - "${EVENTWORKS_CA_BUNDLE_HOST_PATH:?EVENTWORKS_CA_BUNDLE_HOST_PATH must be set}:/etc/eventworks/certs/ca-bundle.crt:ro"

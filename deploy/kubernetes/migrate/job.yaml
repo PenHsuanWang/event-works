@@ -1,0 +1,81 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: eventworks-migrate
+spec:
+  # Fail loudly on first error; operators inspect migration ledger before retrying.
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: eventworks
+        app.kubernetes.io/component: migrate
+    spec:
+      serviceAccountName: eventworks-migrator
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          # Template digest placeholder — replace with verified immutable image digest.
+          image: ghcr.io/OWNER/event-works@sha256:REPLACE_ME_WITH_VERIFIED_IMAGE_DIGEST
+          imagePullPolicy: IfNotPresent
+          args:
+            - migrate
+          # Dedicated migration credentials ONLY — never mounts runtime, Kafka,
+          # OIDC, cursor HMAC, diagnostics, or telemetry secrets.
+          env:
+            - name: EVENTWORKS_MIGRATOR_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: eventworks-migrator-secrets
+                  key: migrator_dsn
+                  optional: false
+            - name: EVENTWORKS_RUNTIME_ROLE
+              value: "ew_runtime"
+            - name: EVENTWORKS_MIGRATE_REQUIRE_TLS
+              value: "true"
+            - name: EVENTWORKS_MIGRATE_CONNECT_TIMEOUT
+              value: "5s"
+            - name: EVENTWORKS_MIGRATE_LOCK_TIMEOUT
+              value: "5s"
+            - name: EVENTWORKS_MIGRATE_STATEMENT_TIMEOUT
+              value: "30s"
+            - name: EVENTWORKS_MIGRATE_TIMEOUT
+              value: "60s"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Optional private CA bundle mount (F06) for governed verify-full PostgreSQL TLS.
+            - name: ca-bundle
+              mountPath: /etc/eventworks/certs
+              readOnly: true
+      volumes:
+        - name: ca-bundle
+          configMap:
+            name: eventworks-ca-bundle
+            defaultMode: 0444
+            optional: true
