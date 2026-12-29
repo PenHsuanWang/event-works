@@ -11,6 +11,28 @@
     "deployment-conformance",
     "container-smoke"
   ],
+  "required_checks": {
+    "contract-check": [
+      "tools_doccheck",
+      "openapi_redocly_minimal_lint"
+    ],
+    "dependency-security": [
+      "go_mod_verify",
+      "govulncheck_v1.9.0"
+    ],
+    "container-smoke": [
+      "docker_build_candidate_dockerfile",
+      "image_default_user_65532",
+      "oci_revision_label_matches_head",
+      "migrate_cli_routing_invalid_config_exit_1",
+      "unknown_cli_command_invalid_command_exit_1",
+      "runtime_nonroot_ro_capdrop_secopt",
+      "foundation_healthz_200",
+      "foundation_readyz_200",
+      "foundation_business_route_404",
+      "foundation_idle_sigterm_exit_0"
+    ]
+  },
   "suites": {
     "go-check": {
       "scope": "fast-unit-and-architecture-without-live-fixtures",

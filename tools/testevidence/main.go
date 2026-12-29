@@ -34,6 +34,7 @@ type Manifest struct {
 	SchemaVersion  int                    `json:"schema_version"`
 	Description    string                 `json:"description"`
 	RequiredCIJobs []string               `json:"required_ci_jobs"`
+	RequiredChecks map[string][]string    `json:"required_checks,omitempty"`
 	Suites         map[string]SuiteConfig `json:"suites"`
 }
 
@@ -117,6 +118,7 @@ type EvidenceReport struct {
 	FailureReasons                   []string            `json:"failure_reasons,omitempty"`
 	DurationSeconds                  float64             `json:"duration_seconds"`
 	PackagesTested                   []string            `json:"packages_tested,omitempty"`
+	PackagesPassed                   []string            `json:"packages_passed,omitempty"`
 	Counts                           OutcomeCounts       `json:"counts"`
 	Coverage                         CoverageSummary     `json:"coverage"`
 	MandatoryExpectedCount           int                 `json:"mandatory_expected_count"`
@@ -245,9 +247,9 @@ func VerifyGoTestEvents(opts VerifyOptions) (EvidenceReport, error) {
 	}
 
 	pkgSeen := make(map[string]bool)
-	pkgFailed := make(map[string]bool)
-	testOutcome := make(map[string]string)  // pkg::test -> pass|fail|skip
-	testElapsed := make(map[string]float64) // pkg::test -> elapsed
+	pkgTerminal := make(map[string]string) // pkg -> pass|fail|skip|build-fail
+	testOutcome := make(map[string]string) // pkg::test -> pass|fail|skip
+	testElapsed := make(map[string]float64)
 	var totalPkgDuration float64
 	eventCount := 0
 
@@ -266,11 +268,18 @@ func VerifyGoTestEvents(opts VerifyOptions) (EvidenceReport, error) {
 				switch ev.Action {
 				case "fail", "build-fail":
 					if ev.Package != "" {
-						pkgFailed[ev.Package] = true
+						pkgTerminal[ev.Package] = ev.Action
 					}
 					rep.FailureReasons = append(rep.FailureReasons, fmt.Sprintf("package failed: %s (%s)", ev.Package, ev.Action))
 				case "pass":
+					if ev.Package != "" {
+						pkgTerminal[ev.Package] = "pass"
+					}
 					totalPkgDuration += ev.Elapsed
+				case "skip":
+					if ev.Package != "" && pkgTerminal[ev.Package] == "" {
+						pkgTerminal[ev.Package] = "skip"
+					}
 				}
 				return
 			}
@@ -296,11 +305,19 @@ func VerifyGoTestEvents(opts VerifyOptions) (EvidenceReport, error) {
 		rep.PackagesTested = append(rep.PackagesTested, p)
 	}
 	slices.Sort(rep.PackagesTested)
+	for p, term := range pkgTerminal {
+		if term == "pass" {
+			rep.PackagesPassed = append(rep.PackagesPassed, p)
+		}
+	}
+	slices.Sort(rep.PackagesPassed)
 
-	// Verify every required package appeared in the test event stream.
+	// CIH-F04: Verify every required package appeared AND emitted a terminal `pass` event.
 	for _, reqPkg := range suite.RequiredPackages {
 		if !pkgSeen[reqPkg] {
 			rep.FailureReasons = append(rep.FailureReasons, fmt.Sprintf("required package missing from test run: %s", reqPkg))
+		} else if pkgTerminal[reqPkg] != "pass" {
+			rep.FailureReasons = append(rep.FailureReasons, fmt.Sprintf("required package missing terminal pass event: %s (observed=%q)", reqPkg, pkgTerminal[reqPkg]))
 		}
 	}
 
@@ -506,10 +523,12 @@ type AggregateOptions struct {
 	NeedsJSON      string
 	EvidenceDir    string
 	ExpectedCommit string
+	ExpectedRunID  string
 }
 
 // EvaluateAggregateGate enforces that EVERY required upstream job succeeded AND
-// produced valid, commit-matching, PASS evidence covering all mandatory tests.
+// produced valid, unique, schema-v1, run/commit-matching, PASS evidence covering
+// all mandatory tests, required package terminal passes, and required non-test checks (CIH-F04).
 func EvaluateAggregateGate(opts AggregateOptions) (AggregateReport, error) {
 	m, err := loadManifest(opts.ManifestPath)
 	if err != nil {
@@ -532,8 +551,9 @@ func EvaluateAggregateGate(opts AggregateOptions) (AggregateReport, error) {
 		return AggregateReport{}, fmt.Errorf("parse needs JSON: %w", err)
 	}
 
-	// Discover all *.json evidence files under EvidenceDir keyed by job_id.
+	// Discover all *.json evidence files under EvidenceDir keyed by job_id; detect duplicates (CIH-F04).
 	evidenceByJob := make(map[string]EvidenceReport)
+	evidenceCountByJob := make(map[string]int)
 	var walkErrs []string
 	if opts.EvidenceDir != "" {
 		_ = filepath.WalkDir(opts.EvidenceDir, func(p string, d fs.DirEntry, err error) error {
@@ -554,7 +574,12 @@ func EvaluateAggregateGate(opts AggregateOptions) (AggregateReport, error) {
 				walkErrs = append(walkErrs, fmt.Sprintf("malformed evidence %s: %v", d.Name(), uerr))
 				return nil
 			}
-			if er.JobID != "" {
+			if er.JobID == "" {
+				walkErrs = append(walkErrs, fmt.Sprintf("evidence file %s missing job_id", d.Name()))
+				return nil
+			}
+			evidenceCountByJob[er.JobID]++
+			if evidenceCountByJob[er.JobID] == 1 {
 				evidenceByJob[er.JobID] = er
 			}
 			return nil
@@ -617,11 +642,34 @@ func EvaluateAggregateGate(opts AggregateOptions) (AggregateReport, error) {
 		js.TestSkipCount = er.Counts.Skip
 
 		var evErrs []string
+		// CIH-F04 fail-closed checks:
+		if evidenceCountByJob[jobID] > 1 {
+			evErrs = append(evErrs, fmt.Sprintf("duplicate evidence records (%d) found for job %s", evidenceCountByJob[jobID], jobID))
+		}
+		if er.SchemaVersion != 1 {
+			evErrs = append(evErrs, fmt.Sprintf("unsupported evidence schema_version %d (want 1)", er.SchemaVersion))
+		}
 		if er.Verdict != "PASS" {
 			evErrs = append(evErrs, fmt.Sprintf("evidence verdict=%q", er.Verdict))
 		}
+		// Reject contradictory PASS verdict with non-zero exit code, failed tests/checks, or failure reasons.
+		if er.TestExitCode != 0 {
+			evErrs = append(evErrs, fmt.Sprintf("contradictory non-zero test_exit_code=%d", er.TestExitCode))
+		}
+		if er.Counts.Fail > 0 || len(er.FailedMandatoryTests) > 0 || len(er.FailureReasons) > 0 {
+			evErrs = append(evErrs, fmt.Sprintf("contradictory failure state (fail_count=%d failed_mandatory=%d reasons=%d)",
+				er.Counts.Fail, len(er.FailedMandatoryTests), len(er.FailureReasons)))
+		}
+		for _, chk := range er.Checks {
+			if strings.ToUpper(strings.TrimSpace(chk.Status)) != "PASS" {
+				evErrs = append(evErrs, fmt.Sprintf("check assertion %q status=%q (want PASS)", chk.Name, chk.Status))
+			}
+		}
 		if opts.ExpectedCommit != "" && er.SourceCommit != opts.ExpectedCommit {
 			evErrs = append(evErrs, fmt.Sprintf("evidence commit %q != expected %q", er.SourceCommit, opts.ExpectedCommit))
+		}
+		if opts.ExpectedRunID != "" && er.RunID != opts.ExpectedRunID {
+			evErrs = append(evErrs, fmt.Sprintf("evidence run_id %q != expected %q", er.RunID, opts.ExpectedRunID))
 		}
 		if len(er.MissingMandatoryTests) > 0 {
 			evErrs = append(evErrs, fmt.Sprintf("%d missing mandatory tests", len(er.MissingMandatoryTests)))
@@ -632,8 +680,17 @@ func EvaluateAggregateGate(opts AggregateOptions) (AggregateReport, error) {
 		if len(er.UnclassifiedSkippedTests) > 0 {
 			evErrs = append(evErrs, fmt.Sprintf("%d unclassified skipped tests", len(er.UnclassifiedSkippedTests)))
 		}
-		// Cross-check against manifest suite definition so removed mandatory tests cannot slip through!
+		// Cross-check manifest suite mandatory tests AND required package terminal passes.
 		if suiteCfg, isSuite := m.Suites[jobID]; isSuite {
+			passedPkgs := make(map[string]bool, len(er.PackagesPassed))
+			for _, p := range er.PackagesPassed {
+				passedPkgs[p] = true
+			}
+			for _, reqPkg := range suiteCfg.RequiredPackages {
+				if !passedPkgs[reqPkg] {
+					evErrs = append(evErrs, fmt.Sprintf("required package terminal pass missing: %s", reqPkg))
+				}
+			}
 			passedSet := make(map[string]bool, len(er.MandatoryPassed))
 			for _, t := range er.MandatoryPassed {
 				passedSet[t] = true
@@ -641,6 +698,20 @@ func EvaluateAggregateGate(opts AggregateOptions) (AggregateReport, error) {
 			for _, reqTest := range suiteCfg.MandatoryTests {
 				if !passedSet[reqTest] {
 					evErrs = append(evErrs, fmt.Sprintf("manifest mandatory test not confirmed passed: %s", reqTest))
+				}
+			}
+		}
+		// Cross-check required non-test check assertions (contract-check, dependency-security, container-smoke).
+		if reqChecks, hasChecks := m.RequiredChecks[jobID]; hasChecks {
+			passedChecks := make(map[string]bool, len(er.Checks))
+			for _, c := range er.Checks {
+				if strings.ToUpper(strings.TrimSpace(c.Status)) == "PASS" {
+					passedChecks[c.Name] = true
+				}
+			}
+			for _, reqCheck := range reqChecks {
+				if !passedChecks[reqCheck] {
+					evErrs = append(evErrs, fmt.Sprintf("required check assertion missing or not PASS: %s", reqCheck))
 				}
 			}
 		}
@@ -898,6 +969,7 @@ func main() {
 		fs.StringVar(&opts.NeedsJSON, "needs-json", "", "GitHub Actions toJSON(needs) string or @file")
 		fs.StringVar(&opts.EvidenceDir, "evidence-dir", "", "Directory containing downloaded evidence JSON artifacts")
 		fs.StringVar(&opts.ExpectedCommit, "expected-commit", "", "Expected git commit SHA")
+		fs.StringVar(&opts.ExpectedRunID, "expected-run-id", "", "Expected workflow run ID")
 		fs.StringVar(&outJSON, "out-json", "", "Output aggregate JSON path")
 		fs.StringVar(&outMD, "out-md", "", "Output aggregate Markdown path")
 		_ = fs.Parse(args)

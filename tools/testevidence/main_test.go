@@ -24,6 +24,9 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 	manifestPath := writeTmp("manifest.json", `{
   "schema_version": 1,
   "required_ci_jobs": ["unit-job", "pg-job", "smoke-job"],
+  "required_checks": {
+    "smoke-job": ["healthz", "migrate_cli"]
+  },
   "suites": {
     "unit-job": {
       "scope": "unit",
@@ -180,6 +183,7 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 	// --- WP-07 Aggregate Gate (`ci-required`) Negative & Positive Controls ---
 
 	commit := "1111111111111111111111111111111111111111"
+	runID := "987654321"
 	writeEvDir := func(subDir string, reports ...EvidenceReport) string {
 		dir := filepath.Join(tmp, subDir)
 		for _, r := range reports {
@@ -193,9 +197,11 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 		SchemaVersion:          1,
 		JobID:                  "unit-job",
 		SuiteID:                "unit-job",
+		RunID:                  runID,
 		SourceCommit:           commit,
 		QualificationScope:     "unit",
 		Verdict:                "PASS",
+		PackagesPassed:         []string{"example/pkg1"},
 		MandatoryExpectedCount: 1,
 		MandatoryPassed:        []string{"example/pkg1::TestCore"},
 	}
@@ -203,19 +209,22 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 		SchemaVersion:          1,
 		JobID:                  "pg-job",
 		SuiteID:                "pg-job",
+		RunID:                  runID,
 		SourceCommit:           commit,
 		QualificationScope:     "real-pg",
 		Verdict:                "PASS",
+		PackagesPassed:         []string{"example/pg"},
 		MandatoryExpectedCount: 2,
 		MandatoryPassed:        []string{"example/pg::TestPostgresCore", "example/pg::TestPostgresCore/sub_priv"},
 	}
 	goodSmoke := EvidenceReport{
 		SchemaVersion:      1,
 		JobID:              "smoke-job",
+		RunID:              runID,
 		SourceCommit:       commit,
 		QualificationScope: "container-smoke",
 		Verdict:            "PASS",
-		Checks:             []CheckRecord{{Name: "healthz", Status: "PASS"}},
+		Checks:             []CheckRecord{{Name: "healthz", Status: "PASS"}, {Name: "migrate_cli", Status: "PASS"}},
 	}
 
 	allSuccessNeeds := `{"unit-job":{"result":"success"},"pg-job":{"result":"success"},"smoke-job":{"result":"success"}}`
@@ -227,6 +236,7 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 			NeedsJSON:      allSuccessNeeds,
 			EvidenceDir:    evDir,
 			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
 		})
 		if err != nil {
 			t.Fatalf("EvaluateAggregateGate: %v", err)
@@ -307,7 +317,148 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 		}
 	})
 
-	// Also verify the repository's real ci/mandatory-tests.json loads cleanly.
+	// --- CIH-F04 fail-closed negative controls ---
+
+	t.Run("cih_f04_missing_package_terminal_pass_event_fails_verify", func(t *testing.T) {
+		// Truncated stream: TestCore passed, but package-level terminal `pass` event is missing!
+		jf := writeTmp("truncated-pkg.jsonl", strings.Join([]string{
+			`{"Action":"run","Package":"example/pkg1","Test":"TestCore"}`,
+			`{"Action":"pass","Package":"example/pkg1","Test":"TestCore","Elapsed":0.1}`,
+		}, "\n")+"\n")
+		rep, err := VerifyGoTestEvents(VerifyOptions{
+			JSONFiles:    []string{jf},
+			ManifestPath: manifestPath,
+			SuiteID:      "unit-job",
+			TestExitCode: 0,
+		})
+		if err != nil {
+			t.Fatalf("VerifyGoTestEvents: %v", err)
+		}
+		if rep.Verdict != "FAIL" {
+			t.Fatalf("missing required package terminal pass event MUST fail verification")
+		}
+	})
+
+	t.Run("cih_f04_duplicate_evidence_for_same_job_fails_aggregate", func(t *testing.T) {
+		evDir := writeEvDir("ev-dup", goodUnit, goodPG, goodSmoke)
+		b, _ := json.Marshal(goodSmoke)
+		writeTmp(filepath.Join("ev-dup", "nested", "smoke-job-dup.json"), string(b))
+		agg, err := EvaluateAggregateGate(AggregateOptions{
+			ManifestPath:   manifestPath,
+			NeedsJSON:      allSuccessNeeds,
+			EvidenceDir:    evDir,
+			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateAggregateGate: %v", err)
+		}
+		if agg.Verdict != "FAIL" {
+			t.Fatalf("duplicate evidence records for same job MUST fail aggregate gate")
+		}
+	})
+
+	t.Run("cih_f04_wrong_workflow_run_id_fails_aggregate", func(t *testing.T) {
+		wrongRun := goodSmoke
+		wrongRun.RunID = "111111111"
+		evDir := writeEvDir("ev-wrong-run", goodUnit, goodPG, wrongRun)
+		agg, err := EvaluateAggregateGate(AggregateOptions{
+			ManifestPath:   manifestPath,
+			NeedsJSON:      allSuccessNeeds,
+			EvidenceDir:    evDir,
+			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateAggregateGate: %v", err)
+		}
+		if agg.Verdict != "FAIL" {
+			t.Fatalf("wrong workflow run_id MUST fail aggregate gate")
+		}
+	})
+
+	t.Run("cih_f04_unsupported_evidence_schema_version_fails_aggregate", func(t *testing.T) {
+		badSchema := goodSmoke
+		badSchema.SchemaVersion = 99
+		evDir := writeEvDir("ev-bad-schema", goodUnit, goodPG, badSchema)
+		agg, err := EvaluateAggregateGate(AggregateOptions{
+			ManifestPath:   manifestPath,
+			NeedsJSON:      allSuccessNeeds,
+			EvidenceDir:    evDir,
+			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateAggregateGate: %v", err)
+		}
+		if agg.Verdict != "FAIL" {
+			t.Fatalf("unsupported evidence schema_version MUST fail aggregate gate")
+		}
+	})
+
+	t.Run("cih_f04_contradictory_pass_with_nonzero_exit_or_failed_check_fails_aggregate", func(t *testing.T) {
+		contradictExit := goodUnit
+		contradictExit.TestExitCode = 1
+		evDir1 := writeEvDir("ev-contra-exit", contradictExit, goodPG, goodSmoke)
+		agg1, err := EvaluateAggregateGate(AggregateOptions{
+			ManifestPath:   manifestPath,
+			NeedsJSON:      allSuccessNeeds,
+			EvidenceDir:    evDir1,
+			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
+		})
+		if err != nil || agg1.Verdict != "FAIL" {
+			t.Fatalf("PASS verdict with non-zero test_exit_code MUST fail aggregate gate (err=%v verdict=%s)", err, agg1.Verdict)
+		}
+
+		contradictCheck := goodSmoke
+		contradictCheck.Checks = []CheckRecord{{Name: "healthz", Status: "PASS"}, {Name: "migrate_cli", Status: "FAIL"}}
+		evDir2 := writeEvDir("ev-contra-check", goodUnit, goodPG, contradictCheck)
+		agg2, err := EvaluateAggregateGate(AggregateOptions{
+			ManifestPath:   manifestPath,
+			NeedsJSON:      allSuccessNeeds,
+			EvidenceDir:    evDir2,
+			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
+		})
+		if err != nil || agg2.Verdict != "FAIL" {
+			t.Fatalf("PASS verdict with failed check assertion MUST fail aggregate gate (err=%v verdict=%s)", err, agg2.Verdict)
+		}
+	})
+
+	t.Run("cih_f04_missing_required_non_test_check_fails_aggregate", func(t *testing.T) {
+		missingCheck := goodSmoke
+		missingCheck.Checks = []CheckRecord{{Name: "healthz", Status: "PASS"}} // missing migrate_cli!
+		evDir := writeEvDir("ev-missing-check", goodUnit, goodPG, missingCheck)
+		agg, err := EvaluateAggregateGate(AggregateOptions{
+			ManifestPath:   manifestPath,
+			NeedsJSON:      allSuccessNeeds,
+			EvidenceDir:    evDir,
+			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
+		})
+		if err != nil || agg.Verdict != "FAIL" {
+			t.Fatalf("missing required non-test check assertion MUST fail aggregate gate (err=%v verdict=%s)", err, agg.Verdict)
+		}
+	})
+
+	t.Run("cih_f04_missing_required_package_terminal_pass_fails_aggregate", func(t *testing.T) {
+		missingPkg := goodPG
+		missingPkg.PackagesPassed = nil
+		evDir := writeEvDir("ev-missing-pkg", goodUnit, missingPkg, goodSmoke)
+		agg, err := EvaluateAggregateGate(AggregateOptions{
+			ManifestPath:   manifestPath,
+			NeedsJSON:      allSuccessNeeds,
+			EvidenceDir:    evDir,
+			ExpectedCommit: commit,
+			ExpectedRunID:  runID,
+		})
+		if err != nil || agg.Verdict != "FAIL" {
+			t.Fatalf("missing required package terminal pass in evidence MUST fail aggregate gate (err=%v verdict=%s)", err, agg.Verdict)
+		}
+	})
+
+	// Also verify the repository's real ci/mandatory-tests.json loads cleanly with required_checks.
 	t.Run("real_repo_manifest_loads_and_validates", func(t *testing.T) {
 		repoManifest := filepath.Join("..", "..", "ci", "mandatory-tests.json")
 		m, err := loadManifest(repoManifest)
@@ -320,6 +471,11 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 		for _, suiteID := range []string{"go-check", "go-race", "postgres-integration", "kafka-integration", "deployment-conformance"} {
 			if sc, ok := m.Suites[suiteID]; !ok || len(sc.MandatoryTests) == 0 {
 				t.Fatalf("missing or empty mandatory suite %q in real manifest", suiteID)
+			}
+		}
+		for _, checkJob := range []string{"contract-check", "dependency-security", "container-smoke"} {
+			if checks, ok := m.RequiredChecks[checkJob]; !ok || len(checks) == 0 {
+				t.Fatalf("missing or empty required_checks for %q in real manifest", checkJob)
 			}
 		}
 	})
