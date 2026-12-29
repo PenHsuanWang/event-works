@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # Builds the actual EventWorks Dockerfile from candidate source and executes
-# hard runtime assertions for Foundation profile security, migration CLI routing,
-# health/readiness, unavailable business route, and graceful idle SIGTERM exit.
+# hard runtime assertions for Foundation profile security, migration CLI routing
+# (distinct from real database migration), health/readiness, unavailable business
+# route, and graceful idle SIGTERM exit.
 #
-# Explicitly distinguishes Foundation idle shutdown from full active business drain.
+# CIH-F01 & CIH-F05:
+#   - Preserves actual `docker run` exit codes (never uses `|| true` to discard them)
+#   - Asserts canonical redacted CLI error codes (`INVALID_CONFIG`, `INVALID_COMMAND`)
+#   - Uses run-owned labeled containers; never deletes unrelated pre-existing containers
+#   - Explicitly distinguishes Foundation idle shutdown from full active business drain
 set -euo pipefail
 
+RUN_SUFFIX="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 OUT_DIR="${EW_CI_EVIDENCE_DIR:-ci-evidence}"
 JOB_ID="${EW_CI_JOB_ID:-container-smoke}"
-IMAGE_TAG="${EW_CI_IMAGE_TAG:-eventworks-ci-smoke:candidate}"
-CONTAINER_NAME="${EW_CI_SMOKE_CONTAINER:-ew-ci-smoke}"
+IMAGE_TAG="${EW_CI_IMAGE_TAG:-eventworks-ci-smoke:${RUN_SUFFIX}}"
+CONTAINER_NAME="${EW_CI_SMOKE_CONTAINER:-ew-ci-smoke-${RUN_SUFFIX}}"
 HTTP_PORT="${EW_CI_SMOKE_PORT:-18080}"
 BUILD_VERSION="${BUILD_VERSION:-0.7.0-ci}"
 GIT_COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD)}"
@@ -28,10 +34,26 @@ record_result() {
   fi
 }
 
+safe_remove_owned_container() {
+  local cname="$1"
+  if docker inspect "${cname}" >/dev/null 2>&1; then
+    local owned
+    owned="$(docker inspect --format='{{index .Config.Labels "eventworks.ci.owned"}}' "${cname}" 2>/dev/null || echo '')"
+    if [[ "${owned}" == "true" ]]; then
+      docker rm -f "${cname}" >/dev/null 2>&1 || true
+    else
+      echo "ERROR: refusing to remove pre-existing non-CI container '${cname}'" >&2
+      return 1
+    fi
+  fi
+}
+
 cleanup() {
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  safe_remove_owned_container "${CONTAINER_NAME}" || true
 }
 trap cleanup EXIT
+
+safe_remove_owned_container "${CONTAINER_NAME}"
 
 # 1. Build actual candidate Dockerfile (including embedded migrations).
 BUILD_ARGS=(
@@ -70,27 +92,31 @@ else
   record_result "oci_revision_label_matches_head" "FAIL"
 fi
 
-# 3. Verify `eventworks migrate` CLI routing (and embedded migrations package) & unknown command rejection.
-MIG_OUT="$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65532:65532 "${IMAGE_TAG}" migrate 2>&1 || true)"
-if echo "${MIG_OUT}" | grep -q "EVENTWORKS_MIGRATOR_DSN" && ! echo "${MIG_OUT}" | grep -q "INVALID_COMMAND"; then
-  record_result "migrate_cli_routing_and_dsn_guard" "PASS"
+# 3. Verify `eventworks migrate` CLI routing (command routing ONLY, not real DB migration)
+#    preserving actual docker run exit status and asserting canonical redacted error code.
+MIG_EC=0
+MIG_OUT="$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65532:65532 "${IMAGE_TAG}" migrate 2>&1)" || MIG_EC=$?
+if [[ "${MIG_EC}" -eq 1 ]] && echo "${MIG_OUT}" | grep -q '"error_code":"INVALID_CONFIG"' && ! echo "${MIG_OUT}" | grep -q '"error_code":"INVALID_COMMAND"'; then
+  record_result "migrate_cli_routing_invalid_config_exit_1" "PASS"
 else
-  echo "FAIL: unexpected 'eventworks migrate' output: ${MIG_OUT}" >&2
-  record_result "migrate_cli_routing_and_dsn_guard" "FAIL"
+  echo "FAIL: expected 'eventworks migrate' (missing DSN) exit=1 + error_code=INVALID_CONFIG, got exit=${MIG_EC} out=${MIG_OUT}" >&2
+  record_result "migrate_cli_routing_invalid_config_exit_1" "FAIL"
 fi
 
-BAD_CMD_OUT="$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65532:65532 "${IMAGE_TAG}" unknown-subcmd 2>&1 || true)"
-if echo "${BAD_CMD_OUT}" | grep -q "INVALID_COMMAND"; then
-  record_result "unknown_cli_command_rejected" "PASS"
+UNK_EC=0
+BAD_CMD_OUT="$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65532:65532 "${IMAGE_TAG}" unknown-subcmd 2>&1)" || UNK_EC=$?
+if [[ "${UNK_EC}" -eq 1 ]] && echo "${BAD_CMD_OUT}" | grep -q '"error_code":"INVALID_COMMAND"'; then
+  record_result "unknown_cli_command_invalid_command_exit_1" "PASS"
 else
-  echo "FAIL: expected INVALID_COMMAND for unknown subcommand, got: ${BAD_CMD_OUT}" >&2
-  record_result "unknown_cli_command_rejected" "FAIL"
+  echo "FAIL: expected unknown subcommand exit=1 + error_code=INVALID_COMMAND, got exit=${UNK_EC} out=${BAD_CMD_OUT}" >&2
+  record_result "unknown_cli_command_invalid_command_exit_1" "FAIL"
 fi
 
 # 4. Run Foundation profile container with hardened flags matching compose.release.yaml.
-docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 docker run -d \
   --name "${CONTAINER_NAME}" \
+  --label "eventworks.ci.owned=true" \
+  --label "eventworks.ci.run=${RUN_SUFFIX}" \
   --user "65532:65532" \
   --read-only \
   --cap-drop=ALL \
@@ -114,27 +140,30 @@ else
 fi
 
 # 5. Assert Foundation /healthz 200, /readyz 200, and POST /api/v1/jobs 404.
-HEALTH_BODY="$(curl --retry 20 --retry-connrefused --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:${HTTP_PORT}/healthz" || echo '')"
-if echo "${HEALTH_BODY}" | grep -q '"status":"ok"'; then
+HEALTH_EC=0
+HEALTH_BODY="$(curl --retry 20 --retry-connrefused --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:${HTTP_PORT}/healthz")" || HEALTH_EC=$?
+if [[ "${HEALTH_EC}" -eq 0 ]] && echo "${HEALTH_BODY}" | grep -q '"status":"ok"'; then
   record_result "foundation_healthz_200" "PASS"
 else
-  echo "FAIL: /healthz body='${HEALTH_BODY}'" >&2
+  echo "FAIL: /healthz exit=${HEALTH_EC} body='${HEALTH_BODY}'" >&2
   record_result "foundation_healthz_200" "FAIL"
 fi
 
-READY_BODY="$(curl --max-time 3 -fsS "http://127.0.0.1:${HTTP_PORT}/readyz" || echo '')"
-if echo "${READY_BODY}" | grep -q '"status":"ready"'; then
+READY_EC=0
+READY_BODY="$(curl --max-time 3 -fsS "http://127.0.0.1:${HTTP_PORT}/readyz")" || READY_EC=$?
+if [[ "${READY_EC}" -eq 0 ]] && echo "${READY_BODY}" | grep -q '"status":"ready"'; then
   record_result "foundation_readyz_200" "PASS"
 else
-  echo "FAIL: /readyz body='${READY_BODY}'" >&2
+  echo "FAIL: /readyz exit=${READY_EC} body='${READY_BODY}'" >&2
   record_result "foundation_readyz_200" "FAIL"
 fi
 
-BIZ_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${HTTP_PORT}/api/v1/jobs" || echo '000')"
-if [[ "${BIZ_CODE}" == "404" ]]; then
+BIZ_EC=0
+BIZ_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${HTTP_PORT}/api/v1/jobs")" || BIZ_EC=$?
+if [[ "${BIZ_EC}" -eq 0 && "${BIZ_CODE}" == "404" ]]; then
   record_result "foundation_business_route_404" "PASS"
 else
-  echo "FAIL: expected POST /api/v1/jobs HTTP 404 in Foundation mode, got ${BIZ_CODE}" >&2
+  echo "FAIL: expected POST /api/v1/jobs HTTP 404 in Foundation mode, got exit=${BIZ_EC} code=${BIZ_CODE}" >&2
   record_result "foundation_business_route_404" "FAIL"
 fi
 
@@ -148,20 +177,25 @@ else
   record_result "foundation_idle_sigterm_exit_0" "FAIL"
 fi
 
-go run ./tools/testevidence record-check \
-  --job "${JOB_ID}" \
-  --commit "${GIT_COMMIT}" \
-  --ref "${GITHUB_REF:-$(git rev-parse --abbrev-ref HEAD)}" \
-  --workflow "${GITHUB_WORKFLOW:-local}" \
-  --run-id "${GITHUB_RUN_ID:-local}" \
-  --go-version "$(go env GOVERSION)" \
-  --scope "foundation-container-smoke-and-migrate-cli-routing-not-active-business-drain" \
-  --tool "local_image_config_id=${LOCAL_IMAGE_ID}" \
-  --tool "build_version=${BUILD_VERSION}" \
-  --exit-code "${OVERALL_EXIT}" \
-  "${CHECKS[@]}" \
-  --out-json "${OUT_DIR}/${JOB_ID}.json" \
+RECORD_CMD=(
+  go run ./tools/testevidence record-check
+  --job "${JOB_ID}"
+  --commit "${GIT_COMMIT}"
+  --ref "${GITHUB_REF:-$(git rev-parse --abbrev-ref HEAD)}"
+  --workflow "${GITHUB_WORKFLOW:-local}"
+  --run-id "${GITHUB_RUN_ID:-local}"
+  --go-version "$(go env GOVERSION)"
+  --scope "foundation-container-smoke-and-migrate-cli-routing-not-active-business-drain"
+  --tool "local_image_config_id=${LOCAL_IMAGE_ID}"
+  --tool "build_version=${BUILD_VERSION}"
+  --exit-code "${OVERALL_EXIT}"
+  --out-json "${OUT_DIR}/${JOB_ID}.json"
   --out-md "${OUT_DIR}/${JOB_ID}.md"
+)
+if [[ ${#CHECKS[@]} -gt 0 ]]; then
+  RECORD_CMD+=("${CHECKS[@]}")
+fi
+"${RECORD_CMD[@]}"
 
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -f "${OUT_DIR}/${JOB_ID}.md" ]]; then
   cat "${OUT_DIR}/${JOB_ID}.md" >> "${GITHUB_STEP_SUMMARY}"
