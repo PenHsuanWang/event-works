@@ -1,5 +1,5 @@
 name: Qualification
-# Manual Release Qualification Workflow (CIH-PR01 WP-06).
+# Manual Release Qualification Workflow (CIH-PR01 WP-06; CIH-F02, CIH-F03, CIH-F05, CIH-F06).
 #
 # Explicitly separated from fast automatic PR CI (ci.yml) AND from live
 # external staging/production infrastructure (PR07-B):
@@ -9,15 +9,21 @@ name: Qualification
 #               deploycheck (F06-B/C/D), and race checks.
 #     Stage 2 — Digest-pinned candidate container build (resolving real @sha256
 #               base image digests, recording local config ID separately from
-#               registry manifest digest) + hardened runtime & migrate CLI smoke.
+#               registry manifest digest) + hardened Foundation & migrate CLI smoke.
 #     Stage 3 — Pinned supply-chain evidence: Syft v1.26.1 SPDX JSON SBOM +
-#               Trivy v0.62.1 CVE scan bound to the exact candidate image identity
-#               (policy: fail on fixable HIGH/CRITICAL per docs/engineering/ci-qualification.md).
-#     Stage 4 — Disposable live PostgreSQL 16.13 + persistent-volume Apache Kafka 3.9.0
-#               integration, active in-flight SIGTERM business drain, and
-#               persistent-storage Kafka broker restart qualification.
+#               Trivy v0.62.1 CVE scan bound to the exact candidate image identity.
+#               Fails on ALL unapproved HIGH/CRITICAL CVEs (fixed or unfixed; NO
+#               silent `--ignore-unfixed`), recording tool/DB metadata.
+#     Stage 4 — Process-level live PostgreSQL 16.13 + persistent-volume dual-listener
+#               Apache Kafka 3.9.0 (+ ACL broker) integration under strict mandatory
+#               test accounting (`ci/mandatory-tests.json`), plus optional real
+#               persistent-storage Kafka broker restart durability verification
+#               (verifying pre-restart committed event_id, exact bytes, partition &
+#               offset survive `docker restart`).
 #
-#   EXPLICITLY PENDING AUTHORIZED EXTERNAL INFRASTRUCTURE (PR07-B — NOT PASS HERE):
+#   EXPLICITLY PENDING (NOT VERIFIED IN THIS WORKFLOW):
+#     - Same-image candidate container business-profile active in-flight SIGTERM drain
+#       (Stage 4 runs process-level Go integration tests, NOT container business drain)
 #     - Registry push / immutable registry manifest digest publication
 #     - Live Kubernetes cluster deployment, Restricted PSS & live CNI NetworkPolicy
 #     - Isolated PostgreSQL pg_dump / pg_restore + ReconcileCapacity drill
@@ -34,7 +40,7 @@ on:
         required: true
         default: "0.7.0-rc1"
       run_persistent_broker_restart:
-        description: "Run isolated persistent-volume Kafka 3.9.0 broker restart drill"
+        description: "Run isolated persistent-volume Kafka 3.9.0 broker restart durability drill"
         required: false
         type: boolean
         default: true
@@ -119,6 +125,7 @@ jobs:
 
           LOCAL_ID="$(docker inspect --format='{{.Id}}' "eventworks-qual:${BUILD_VERSION}")"
           PLATFORM="$(docker inspect --format='{{.Os}}/{{.Architecture}}' "eventworks-qual:${BUILD_VERSION}")"
+          echo "LOCAL_IMAGE_ID=${LOCAL_ID}" >> "${GITHUB_ENV}"
           cat > qual-evidence/image-identity.json <<EOF
           {
             "source_commit": "${GITHUB_SHA}",
@@ -131,7 +138,7 @@ jobs:
             "registry_manifest_digest": "UNPUBLISHED_LOCAL_CANDIDATE_ONLY"
           }
           EOF
-      - name: Install pinned Syft v1.26.1 and Trivy v0.62.1 and generate SBOM & CVE scan
+      - name: Install pinned Syft v1.26.1 and Trivy v0.62.1 and enforce strict CVE policy (CIH-F06)
         run: |
           mkdir -p "${RUNNER_TEMP}/scanners"
           curl -sSfL "https://raw.githubusercontent.com/anchore/syft/${SYFT_VERSION}/install.sh" | sh -s -- -b "${RUNNER_TEMP}/scanners" "${SYFT_VERSION}"
@@ -143,10 +150,10 @@ jobs:
           "${RUNNER_TEMP}/scanners/syft" "docker:eventworks-qual:${BUILD_VERSION}" \
             -o "spdx-json=qual-evidence/eventworks-${BUILD_VERSION}.spdx.json"
 
-          # Enforce documented WP-06 policy: fail on fixable HIGH/CRITICAL CVEs.
+          # CIH-F06: Fail on ALL unapproved HIGH/CRITICAL CVEs (fixed OR unfixed — NO silent --ignore-unfixed!).
           TRIVY_EXIT=0
           "${RUNNER_TEMP}/scanners/trivy" image \
-            --ignore-unfixed \
+            --scanners vuln \
             --severity HIGH,CRITICAL \
             --format json \
             --output "qual-evidence/trivy-${BUILD_VERSION}.json" \
@@ -154,9 +161,25 @@ jobs:
             "eventworks-qual:${BUILD_VERSION}" || TRIVY_EXIT=$?
 
           "${RUNNER_TEMP}/scanners/trivy" image \
+            --scanners vuln \
             --severity HIGH,CRITICAL \
             --format table \
             "eventworks-qual:${BUILD_VERSION}" || true
+
+          TRIVY_VER_INFO="$("${RUNNER_TEMP}/scanners/trivy" --version | tr '\n' ' ' | sed 's/"/\\"/g')"
+          cat > qual-evidence/trivy-scan-metadata.json <<EOF
+          {
+            "source_commit": "${GITHUB_SHA}",
+            "build_version": "${BUILD_VERSION}",
+            "local_image_config_id": "${LOCAL_IMAGE_ID:-unknown}",
+            "scanner": "trivy",
+            "scanner_version": "${TRIVY_VERSION}",
+            "scanner_and_db_info": "${TRIVY_VER_INFO}",
+            "scan_scope": "os-and-go-packages (scanners=vuln, severity=HIGH,CRITICAL, unfixed_included=true)",
+            "approved_exceptions": [],
+            "exit_code": ${TRIVY_EXIT}
+          }
+          EOF
 
           exit "${TRIVY_EXIT}"
       - name: Upload digest-bound image identity, smoke, SBOM and Trivy evidence
@@ -167,20 +190,26 @@ jobs:
           path: qual-evidence/
           retention-days: 14
 
-  stage4-live-pg-kafka-drain-and-broker-restart:
-    name: stage4-live-pg-kafka-active-drain-and-restart
+  stage4-process-level-pg-kafka-and-persistent-restart:
+    name: stage4-process-level-pg-kafka-integration-and-persistent-restart
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     needs: [stage1-offline-checks]
+    outputs:
+      persistent_restart_status: ${{ steps.restart_drill.outputs.status }}
     env:
       GOTOOLCHAIN: local
       EW_CI_PG_IMAGE: postgres:16.13
+      EW_CI_PG_CONTAINER: ew-qual-pg-${{ github.run_id }}-${{ github.run_attempt }}
       EW_CI_PG_PORT: "15434"
       EW_CI_PG_DB: eventworks_qual_test
       EW_CI_KAFKA_IMAGE: apache/kafka:3.9.0
+      EW_CI_KAFKA_CONTAINER: ew-qual-kafka-${{ github.run_id }}-${{ github.run_attempt }}
+      EW_CI_KAFKA_ACL_CONTAINER: ew-qual-kafka-acl-${{ github.run_id }}-${{ github.run_attempt }}
       EW_CI_KAFKA_PORT: "19092"
       EW_CI_KAFKA_ACL_PORT: "19094"
       EW_CI_KAFKA_TOPIC: eventworks.test.qual.v1
+      EW_CI_KAFKA_ACL_DENIED_TOPIC: eventworks.test.acl.denied.v1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -189,53 +218,49 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
-      - name: Provision disposable PostgreSQL 16.13 and persistent-volume Kafka 3.9.0 fixtures
+      - name: Provision disposable PostgreSQL 16.13 and persistent dual-listener Kafka 3.9.0 (+ ACL) fixtures
         run: |
-          ./scripts/ci/setup-pg-fixture.sh
-          mkdir -p "${RUNNER_TEMP}/kafka-persistent-data"
-          chmod 777 "${RUNNER_TEMP}/kafka-persistent-data"
-          docker rm -f ew-qual-kafka ew-ci-kafka-acl >/dev/null 2>&1 || true
-          docker run -d \
-            --name ew-qual-kafka \
-            -p "127.0.0.1:${EW_CI_KAFKA_PORT}:9092" \
-            -v "${RUNNER_TEMP}/kafka-persistent-data:/var/lib/kafka/data" \
-            -e "KAFKA_NODE_ID=1" \
-            -e "KAFKA_PROCESS_ROLES=broker,controller" \
-            -e "KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093" \
-            -e "KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:${EW_CI_KAFKA_PORT}" \
-            -e "KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER" \
-            -e "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT" \
-            -e "KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:9093" \
-            -e "KAFKA_LOG_DIRS=/var/lib/kafka/data" \
-            -e "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1" \
-            -e "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1" \
-            -e "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1" \
-            -e "KAFKA_AUTO_CREATE_TOPICS_ENABLE=false" \
-            -e "KAFKA_HEAP_OPTS=-Xms256m -Xmx512m" \
-            "${EW_CI_KAFKA_IMAGE}" >/dev/null
-          for i in $(seq 1 60); do
-            if docker exec ew-qual-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          docker exec ew-qual-kafka /opt/kafka/bin/kafka-topics.sh \
-            --bootstrap-server 127.0.0.1:9092 --create --if-not-exists \
-            --topic "${EW_CI_KAFKA_TOPIC}" --partitions 1 --replication-factor 1 >/dev/null
-      - name: Run full live PostgreSQL, active drain, SIGKILL recovery and Kafka qualification
+          EW_CI_PG_META_FILE="${RUNNER_TEMP}/qual-pg.meta" ./scripts/ci/setup-pg-fixture.sh
+          EW_CI_KAFKA_PERSISTENT_DIR="${RUNNER_TEMP}/kafka-persistent-data" \
+          EW_CI_KAFKA_META_FILE="${RUNNER_TEMP}/qual-kafka.meta" \
+            ./scripts/ci/setup-kafka-fixture.sh
+          cat "${RUNNER_TEMP}/qual-pg.meta" >> "${GITHUB_ENV}"
+          cat "${RUNNER_TEMP}/qual-kafka.meta" >> "${GITHUB_ENV}"
+      - name: Run mandatory process-level PostgreSQL 16.13 integration suite (strict manifest accounting)
         env:
           EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE: YES_DROP_EVENTWORKS_TEST_SCHEMA
           EVENTWORKS_TEST_PG_ALLOW_ROLE_ADMIN: YES_CREATE_DISPOSABLE_TEST_ROLE
           EVENTWORKS_TEST_PG_RUNTIME_ROLE: ew_runtime
           EVENTWORKS_TEST_PG_MIGRATOR_DSN: postgres://ew_migrator:ci_disposable_mig_pw_01@127.0.0.1:15434/eventworks_qual_test?sslmode=disable
           EVENTWORKS_TEST_PG_RUNTIME_DSN: postgres://ew_runtime:ci_disposable_run_pw_01@127.0.0.1:15434/eventworks_qual_test?sslmode=disable
+        run: |
+          ./scripts/ci/run-go-suite.sh \
+            --suite postgres-integration \
+            --job qual-postgres-integration \
+            --out-dir qual-integration-evidence \
+            --fixture "${PG_FIXTURE_IMAGE:-${EW_CI_PG_IMAGE}}" \
+            -- -p 1 -run '^(TestPostgres|TestPR06)' ./internal/adapter/outbound/postgres ./internal/bootstrap
+      - name: Run mandatory process-level Kafka 3.9.0 (+ ACL) integration suite (strict manifest accounting)
+        env:
+          EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE: YES_DROP_EVENTWORKS_TEST_SCHEMA
+          EVENTWORKS_TEST_PG_RUNTIME_ROLE: ew_runtime
+          EVENTWORKS_TEST_PG_MIGRATOR_DSN: postgres://ew_migrator:ci_disposable_mig_pw_01@127.0.0.1:15434/eventworks_qual_test?sslmode=disable
+          EVENTWORKS_TEST_PG_RUNTIME_DSN: postgres://ew_runtime:ci_disposable_run_pw_01@127.0.0.1:15434/eventworks_qual_test?sslmode=disable
           EVENTWORKS_TEST_KAFKA_ALLOW_ISOLATED: YES_ISOLATED_TEST_KAFKA
           EVENTWORKS_TEST_KAFKA_BROKERS: 127.0.0.1:19092
           EVENTWORKS_TEST_KAFKA_TOPIC: eventworks.test.qual.v1
+          EVENTWORKS_TEST_KAFKA_ACL_BROKERS: 127.0.0.1:19094
+          EVENTWORKS_TEST_KAFKA_ACL_DENIED_TOPIC: eventworks.test.acl.denied.v1
         run: |
-          go test -p 1 -count=1 -run '^(TestPostgres|TestPR06|TestPR05)' ./internal/adapter/outbound/postgres ./internal/bootstrap
-      - name: Persistent-storage Kafka broker restart verification
-        if: ${{ inputs.run_persistent_broker_restart }}
+          ./scripts/ci/run-go-suite.sh \
+            --suite kafka-integration \
+            --job qual-kafka-integration \
+            --out-dir qual-integration-evidence \
+            --fixture "${PG_FIXTURE_IMAGE:-${EW_CI_PG_IMAGE}}" \
+            --fixture "${KAFKA_FIXTURE_IMAGE:-${EW_CI_KAFKA_IMAGE}}" \
+            -- -p 1 -run '^TestPR05' ./internal/bootstrap
+      - name: Persistent-storage Kafka broker restart durability verification (CIH-F03)
+        id: restart_drill
         env:
           EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE: YES_DROP_EVENTWORKS_TEST_SCHEMA
           EVENTWORKS_TEST_PG_RUNTIME_ROLE: ew_runtime
@@ -245,17 +270,73 @@ jobs:
           EVENTWORKS_TEST_KAFKA_BROKERS: 127.0.0.1:19092
           EVENTWORKS_TEST_KAFKA_TOPIC: eventworks.test.qual.v1
         run: |
-          docker restart ew-qual-kafka >/dev/null
+          if [[ "${{ inputs.run_persistent_broker_restart }}" != "true" ]]; then
+            echo "status=SKIPPED_BY_INPUT" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # 1. Establish known pre-restart committed publication receipt in PG + persistent Kafka volume.
+          go test -p 1 -count=1 -run '^TestPR05FullEndToEndHTTPAndDefaultOffActivation$' ./internal/bootstrap
+
+          RECEIPT_META="$(docker exec -e "PGPASSWORD=ci_disposable_mig_pw_01" "${EW_CI_PG_CONTAINER}" \
+            psql -h 127.0.0.1 -p 5432 -U ew_migrator -d "${EW_CI_PG_DB}" -tAq \
+            -c "SELECT event_id || '|' || ack_topic || '|' || ack_partition || '|' || ack_offset FROM eventworks.publications WHERE state = 'ACKED' AND ack_topic IS NOT NULL AND ack_partition IS NOT NULL AND ack_offset IS NOT NULL ORDER BY ack_at DESC LIMIT 1;")"
+          IFS='|' read -r PRE_EVENT_ID PRE_TOPIC PRE_PART PRE_OFFSET <<< "${RECEIPT_META}"
+
+          test -n "${PRE_EVENT_ID}" && test -n "${PRE_TOPIC}" && test -n "${PRE_PART}" && test -n "${PRE_OFFSET}"
+
+          PRE_SHA="$(docker exec "${EW_CI_KAFKA_CONTAINER}" /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server 127.0.0.1:29092 \
+            --topic "${PRE_TOPIC}" --partition "${PRE_PART}" --offset "${PRE_OFFSET}" --max-messages 1 --timeout-ms 10000 \
+            2>/dev/null | sha256sum | awk '{print $1}')"
+          test -n "${PRE_SHA}"
+
+          # 2. Restart the actual persistent-storage Kafka broker container.
+          docker restart "${EW_CI_KAFKA_CONTAINER}" >/dev/null
           for i in $(seq 1 60); do
-            if docker exec ew-qual-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --describe --topic "${EW_CI_KAFKA_TOPIC}" >/dev/null 2>&1; then
+            if docker exec "${EW_CI_KAFKA_CONTAINER}" /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --describe --topic "${PRE_TOPIC}" >/dev/null 2>&1; then
               break
+            fi
+            if [[ "$i" -eq 60 ]]; then
+              echo "ERROR: persistent Kafka broker failed to recover after restart" >&2
+              exit 1
             fi
             sleep 1
           done
+
+          # 3. Verify the EXACT pre-restart record at (partition, offset) survived restart with identical bytes and event_id.
+          POST_PAYLOAD="$(docker exec "${EW_CI_KAFKA_CONTAINER}" /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server 127.0.0.1:29092 \
+            --topic "${PRE_TOPIC}" --partition "${PRE_PART}" --offset "${PRE_OFFSET}" --max-messages 1 --timeout-ms 10000 \
+            2>/dev/null)"
+          POST_SHA="$(printf '%s\n' "${POST_PAYLOAD}" | sha256sum | awk '{print $1}')"
+          test "${PRE_SHA}" = "${POST_SHA}"
+          echo "${POST_PAYLOAD}" | grep -q "\"event_id\":\"${PRE_EVENT_ID}\""
+
+          # 4. Also verify continued post-restart write availability via a fresh E2E run.
           go test -p 1 -count=1 -run '^TestPR05FullEndToEndHTTPAndDefaultOffActivation$' ./internal/bootstrap
-      - name: Cleanup disposable qualification fixtures
+
+          echo "Persistent broker restart verified: event_id=${PRE_EVENT_ID} topic=${PRE_TOPIC} partition=${PRE_PART} offset=${PRE_OFFSET} sha256=${POST_SHA}"
+          echo "status=PASS" >> "${GITHUB_OUTPUT}"
+      - name: Cleanup run-owned disposable qualification fixtures
         if: always()
-        run: docker rm -f ew-qual-kafka ew-ci-postgres >/dev/null 2>&1 || true
+        run: |
+          for cname in "${EW_CI_KAFKA_CONTAINER}" "${EW_CI_KAFKA_ACL_CONTAINER}" "${EW_CI_PG_CONTAINER}"; do
+            if docker inspect "${cname}" >/dev/null 2>&1; then
+              OWNED="$(docker inspect --format='{{index .Config.Labels "eventworks.ci.owned"}}' "${cname}" 2>/dev/null || echo '')"
+              if [[ "${OWNED}" == "true" ]]; then
+                docker rm -f "${cname}" >/dev/null 2>&1 || true
+              fi
+            fi
+          done
+      - name: Upload Stage 4 qualification integration evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: qualification-process-level-integration
+          path: qual-integration-evidence/
+          retention-days: 14
+          if-no-files-found: warn
 
   stage5-pending-pr07b-summary:
     name: stage5-external-pr07b-boundary-summary
@@ -265,24 +346,30 @@ jobs:
     needs:
       - stage1-offline-checks
       - stage2-3-container-sbom-vuln
-      - stage4-live-pg-kafka-drain-and-broker-restart
+      - stage4-process-level-pg-kafka-and-persistent-restart
     steps:
-      - name: Record explicit PR07-B external qualification boundary
+      - name: Record explicit release qualification results and pending gates
         run: |
-          cat >> "${GITHUB_STEP_SUMMARY}" <<'EOF'
+          RESTART_ST="${{ needs.stage4-process-level-pg-kafka-and-persistent-restart.outputs.persistent_restart_status }}"
+          if [[ -z "${RESTART_ST}" ]]; then
+            RESTART_ST="NOT_EXECUTED"
+          fi
+          cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
           ## EventWorks Release Qualification Summary
 
-          - **Stage 1 (Offline regression/conformance):** `${{ needs.stage1-offline-checks.result }}`
-          - **Stage 2-3 (Digest-pinned build, smoke, Syft v1.26.1 SBOM, Trivy v0.62.1):** `${{ needs.stage2-3-container-sbom-vuln.result }}`
-          - **Stage 4 (Disposable PG 16.13 + Kafka 3.9.0 active drain & persistent broker restart):** `${{ needs.stage4-live-pg-kafka-drain-and-broker-restart.result }}`
+          - **Stage 1 (Offline regression/conformance):** \`${{ needs.stage1-offline-checks.result }}\`
+          - **Stage 2-3 (Digest-pinned build, Foundation smoke, Syft v1.26.1 SBOM, strict Trivy v0.62.1):** \`${{ needs.stage2-3-container-sbom-vuln.result }}\`
+          - **Stage 4 (Process-level PG 16.13 + Kafka 3.9.0 + ACL integration under strict manifest accounting):** \`${{ needs.stage4-process-level-pg-kafka-and-persistent-restart.result }}\`
+          - **Stage 4 Persistent Broker Restart Durability Drill:** \`${RESTART_ST}\`
 
-          ### Remaining PR07-B Gates Requiring Authorized External Infrastructure (NOT Verified Here)
-          - Registry manifest digest publication (`@sha256`) to an approved container registry
-          - Live Kubernetes cluster deployment, Restricted PSS admission, live CNI NetworkPolicy enforcement (including Kafka advertised broker addresses), and `Recreate` rollout
-          - Isolated PostgreSQL `pg_dump` / `pg_restore` + `ReconcileCapacity` + Kafka redelivery drill
+          ### Remaining Pending Gates (NOT Verified in This Workflow)
+          - **Same-image candidate container business-profile active in-flight SIGTERM drain** (Stage 4 runs process-level Go integration tests, not same-image container business drain)
+          - Registry manifest digest publication (\`@sha256\`) to an approved container registry
+          - Live Kubernetes cluster deployment, Restricted PSS admission, live CNI NetworkPolicy enforcement (including Kafka advertised broker addresses), and \`Recreate\` rollout
+          - Isolated PostgreSQL \`pg_dump\` / \`pg_restore\` + \`ReconcileCapacity\` + Kafka redelivery drill
           - Live governed TLS / SASL / mTLS external PostgreSQL, Kafka, OIDC/JWKS, and OTLP integration
-          - Staged single-/two-replica `tools/loadgen` capacity/soak measurements, RTO/RPO, owner-approved SLOs, and post-Z-1 production retention approval
+          - Staged single-/two-replica \`tools/loadgen\` capacity/soak measurements, RTO/RPO, owner-approved SLOs, and post-Z-1 production retention approval
           EOF
-          if [[ "${{ needs.stage1-offline-checks.result }}" != "success" || "${{ needs.stage2-3-container-sbom-vuln.result }}" != "success" || "${{ needs.stage4-live-pg-kafka-drain-and-broker-restart.result }}" != "success" ]]; then
+          if [[ "${{ needs.stage1-offline-checks.result }}" != "success" || "${{ needs.stage2-3-container-sbom-vuln.result }}" != "success" || "${{ needs.stage4-process-level-pg-kafka-and-persistent-restart.result }}" != "success" ]]; then
             exit 1
           fi

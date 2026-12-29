@@ -47,6 +47,23 @@ jobs:
             -- ./...
       - name: Build static EventWorks binary
         run: make build
+      - name: Emit structured failure evidence on pre-test setup failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/go-check.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job go-check \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --go-version "$(go env GOVERSION 2>/dev/null || echo unknown)" \
+              --scope "fast-unit-and-architecture-without-live-fixtures" \
+              --check "pre_test_toolchain_or_hygiene=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/go-check.json \
+              --out-md ci-evidence/go-check.md || true
+          fi
       - name: Upload go-check evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -81,6 +98,23 @@ jobs:
             --job go-race \
             --out-dir ci-evidence \
             -- -race ./...
+      - name: Emit structured failure evidence on pre-test setup failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/go-race.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job go-race \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --go-version "$(go env GOVERSION 2>/dev/null || echo unknown)" \
+              --scope "race-detector-unit-and-architecture-without-live-fixtures" \
+              --check "pre_test_toolchain=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/go-race.json \
+              --out-md ci-evidence/go-race.md || true
+          fi
       - name: Upload go-race evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -140,6 +174,22 @@ jobs:
             --out-md ci-evidence/contract-check.md
           cat ci-evidence/contract-check.md >> "${GITHUB_STEP_SUMMARY}"
           exit "${OVERALL}"
+      - name: Emit structured failure evidence on pre-test setup failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/contract-check.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job contract-check \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --scope "canonical-doccheck-and-openapi-3.1-semantic-lint" \
+              --check "pre_test_setup=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/contract-check.json \
+              --out-md ci-evidence/contract-check.md || true
+          fi
       - name: Upload contract-check evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -196,6 +246,22 @@ jobs:
             --out-md ci-evidence/dependency-security.md
           cat ci-evidence/dependency-security.md >> "${GITHUB_STEP_SUMMARY}"
           exit "${OVERALL}"
+      - name: Emit structured failure evidence on pre-test setup failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/dependency-security.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job dependency-security \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --scope "go-module-checksum-and-govulncheck-vulnerability-scan" \
+              --check "pre_test_setup=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/dependency-security.json \
+              --out-md ci-evidence/dependency-security.md || true
+          fi
       - name: Upload dependency-security evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -214,6 +280,7 @@ jobs:
     env:
       GOTOOLCHAIN: local
       EW_CI_PG_IMAGE: postgres:16.13
+      EW_CI_PG_CONTAINER: ew-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
       EW_CI_PG_PORT: "15432"
       EW_CI_PG_DB: eventworks_ci_test
     steps:
@@ -227,7 +294,8 @@ jobs:
       - name: Provision disposable PostgreSQL 16.13 fixture
         run: |
           test "$(go env GOVERSION)" = "go$(cat .go-version)"
-          ./scripts/ci/setup-pg-fixture.sh
+          EW_CI_PG_META_FILE="${RUNNER_TEMP}/pg-fixture.meta" ./scripts/ci/setup-pg-fixture.sh
+          cat "${RUNNER_TEMP}/pg-fixture.meta" >> "${GITHUB_ENV}"
       - name: Run mandatory serialized PostgreSQL 16.13 integration suite
         env:
           EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE: YES_DROP_EVENTWORKS_TEST_SCHEMA
@@ -240,11 +308,36 @@ jobs:
             --suite postgres-integration \
             --job postgres-integration \
             --out-dir ci-evidence \
-            --fixture "${EW_CI_PG_IMAGE}" \
+            --fixture "${PG_FIXTURE_IMAGE:-${EW_CI_PG_IMAGE}}" \
+            --tool "postgres_server_version=${PG_SERVER_VERSION:-unknown}" \
             -- -p 1 -run '^(TestPostgres|TestPR06)' ./internal/adapter/outbound/postgres ./internal/bootstrap
-      - name: Cleanup disposable PostgreSQL container
+      - name: Emit structured failure evidence on fixture or pre-test failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/postgres-integration.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job postgres-integration \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --go-version "$(go env GOVERSION 2>/dev/null || echo unknown)" \
+              --scope "real-postgresql-16.13-disposable-integration" \
+              --fixture "${PG_FIXTURE_IMAGE:-${EW_CI_PG_IMAGE}}" \
+              --check "fixture_init_or_pre_test_setup=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/postgres-integration.json \
+              --out-md ci-evidence/postgres-integration.md || true
+          fi
+      - name: Cleanup run-owned disposable PostgreSQL container
         if: always()
-        run: docker rm -f ew-ci-postgres >/dev/null 2>&1 || true
+        run: |
+          if docker inspect "${EW_CI_PG_CONTAINER}" >/dev/null 2>&1; then
+            OWNED="$(docker inspect --format='{{index .Config.Labels "eventworks.ci.owned"}}' "${EW_CI_PG_CONTAINER}" 2>/dev/null || echo '')"
+            if [[ "${OWNED}" == "true" ]]; then
+              docker rm -f "${EW_CI_PG_CONTAINER}" >/dev/null 2>&1 || true
+            fi
+          fi
       - name: Upload postgres-integration evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -263,13 +356,16 @@ jobs:
     env:
       GOTOOLCHAIN: local
       EW_CI_PG_IMAGE: postgres:16.13
-      EW_CI_PG_CONTAINER: ew-ci-kafka-pg
+      EW_CI_PG_CONTAINER: ew-ci-kafka-pg-${{ github.run_id }}-${{ github.run_attempt }}
       EW_CI_PG_PORT: "15433"
       EW_CI_PG_DB: eventworks_kafka_test
       EW_CI_KAFKA_IMAGE: apache/kafka:3.9.0
+      EW_CI_KAFKA_CONTAINER: ew-ci-kafka-${{ github.run_id }}-${{ github.run_attempt }}
+      EW_CI_KAFKA_ACL_CONTAINER: ew-ci-kafka-acl-${{ github.run_id }}-${{ github.run_attempt }}
       EW_CI_KAFKA_PORT: "19092"
       EW_CI_KAFKA_ACL_PORT: "19094"
       EW_CI_KAFKA_TOPIC: eventworks.test.ci.v1
+      EW_CI_KAFKA_ACL_DENIED_TOPIC: eventworks.test.acl.denied.v1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -278,11 +374,13 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
-      - name: Provision disposable PostgreSQL 16.13 and Kafka 3.9.0 KRaft fixtures
+      - name: Provision disposable PostgreSQL 16.13 and dual-listener Kafka 3.9.0 KRaft fixtures
         run: |
           test "$(go env GOVERSION)" = "go$(cat .go-version)"
-          ./scripts/ci/setup-pg-fixture.sh
-          ./scripts/ci/setup-kafka-fixture.sh
+          EW_CI_PG_META_FILE="${RUNNER_TEMP}/pg-kafka-fixture.meta" ./scripts/ci/setup-pg-fixture.sh
+          EW_CI_KAFKA_META_FILE="${RUNNER_TEMP}/kafka-fixture.meta" ./scripts/ci/setup-kafka-fixture.sh
+          cat "${RUNNER_TEMP}/pg-kafka-fixture.meta" >> "${GITHUB_ENV}"
+          cat "${RUNNER_TEMP}/kafka-fixture.meta" >> "${GITHUB_ENV}"
       - name: Run mandatory serialized Kafka E2E, ACK-before-T7 SIGKILL and ACL suite
         env:
           EVENTWORKS_TEST_PG_ALLOW_DESTRUCTIVE: YES_DROP_EVENTWORKS_TEST_SCHEMA
@@ -299,12 +397,39 @@ jobs:
             --suite kafka-integration \
             --job kafka-integration \
             --out-dir ci-evidence \
-            --fixture "${EW_CI_PG_IMAGE}" \
-            --fixture "${EW_CI_KAFKA_IMAGE}" \
+            --fixture "${PG_FIXTURE_IMAGE:-${EW_CI_PG_IMAGE}}" \
+            --fixture "${KAFKA_FIXTURE_IMAGE:-${EW_CI_KAFKA_IMAGE}}" \
             -- -p 1 -run '^TestPR05' ./internal/bootstrap
-      - name: Cleanup disposable Kafka and PostgreSQL containers
+      - name: Emit structured failure evidence on fixture or pre-test failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/kafka-integration.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job kafka-integration \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --go-version "$(go env GOVERSION 2>/dev/null || echo unknown)" \
+              --scope "real-kafka-3.9.0-kraft-and-postgresql-16.13-e2e-integration" \
+              --fixture "${PG_FIXTURE_IMAGE:-${EW_CI_PG_IMAGE}}" \
+              --fixture "${KAFKA_FIXTURE_IMAGE:-${EW_CI_KAFKA_IMAGE}}" \
+              --check "fixture_init_or_pre_test_setup=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/kafka-integration.json \
+              --out-md ci-evidence/kafka-integration.md || true
+          fi
+      - name: Cleanup run-owned disposable Kafka and PostgreSQL containers
         if: always()
-        run: docker rm -f ew-ci-kafka ew-ci-kafka-acl ew-ci-kafka-pg >/dev/null 2>&1 || true
+        run: |
+          for cname in "${EW_CI_KAFKA_CONTAINER}" "${EW_CI_KAFKA_ACL_CONTAINER}" "${EW_CI_PG_CONTAINER}"; do
+            if docker inspect "${cname}" >/dev/null 2>&1; then
+              OWNED="$(docker inspect --format='{{index .Config.Labels "eventworks.ci.owned"}}' "${cname}" 2>/dev/null || echo '')"
+              if [[ "${OWNED}" == "true" ]]; then
+                docker rm -f "${cname}" >/dev/null 2>&1 || true
+              fi
+            fi
+          done
       - name: Upload kafka-integration evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -357,6 +482,23 @@ jobs:
             --tool "docker_compose=${COMPOSE_VER}" \
             --tool "kubeconform=v0.7.0" \
             -- -race ./internal/archtest ./tools/deploycheck ./tools/loadgen
+      - name: Emit structured failure evidence on tool setup or schema failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/deployment-conformance.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job deployment-conformance \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --go-version "$(go env GOVERSION 2>/dev/null || echo unknown)" \
+              --scope "offline-compose-kustomize-kubeconform-deploycheck-loadgen-conformance" \
+              --check "tool_setup_or_kubeconform=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/deployment-conformance.json \
+              --out-md ci-evidence/deployment-conformance.md || true
+          fi
       - name: Upload deployment-conformance evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -382,10 +524,26 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
-      - name: Build candidate Dockerfile and execute Foundation & migration CLI smoke assertions
+      - name: Build candidate Dockerfile and execute Foundation & migration CLI routing smoke assertions
         run: |
           test "$(go env GOVERSION)" = "go$(cat .go-version)"
           ./scripts/ci/container-smoke.sh
+      - name: Emit structured failure evidence on pre-smoke setup failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/container-smoke.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job container-smoke \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --scope "foundation-container-smoke-and-migrate-cli-routing-not-active-business-drain" \
+              --check "pre_smoke_setup=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/container-smoke.json \
+              --out-md ci-evidence/container-smoke.md || true
+          fi
       - name: Upload container-smoke evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -428,7 +586,7 @@ jobs:
         with:
           pattern: evidence-*
           path: ci-evidence-all
-      - name: Enforce mandatory CI jobs and structured evidence integrity
+      - name: Enforce mandatory CI jobs and structured evidence integrity (CIH-F04)
         run: |
           mkdir -p ci-evidence
           printf '%s\n' "${NEEDS_JSON}" > "${RUNNER_TEMP}/ci-needs.json"
@@ -438,6 +596,7 @@ jobs:
             --needs-json "@${RUNNER_TEMP}/ci-needs.json" \
             --evidence-dir ci-evidence-all \
             --expected-commit "${GITHUB_SHA}" \
+            --expected-run-id "${GITHUB_RUN_ID}" \
             --out-json ci-evidence/ci-required.json \
             --out-md ci-evidence/ci-required.md || GATE_EXIT=$?
           if [[ -f ci-evidence/ci-required.md ]]; then

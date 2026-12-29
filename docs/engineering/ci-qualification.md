@@ -47,10 +47,10 @@ All 8 automatic jobs run in parallel on `ubuntu-24.04` with `permissions: { cont
   3. Live governed TLS/SASL/mTLS external PostgreSQL, Kafka, OIDC/JWKS, and OTLP integration.
   4. Staged single-replica & controlled two-replica `tools/loadgen` capacity/soak runs, measured RTO/RPO, owner-approved SLOs, and separate post-Z-1 production retention approval.
 
-## 4. Vulnerability Acceptance & Exception Policy (WP-06)
+## 4. Vulnerability Acceptance & Exception Policy (WP-06 / CIH-F06)
 
 - **Go vulnerabilities (`govulncheck@v1.9.0`):** Any reachable vulnerability in application or module code FAILS `dependency-security` and release qualification.
-- **Container image vulnerabilities (`trivy v0.62.1` in `qualification.yml`):** Any `CRITICAL` or `HIGH` vulnerability with an available fix FAILS release qualification (`--severity HIGH,CRITICAL --exit-code 1`).
+- **Container image vulnerabilities (`trivy v0.62.1` in `qualification.yml`):** **ALL** `CRITICAL` and `HIGH` vulnerabilities (both fixed and unfixed) FAIL release qualification (`--scanners vuln --severity HIGH,CRITICAL --exit-code 1`). Silent `--ignore-unfixed` waiving is forbidden. Each scan records `trivy-scan-metadata.json` containing candidate image identity, Trivy version, vulnerability DB version/timestamp, scan scope, and approved exceptions.
 - **Time-bounded exception process:** Unfixed upstream OS/Go CVEs may be waived ONLY via an explicit owner-approved written exception record in `docs/verification.md` specifying exact CVE ID, affected package/image digest, exploitability rationale, compensating control, and expiry date (maximum 30 days). Silent ignore files or permanent suppressions are forbidden.
 
 ## 5. Proposed Required Status-Check Policy for `master` (WP-07)
