@@ -24,7 +24,7 @@ EW-DOC01, EW-DESIGN01 and EW-DOC02 merged; EW-DOC03 human developer onboarding c
 | First package | [EW-PR01](ew-pr01.md) | qualification pending |
 | Documentation package | [EW-DOC01](engineering/work-packages/ew-doc01.md) | merged PR #2; basic CI passed |
 | Next package | [EW-PR02](engineering/work-packages/ew-pr02.md) | proposed, not started |
-| Development workflow | [Engineering guide](engineering/development.md) | process |
+| Development workflow | [Engineering guide](engineering/development.md), [CI & qualification](engineering/ci-qualification.md) | process & CI gates |
 | Verification | [Evidence](verification.md), [Verification map](agent/verification-map.md) | actual vs planned |
 | GitHub | [Setup](github-setup.md) | checklist |
 | Agent task routing | [Task router](agent/task-router.md) | read on demand |

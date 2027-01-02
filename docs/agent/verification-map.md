@@ -10,7 +10,7 @@ Commands below are current only when explicitly marked available. Planned tests 
 | R-03/04 / US-02/05 | real PG concurrent idempotency, conflict, rollback, claim/fence, crash/restart, capacity | planned PR04 |
 | R-05/06 / US-06/07 | real test Kafka ACK/partition/offset, outage, ACL deny, ACK/SQL crash injection, stable bytes/id, publish retry without processor | planned PR05 |
 | R-07/08 / US-04/09 | authorized query, redaction, bounded labels, trace propagation, health policy | planned PR06 |
-| R-09/11 / US-10 | `internal/archtest/deploy_conformance_test.go`, `cmd/eventworks/main_test.go`, `internal/config/migrate_test.go`, `internal/adapter/outbound/postgres/migrate_test.go`, `tools/loadgen/main_test.go`, `kubectl kustomize`, `scripts/release-preflight.sh` + live container/K8s/backup-restore/load runs | PR07-A offline & unit PASS; PR07-B live infra pending |
+| R-09/11 / US-10 | `.github/workflows/ci.yml` (`8` jobs + `ci-required`), `ci/mandatory-tests.json`, `tools/testevidence`, `tools/deploycheck` (F06-B/C/D), `internal/archtest/deploy_conformance_test.go`, `cmd/eventworks/main_test.go`, `internal/config/migrate_test.go`, `internal/adapter/outbound/postgres/migrate_test.go`, `tools/loadgen/main_test.go`, `kubectl kustomize` + `kubeconform v0.7.0`, `scripts/release-preflight.sh`, `.github/workflows/qualification.yml` | Local CIH-PR01 checks PASS; remote GitHub Actions CI run & PR07-B live external infra pending |
 | R-10 / US-11 | UI states, permissions, real contract and reconnect | deferred PR08 |
 | R-12 / US-12 | `go run ./tools/doccheck`, `go test ./tools/doccheck`, agent route/usage study | doccheck implemented; actual agent runs pending |
 

@@ -24,3 +24,9 @@ Create user/org Project v2 named EventWorks Engineering, add repository issues. 
 
 ## Verified active master ruleset (2026-12-14 Taipei)
 GitHub API: repository public, default branch master, protected=true. [master-protection, ID 29426335](https://github.com/PenHsuanWang/event-works/rules/29426335), enforcement active, target default branch, no bypass actors or exclusions. Rules: deletion restriction, non-fast-forward restriction, pull request required (0 approvals; no required code owner, last push approval, review thread resolution or extra Copilot approval), required linear history. Merge methods listed merge/squash/rebase; ordinary merge commits conflict with linear history. No required status check, deployment, code scanning, code quality or automatic Copilot review rule in this ruleset. CI still runs; a failed check is not a PASS and exceptions require explicit owner approval and evidence under the engineering policy. GitHub does not distinguish humans and agents using identical credentials. This is an API observation, not a destructive enforcement test or account billing audit. Settings can drift; verify before relying on them. No settings changes in EW-DOC03.
+
+## Proposed required status-check policy (CIH-PR01 WP-07 — NOT YET ENABLED)
+Following CIH-PR01 hardening (see [CI & qualification governance](engineering/ci-qualification.md)), `.github/workflows/ci.yml` defines a single stable aggregate gate job named `ci-required` (`if: always()`, `needs:` all 8 mandatory CI jobs, verifying downloaded commit-bound evidence JSONs via `tools/testevidence aggregate`).
+
+- **Proposed ruleset update (awaits separate owner authorization AFTER remote `ci.yml` executes green on GitHub Actions):** Add `ci-required` as the single required status check on `master-protection` (ID `29426335`).
+- **Status:** Ruleset `29426335` was **not modified** during CIH-PR01. No billing, runner, permission, or branch-protection settings were changed.
