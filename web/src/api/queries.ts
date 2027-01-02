@@ -1,5 +1,6 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../auth/AuthContext';
+import { isApiError } from './errors';
 import type { JobListParams, JobState, PageParams, PublicationListParams } from './types';
 
 export const POLL_INTERVALS = {
@@ -106,27 +107,55 @@ export function useJobEventsQuery(jobId: string, params: PageParams, pollActive:
 
 export function useJobInputQuery(jobId: string, enabled: boolean) {
   const { apiClient, session } = useAuth();
+  const queryClient = useQueryClient();
   const sessionKey = session?.sessionKey ?? 'anonymous';
+  const key = queryKeys.jobInput(sessionKey, jobId);
   return useQuery({
-    queryKey: queryKeys.jobInput(sessionKey, jobId),
-    queryFn: ({ signal }) => apiClient.getJobInput(jobId, signal),
+    queryKey: key,
+    queryFn: async ({ signal }) => {
+      try {
+        return await apiClient.getJobInput(jobId, signal);
+      } catch (err) {
+        if (isApiError(err) && (err.status === 403 || err.status === 404 || err.status === 410)) {
+          queryClient.setQueryData(key, undefined);
+        }
+        throw err;
+      }
+    },
     enabled: Boolean(session) && enabled && jobId.trim() !== '',
+    retry: false,
     staleTime: Infinity,
     refetchInterval: false,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: false,
   });
 }
 
 export function useJobResultQuery(jobId: string, enabled: boolean) {
   const { apiClient, session } = useAuth();
+  const queryClient = useQueryClient();
   const sessionKey = session?.sessionKey ?? 'anonymous';
+  const key = queryKeys.jobResult(sessionKey, jobId);
   return useQuery({
-    queryKey: queryKeys.jobResult(sessionKey, jobId),
-    queryFn: ({ signal }) => apiClient.getJobResult(jobId, signal),
+    queryKey: key,
+    queryFn: async ({ signal }) => {
+      try {
+        return await apiClient.getJobResult(jobId, signal);
+      } catch (err) {
+        if (isApiError(err) && (err.status === 403 || err.status === 404 || err.status === 410)) {
+          queryClient.setQueryData(key, undefined);
+        }
+        throw err;
+      }
+    },
     enabled: Boolean(session) && enabled && jobId.trim() !== '',
+    retry: false,
     staleTime: Infinity,
     refetchInterval: false,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: false,
   });
 }
 

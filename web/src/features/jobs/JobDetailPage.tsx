@@ -164,7 +164,7 @@ export function JobDetailPage({ renderRetryControl }: JobDetailPageProps) {
             />
           </div>
 
-          <PayloadInspectorPanel jobId={job.job_id} />
+          <PayloadInspectorPanel key={job.job_id} jobId={job.job_id} />
           <JobTimelinePanel jobId={job.job_id} pollActive={pollActive} />
         </>
       )}

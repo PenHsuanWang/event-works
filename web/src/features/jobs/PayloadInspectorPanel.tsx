@@ -54,11 +54,40 @@ function PayloadErrorState({ kind, error }: { kind: PayloadTab; error: unknown }
 
 export function PayloadInspectorPanel({ jobId }: PayloadInspectorPanelProps) {
   const [activeTab, setActiveTab] = useState<PayloadTab>('input');
-  const [loadInput, setLoadInput] = useState(false);
-  const [loadResult, setLoadResult] = useState(false);
+  const [requestedInputJobId, setRequestedInputJobId] = useState<string | null>(null);
+  const [requestedResultJobId, setRequestedResultJobId] = useState<string | null>(null);
+
+  const loadInput = requestedInputJobId === jobId;
+  const loadResult = requestedResultJobId === jobId;
 
   const inputQuery = useJobInputQuery(jobId, loadInput);
   const resultQuery = useJobResultQuery(jobId, loadResult);
+
+  const handleLoadInput = () => {
+    setRequestedInputJobId(jobId);
+    if (inputQuery.isError && !inputQuery.isFetching) {
+      void inputQuery.refetch();
+    }
+  };
+
+  const handleReloadInput = () => {
+    if (!inputQuery.isFetching) {
+      void inputQuery.refetch();
+    }
+  };
+
+  const handleLoadResult = () => {
+    setRequestedResultJobId(jobId);
+    if (resultQuery.isError && !resultQuery.isFetching) {
+      void resultQuery.refetch();
+    }
+  };
+
+  const handleReloadResult = () => {
+    if (!resultQuery.isFetching) {
+      void resultQuery.refetch();
+    }
+  };
 
   return (
     <div className="ew-card">
@@ -109,19 +138,29 @@ export function PayloadInspectorPanel({ jobId }: PayloadInspectorPanelProps) {
             <button
               type="button"
               className="ew-btn ew-btn-primary"
-              onClick={() => setLoadInput(true)}
+              onClick={handleLoadInput}
             >
               Load input payload
             </button>
           ) : (
             <>
+              <div className="ew-row-actions" style={{ marginBottom: '10px' }}>
+                <button
+                  type="button"
+                  className="ew-btn"
+                  disabled={inputQuery.isFetching}
+                  onClick={handleReloadInput}
+                >
+                  {inputQuery.isFetching ? 'Reloading input payload…' : 'Reload input payload'}
+                </button>
+              </div>
               {inputQuery.isPending && (
                 <p role="status" aria-live="polite">
                   Loading retained input payload…
                 </p>
               )}
               {inputQuery.isError && <PayloadErrorState kind="input" error={inputQuery.error} />}
-              {inputQuery.data && (
+              {!inputQuery.isError && inputQuery.data && (
                 <RawJsonViewer
                   label="Retained Input Payload"
                   formattedJson={inputQuery.data.formattedDataJson}
@@ -140,19 +179,29 @@ export function PayloadInspectorPanel({ jobId }: PayloadInspectorPanelProps) {
             <button
               type="button"
               className="ew-btn ew-btn-primary"
-              onClick={() => setLoadResult(true)}
+              onClick={handleLoadResult}
             >
               Load processed result
             </button>
           ) : (
             <>
+              <div className="ew-row-actions" style={{ marginBottom: '10px' }}>
+                <button
+                  type="button"
+                  className="ew-btn"
+                  disabled={resultQuery.isFetching}
+                  onClick={handleReloadResult}
+                >
+                  {resultQuery.isFetching ? 'Reloading processed result…' : 'Reload processed result'}
+                </button>
+              </div>
               {resultQuery.isPending && (
                 <p role="status" aria-live="polite">
                   Loading retained processed result…
                 </p>
               )}
               {resultQuery.isError && <PayloadErrorState kind="result" error={resultQuery.error} />}
-              {resultQuery.data && (
+              {!resultQuery.isError && resultQuery.data && (
                 <RawJsonViewer
                   label="Retained Processed Result"
                   formattedJson={resultQuery.data.formattedDataJson}
