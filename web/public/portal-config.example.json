@@ -1,0 +1,13 @@
+{
+  "auth_mode": "oidc_pkce",
+  "oidc": {
+    "authority": "https://idp.example.invalid",
+    "client_id": "eventworks-ops-portal-example",
+    "redirect_uri": "https://ops.example.invalid/auth/callback",
+    "post_logout_redirect_uri": "https://ops.example.invalid/signed-out",
+    "scope": "openid profile",
+    "audience": "eventworks-api"
+  },
+  "environment_label": "synthetic-example",
+  "external_metrics_url": ""
+}

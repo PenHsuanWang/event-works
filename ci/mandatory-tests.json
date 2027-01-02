@@ -9,7 +9,9 @@
     "postgres-integration",
     "kafka-integration",
     "deployment-conformance",
-    "container-smoke"
+    "container-smoke",
+    "web-check",
+    "web-e2e-integration"
   ],
   "required_checks": {
     "contract-check": [
@@ -31,6 +33,17 @@
       "foundation_readyz_200",
       "foundation_business_route_404",
       "foundation_idle_sigterm_exit_0"
+    ],
+    "web-check": [
+      "web_npm_ci",
+      "web_eslint_a11y",
+      "web_typecheck",
+      "web_unit_tests",
+      "web_production_build",
+      "web_prod_audit"
+    ],
+    "web-e2e-integration": [
+      "q08a_real_backend_playwright"
     ]
   },
   "suites": {

@@ -465,15 +465,15 @@ func TestVerifyAndAggregateGates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load real ci/mandatory-tests.json: %v", err)
 		}
-		if len(m.RequiredCIJobs) != 8 {
-			t.Fatalf("expected 8 required_ci_jobs, got %d", len(m.RequiredCIJobs))
+		if len(m.RequiredCIJobs) != 10 {
+			t.Fatalf("expected 10 required_ci_jobs, got %d", len(m.RequiredCIJobs))
 		}
 		for _, suiteID := range []string{"go-check", "go-race", "postgres-integration", "kafka-integration", "deployment-conformance"} {
 			if sc, ok := m.Suites[suiteID]; !ok || len(sc.MandatoryTests) == 0 {
 				t.Fatalf("missing or empty mandatory suite %q in real manifest", suiteID)
 			}
 		}
-		for _, checkJob := range []string{"contract-check", "dependency-security", "container-smoke"} {
+		for _, checkJob := range []string{"contract-check", "dependency-security", "container-smoke", "web-check", "web-e2e-integration"} {
 			if checks, ok := m.RequiredChecks[checkJob]; !ok || len(checks) == 0 {
 				t.Fatalf("missing or empty required_checks for %q in real manifest", checkJob)
 			}

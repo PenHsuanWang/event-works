@@ -16,7 +16,7 @@ EW-DOC01, EW-DESIGN01 and EW-DOC02 merged; EW-DOC03 human developer onboarding c
 | Data processing | [Processor and pipeline](contracts/processor-pipeline.md) | proposed contract |
 | Event format/delivery | [Event contract](contracts/event.md) | proposed contract |
 | Jobs and database | [Job and persistence](contracts/job-persistence.md) | proposed contract |
-| Operations UI | [Operations UX](product/operations-ui.md) | deferred design |
+| Operations UI | [Operations UX](product/operations-ui.md), [UI hosting](operations/operations-ui-hosting.md) | EW-PR08 implemented (`web/`); hosted CI pending |
 | Observability/deployment | [Operations](operations/runtime.md), [Deployment runbook](operations/deployment-runbook.md), [Backup/restore](operations/backup-restore.md) | PR07-A runbooks and initial commands |
 | Current code truth | [Implementation status](implementation-status.md) | source snapshot |
 | Decisions | [ADR index](adr/README.md) | selected vs proposed |

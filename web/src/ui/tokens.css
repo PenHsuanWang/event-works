@@ -1,0 +1,57 @@
+:root {
+  /* Surfaces */
+  --ew-bg: #f6f8fa;
+  --ew-surface: #ffffff;
+  --ew-surface-subtle: #f0f3f6;
+  --ew-border: #d0d7de;
+  --ew-border-strong: #afb8c1;
+
+  /* Ink (WCAG AA >= 4.5:1) */
+  --ew-text: #1f2328;
+  --ew-text-muted: #59636e;
+  --ew-text-inverse: #ffffff;
+
+  /* Brand & interactive */
+  --ew-accent: #0969da;
+  --ew-accent-hover: #0550ae;
+  --ew-accent-subtle: #ddf4ff;
+  --ew-focus-ring: #0969da;
+
+  /* Semantic states (high-contrast text on tinted surface) */
+  --ew-ok-bg: #dafbe1;
+  --ew-ok-text: #116329;
+  --ew-ok-border: #4ac26b;
+
+  --ew-info-bg: #ddf4ff;
+  --ew-info-text: #0550ae;
+  --ew-info-border: #54aeff;
+
+  --ew-warn-bg: #fff8c5;
+  --ew-warn-text: #7d4e00;
+  --ew-warn-border: #d4a72c;
+
+  --ew-danger-bg: #ffebe9;
+  --ew-danger-text: #a40e26;
+  --ew-danger-border: #ff8182;
+
+  --ew-neutral-bg: #eaeef2;
+  --ew-neutral-text: #424a53;
+  --ew-neutral-border: #afb8c1;
+
+  /* Typography */
+  --ew-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --ew-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Spacing & radius */
+  --ew-radius-sm: 4px;
+  --ew-radius-md: 6px;
+  --ew-space-1: 4px;
+  --ew-space-2: 8px;
+  --ew-space-3: 12px;
+  --ew-space-4: 16px;
+  --ew-space-5: 24px;
+
+  /* Layout */
+  --ew-sidebar-w: 224px;
+  --ew-topbar-h: 52px;
+}

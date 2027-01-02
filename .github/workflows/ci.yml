@@ -555,6 +555,138 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  web-check:
+    name: web-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Run frontend lint, typecheck, unit tests, production build, and prod audit
+        run: ./scripts/ci/run-web-check.sh
+      - name: Emit structured failure evidence on pre-test setup failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/web-check.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job web-check \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --go-version "$(go env GOVERSION 2>/dev/null || echo unknown)" \
+              --scope "frontend-lint-typecheck-vitest-production-build-and-prod-audit" \
+              --check "pre_test_setup=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/web-check.json \
+              --out-md ci-evidence/web-check.md || true
+          fi
+      - name: Upload web-check evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-web-check
+          path: |
+            ci-evidence/web-check.json
+            ci-evidence/web-check.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  web-e2e-integration:
+    name: web-e2e-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      EW_CI_PG_IMAGE: postgres:16.13
+      EW_CI_PG_CONTAINER: ew-ci-web-pg-${{ github.run_id }}-${{ github.run_attempt }}
+      EW_CI_PG_PORT: "15435"
+      EW_CI_PG_DB: eventworks_web_e2e_test
+      EW_CI_KAFKA_IMAGE: apache/kafka:3.9.0
+      EW_CI_KAFKA_CONTAINER: ew-ci-web-kafka-${{ github.run_id }}-${{ github.run_attempt }}
+      EW_CI_KAFKA_SKIP_ACL: "1"
+      EW_CI_KAFKA_PORT: "19096"
+      EW_CI_KAFKA_TOPIC: eventworks.test.web.e2e.v1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies and Playwright Chromium
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Provision disposable PostgreSQL 16.13 and isolated Kafka 3.9.0 KRaft fixtures
+        run: |
+          test "$(go env GOVERSION)" = "go$(cat .go-version)"
+          EW_CI_PG_META_FILE="${RUNNER_TEMP}/pg-web-fixture.meta" ./scripts/ci/setup-pg-fixture.sh
+          EW_CI_KAFKA_META_FILE="${RUNNER_TEMP}/kafka-web-fixture.meta" ./scripts/ci/setup-kafka-fixture.sh
+          cat "${RUNNER_TEMP}/pg-web-fixture.meta" >> "${GITHUB_ENV}"
+          cat "${RUNNER_TEMP}/kafka-web-fixture.meta" >> "${GITHUB_ENV}"
+      - name: Execute real-backend Q-08A Playwright E2E suite against built web/dist
+        run: ./scripts/ci/run-web-e2e.sh
+      - name: Emit structured failure evidence on fixture or pre-test failure
+        if: failure()
+        run: |
+          if [[ ! -f ci-evidence/web-e2e-integration.json ]]; then
+            go run ./tools/testevidence record-check \
+              --job web-e2e-integration \
+              --commit "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" \
+              --workflow "${GITHUB_WORKFLOW}" \
+              --run-id "${GITHUB_RUN_ID}" \
+              --go-version "$(go env GOVERSION 2>/dev/null || echo unknown)" \
+              --scope "real-backend-playwright-q08a-pg-16.13-kafka-3.9.0-built-web-dist" \
+              --fixture "${PG_FIXTURE_IMAGE:-${EW_CI_PG_IMAGE}}" \
+              --fixture "${KAFKA_FIXTURE_IMAGE:-${EW_CI_KAFKA_IMAGE}}" \
+              --check "fixture_init_or_pre_test_setup=FAIL" \
+              --exit-code 1 \
+              --out-json ci-evidence/web-e2e-integration.json \
+              --out-md ci-evidence/web-e2e-integration.md || true
+          fi
+      - name: Cleanup run-owned disposable PostgreSQL and Kafka containers
+        if: always()
+        run: |
+          for cname in "${EW_CI_KAFKA_CONTAINER}" "${EW_CI_PG_CONTAINER}"; do
+            if docker inspect "${cname}" >/dev/null 2>&1; then
+              OWNED="$(docker inspect --format='{{index .Config.Labels "eventworks.ci.owned"}}' "${cname}" 2>/dev/null || echo '')"
+              if [[ "${OWNED}" == "true" ]]; then
+                docker rm -f "${cname}" >/dev/null 2>&1 || true
+              fi
+            fi
+          done
+      - name: Upload web-e2e-integration evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: evidence-web-e2e-integration
+          path: |
+            ci-evidence/web-e2e-integration.json
+            ci-evidence/web-e2e-integration.md
+          retention-days: 14
+          if-no-files-found: warn
+
   ci-required:
     name: ci-required
     runs-on: ubuntu-24.04
@@ -569,6 +701,8 @@ jobs:
       - kafka-integration
       - deployment-conformance
       - container-smoke
+      - web-check
+      - web-e2e-integration
     env:
       GOTOOLCHAIN: local
       NEEDS_JSON: ${{ toJSON(needs) }}
