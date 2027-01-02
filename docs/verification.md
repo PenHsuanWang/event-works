@@ -181,6 +181,19 @@ Base merged `master`: `9c9ac6661057fe88d195774e190f940123d632dc` (tree `801b6ea8
 - **Backend & docs regression checks:** `make check`, `go test -race -count=1 ./tools/testevidence` (10 `required_ci_jobs` validated), `go run ./tools/doccheck`, and `git diff --check` — **PASS**.
 
 ### Unexecuted / Pending (NOT claimed PASS)
-- **Hosted GitHub Actions CI run for `feature/ew-pr08-operations-ui` (10 upstream jobs + `ci-required`):** Pending branch push / PR creation under owner authorization.
-- **Live external OIDC IdP integration:** Synthetic ephemeral RSA-2048 JWKS + `session_bearer` was used in local Q-08A E2E; live staging/production OIDC Authorization Code + PKCE against a real IdP remains an external environment gate.
+- **Live external enterprise OIDC IdP integration:** Controlled local OIDC IdP fixture (`web/tests/e2e/oidc-idp.mjs`) validates real browser redirect + PKCE S256 + `bin/eventworks` JWT verification for automated regression; live staging/production OIDC Authorization Code + PKCE against a real enterprise IdP remains an external environment gate.
 - **Preserved external PR07-B gates:** Manual `qualification.yml` dispatch, ruleset `29426335` `ci-required` enablement, live K8s deployment, backup/restore, load/soak, and production retention/SLO approvals remain **PENDING**.
+
+## EW-PR08-FIX01 — Authentication Lifecycle & Payload Recovery Hardening (PR #15)
+- **Starting PR #15 baseline:** `6979b9d829fbf2cbc1d7e5bb0e338e2c997d0942` (tree `864c347332819c55d010f25722dc3d4fdf90450e`; Hosted CI [run 53305460103](https://github.com/PenHsuanWang/event-works/actions/runs/53305460103) **11/11 PASS**).
+- **Incremental FIX01 code/test commits:**
+  - `2d5399d` — F01 & R01: separated in-memory `userStore` from isolated, bounded-TTL `sessionStorage` transaction `stateStore` (`ew.oidc.tx.`), one-time consumption, token-persistence guard, and StrictMode/re-entry callback deduplication (`web/src/auth/oidcProvider.ts`, `web/src/auth/AuthContext.tsx`, `web/src/features/auth/OidcCallbackPage.tsx`).
+  - `376c9b2` + `3b01244` — F02 & R02: explicit manual reload controls for Input/Result payloads with duplicate-concurrent-request guard, `jobId`-scoped explicit load state, zero auto-retries on payload queries, and immediate DOM + TanStack Query cache purge on `403`/`404`/`410` (`web/src/features/jobs/PayloadInspectorPanel.tsx`, `web/src/api/queries.ts`, `web/src/features/jobs/JobDetailPage.tsx`).
+  - `3b01244` — R03: unit regression suites (`web/tests/unit/auth/oidcLifecycle.test.tsx`, `web/tests/unit/features/jobDetailPayload.test.tsx`) and zero-dependency controlled local OIDC Authorization Code + PKCE S256 IdP fixture (`web/tests/e2e/oidc-idp.mjs`) wired into `scripts/ci/run-web-e2e.sh` and `web/tests/e2e/q08a.spec.ts`.
+- **Executed locally (`go1.27.5 linux/amd64`, `node v22.23.5`, Docker `postgres:16.13` + `apache/kafka:3.9.0`):**
+  - `scripts/ci/run-web-check.sh`: **PASS** (6/6 assertions; ESLint + `jsx-a11y`, `tsc --noEmit`, Vitest **32/32** across 10 files, Vite production build, `npm audit --omit=dev --audit-level=high` `0` vulnerabilities).
+  - `scripts/ci/run-web-e2e.sh`: **PASS** (**6/6** Playwright Chromium tests in `12.6s` against real PostgreSQL 16.13 + real Apache Kafka 3.9.0 KRaft + real `bin/eventworks` + built `web/dist`, including real-backend F02 `409 RESULT_NOT_READY` reload recovery after audited retry completion and R03 full-page cross-origin OIDC Authorization Code + PKCE redirect, exact single code exchange, `sessionStorage`/`localStorage` cleanup, replay rejection, and session cache isolation).
+  - `make check`, `go run ./tools/doccheck`, `go test -race -count=1 ./tools/doccheck ./tools/testevidence`: **PASS**.
+- **Pending (NOT claimed PASS):**
+  - Hosted GitHub Actions 11-job CI run for the FIX01 HEAD on PR #15 (pending push and remote completion).
+  - Live enterprise OIDC IdP qualification and all external PR07-B release qualification blockers remain **PENDING** (`merge_readiness: HOLD`).
