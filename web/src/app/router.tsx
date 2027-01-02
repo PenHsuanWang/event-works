@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { Navigate, Route, Routes } from 'react-router';
 import { useAuth } from '../auth/AuthContext';
 import type { PortalRuntimeConfig } from '../config/runtimeConfig';
@@ -7,23 +8,15 @@ import { JobDetailPage } from '../features/jobs/JobDetailPage';
 import { JobsListPage } from '../features/jobs/JobsListPage';
 import { OverviewPage } from '../features/overview/OverviewPage';
 import { PipelinesPage } from '../features/pipelines/PipelinesPage';
+import { PublicationDetailPage } from '../features/publications/PublicationDetailPage';
+import { PublicationsListPage } from '../features/publications/PublicationsListPage';
+import { RetryControl } from '../features/retry/RetryControl';
 import { RuntimeStatusPage } from '../features/runtime/RuntimeStatusPage';
 import { AppShell } from './AppShell';
 
-function PlaceholderView({ title }: { title: string }) {
-  return (
-    <section>
-      <div className="ew-page-header">
-        <div>
-          <h1 className="ew-page-title">{title}</h1>
-        </div>
-      </div>
-    </section>
-  );
-}
-
 export function AppRoutes({ config }: { config: PortalRuntimeConfig }) {
   const { initializing, session, signOut } = useAuth();
+  const queryClient = useQueryClient();
 
   if (initializing) {
     return (
@@ -60,9 +53,26 @@ export function AppRoutes({ config }: { config: PortalRuntimeConfig }) {
           <Route path="/overview" element={<OverviewPage />} />
           <Route path="/pipelines" element={<PipelinesPage />} />
           <Route path="/jobs" element={<JobsListPage />} />
-          <Route path="/jobs/:jobId" element={<JobDetailPage />} />
-          <Route path="/publications" element={<PlaceholderView title="Publications" />} />
-          <Route path="/publications/:eventId" element={<PlaceholderView title="Publication Detail" />} />
+          <Route
+            path="/jobs/:jobId"
+            element={
+              <JobDetailPage
+                renderRetryControl={(job) => (
+                  <RetryControl
+                    phase="PROCESSING"
+                    targetId={job.job_id}
+                    expectedGeneration={job.processing_generation ?? 1}
+                    eligible={job.status === 'PROCESSING_FAILED'}
+                    onRefreshSnapshot={() => {
+                      void queryClient.invalidateQueries({ queryKey: [session.sessionKey, 'jobs'] });
+                    }}
+                  />
+                )}
+              />
+            }
+          />
+          <Route path="/publications" element={<PublicationsListPage />} />
+          <Route path="/publications/:eventId" element={<PublicationDetailPage />} />
           <Route
             path="/runtime"
             element={<RuntimeStatusPage externalMetricsUrl={config.external_metrics_url} />}
