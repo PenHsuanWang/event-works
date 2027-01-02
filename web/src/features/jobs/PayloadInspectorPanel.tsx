@@ -77,6 +77,11 @@ export function PayloadInspectorPanel({ jobId }: PayloadInspectorPanelProps) {
           aria-controls="panel-input"
           className="ew-tab"
           onClick={() => setActiveTab('input')}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight') {
+              setActiveTab('result');
+            }
+          }}
         >
           Input Payload
         </button>
@@ -88,6 +93,11 @@ export function PayloadInspectorPanel({ jobId }: PayloadInspectorPanelProps) {
           aria-controls="panel-result"
           className="ew-tab"
           onClick={() => setActiveTab('result')}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') {
+              setActiveTab('input');
+            }
+          }}
         >
           Processed Result
         </button>

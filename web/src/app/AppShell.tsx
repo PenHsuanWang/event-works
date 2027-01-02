@@ -1,5 +1,5 @@
-import { NavLink, Outlet } from 'react-router';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { NavLink, Outlet, useLocation } from 'react-router';
 
 export interface AppShellProps {
   environmentLabel?: string;
@@ -15,6 +15,18 @@ const NAV_ITEMS = [
 ] as const;
 
 export function AppShell({ environmentLabel, topbarRight }: AppShellProps) {
+  const { pathname } = useLocation();
+  const mainRef = useRef<HTMLElement | null>(null);
+  const firstMountRef = useRef(true);
+
+  useEffect(() => {
+    if (firstMountRef.current) {
+      firstMountRef.current = false;
+      return;
+    }
+    mainRef.current?.focus();
+  }, [pathname]);
+
   return (
     <div className="ew-shell">
       <a className="ew-skip-link" href="#main-content">
@@ -31,18 +43,14 @@ export function AppShell({ environmentLabel, topbarRight }: AppShellProps) {
         <ul className="ew-nav-list">
           {NAV_ITEMS.map((item) => (
             <li key={item.to}>
-              <NavLink
-                to={item.to}
-                className="ew-nav-link"
-                aria-current={undefined}
-              >
+              <NavLink to={item.to} className="ew-nav-link">
                 {item.label}
               </NavLink>
             </li>
           ))}
         </ul>
       </nav>
-      <main id="main-content" className="ew-main" tabIndex={-1}>
+      <main id="main-content" ref={mainRef} className="ew-main" tabIndex={-1}>
         <Outlet />
       </main>
     </div>
