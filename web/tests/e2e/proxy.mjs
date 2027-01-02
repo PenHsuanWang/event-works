@@ -12,6 +12,13 @@ const distDir = path.resolve(process.env.EW_PROXY_DIST_DIR ?? path.resolve(proce
 const backendOrigin = process.env.EW_PROXY_BACKEND_URL ?? 'http://127.0.0.1:18080';
 const listenPort = Number.parseInt(process.env.EW_PROXY_PORT ?? '4180', 10);
 const envLabel = process.env.EW_PROXY_ENV_LABEL ?? 'e2e-real-backend';
+const authMode = process.env.EW_PROXY_AUTH_MODE ?? 'session_bearer';
+const oidcAuthority = process.env.EW_PROXY_OIDC_AUTHORITY ?? '';
+const oidcClientId = process.env.EW_PROXY_OIDC_CLIENT_ID ?? 'eventworks-ops-portal-e2e';
+const oidcRedirectUri =
+  process.env.EW_PROXY_OIDC_REDIRECT_URI ?? `http://127.0.0.1:${listenPort}/auth/callback`;
+const oidcScope = process.env.EW_PROXY_OIDC_SCOPE ?? 'openid profile';
+const oidcAudience = process.env.EW_PROXY_OIDC_AUDIENCE ?? 'eventworks-api';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -23,9 +30,12 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
+const connectSrc =
+  authMode === 'oidc_pkce' && oidcAuthority ? `'self' ${oidcAuthority}` : "'self'";
+
 const SECURITY_HEADERS = {
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+    `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ${connectSrc}; object-src 'none'; frame-ancestors 'none'; base-uri 'self'`,
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -80,12 +90,24 @@ const server = http.createServer((req, res) => {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
     });
-    res.end(
-      JSON.stringify({
-        auth_mode: 'session_bearer',
-        environment_label: envLabel,
-      }),
-    );
+    const payload =
+      authMode === 'oidc_pkce'
+        ? {
+            auth_mode: 'oidc_pkce',
+            environment_label: envLabel,
+            oidc: {
+              authority: oidcAuthority,
+              client_id: oidcClientId,
+              redirect_uri: oidcRedirectUri,
+              scope: oidcScope,
+              audience: oidcAudience,
+            },
+          }
+        : {
+            auth_mode: 'session_bearer',
+            environment_label: envLabel,
+          };
+    res.end(JSON.stringify(payload));
     return;
   }
 

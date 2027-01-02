@@ -34,6 +34,9 @@ BIZ_PORT="${EW_E2E_BIZ_PORT:-18085}"
 FOUND_PORT="${EW_E2E_FOUND_PORT:-18086}"
 PROXY_BIZ_PORT="${EW_E2E_PROXY_BIZ_PORT:-4185}"
 PROXY_FOUND_PORT="${EW_E2E_PROXY_FOUND_PORT:-4186}"
+OIDC_PORT="${EW_E2E_OIDC_PORT:-4187}"
+PROXY_OIDC_PORT="${EW_E2E_PROXY_OIDC_PORT:-4188}"
+OIDC_ISSUER="http://127.0.0.1:${OIDC_PORT}"
 
 # 1. Build real Go binary and production web/dist
 make build >/dev/null
@@ -51,14 +54,16 @@ EVENTWORKS_MIGRATE_REQUIRE_TLS="false" \
 EVENTWORKS_MIGRATE_ALLOW_INSECURE_TEST_MODE="true" \
 ./bin/eventworks migrate >/dev/null
 
-# 3. Generate ephemeral RSA-2048 JWKS + signed RS256 at+jwt synthetic tokens (no secrets committed)
-node - "${WORK_DIR}" <<'NODE'
+# 3. Generate ephemeral RSA-2048 JWKS + private key + signed RS256 at+jwt synthetic tokens (no secrets committed)
+node - "${WORK_DIR}" "${OIDC_ISSUER}" <<'NODE'
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const workDir = process.argv[2];
+const issuer = process.argv[3];
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+fs.writeFileSync(path.join(workDir, 'oidc-private.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }));
 const pubJwk = publicKey.export({ format: 'jwk' });
 pubJwk.kid = 'e2e-k1';
 pubJwk.use = 'sig';
@@ -70,7 +75,7 @@ const signJwt = (sub, roles) => {
   const now = Math.floor(Date.now() / 1000);
   const header = { alg: 'RS256', typ: 'at+jwt', kid: 'e2e-k1' };
   const payload = {
-    iss: 'https://idp.e2e.invalid',
+    iss: issuer,
     aud: 'eventworks-api',
     sub,
     roles,
@@ -105,7 +110,7 @@ cat > "${WORK_DIR}/business-config.json" <<EOF
     "max_auth_header_bytes": 8192
   },
   "auth": {
-    "issuer": "https://idp.e2e.invalid",
+    "issuer": "${OIDC_ISSUER}",
     "audience": "eventworks-api",
     "allowed_algorithms": ["RS256"],
     "allowed_types": ["at+jwt"],
@@ -257,6 +262,24 @@ EW_PROXY_ENV_LABEL="e2e-foundation" \
 node "${REPO_ROOT}/web/tests/e2e/proxy.mjs" >"${WORK_DIR}/proxy-found.log" 2>&1 &
 PIDS+=("$!")
 
+EW_OIDC_PORT="${OIDC_PORT}" \
+EW_OIDC_ISSUER="${OIDC_ISSUER}" \
+EW_OIDC_AUDIENCE="eventworks-api" \
+EW_OIDC_PRIVATE_KEY_FILE="${WORK_DIR}/oidc-private.pem" \
+EW_OIDC_JWKS_FILE="${WORK_DIR}/jwks.json" \
+node "${REPO_ROOT}/web/tests/e2e/oidc-idp.mjs" >"${WORK_DIR}/oidc-idp.log" 2>&1 &
+PIDS+=("$!")
+
+EW_PROXY_DIST_DIR="${REPO_ROOT}/web/dist" \
+EW_PROXY_BACKEND_URL="http://127.0.0.1:${BIZ_PORT}" \
+EW_PROXY_PORT="${PROXY_OIDC_PORT}" \
+EW_PROXY_ENV_LABEL="e2e-oidc-pkce" \
+EW_PROXY_AUTH_MODE="oidc_pkce" \
+EW_PROXY_OIDC_AUTHORITY="${OIDC_ISSUER}" \
+EW_PROXY_OIDC_REDIRECT_URI="http://127.0.0.1:${PROXY_OIDC_PORT}/auth/callback" \
+node "${REPO_ROOT}/web/tests/e2e/proxy.mjs" >"${WORK_DIR}/proxy-oidc.log" 2>&1 &
+PIDS+=("$!")
+
 wait_http_200() {
   local url="$1"
   for i in $(seq 1 60); do
@@ -272,6 +295,8 @@ wait_http_200() {
 
 wait_http_200 "http://127.0.0.1:${PROXY_BIZ_PORT}/readyz"
 wait_http_200 "http://127.0.0.1:${PROXY_FOUND_PORT}/readyz"
+wait_http_200 "${OIDC_ISSUER}/.well-known/openid-configuration"
+wait_http_200 "http://127.0.0.1:${PROXY_OIDC_PORT}/readyz"
 
 # 6. Seed real jobs through real HTTP POST /api/v1/jobs and wait for real Kafka delivery
 ALICE_TOKEN="$(node -e "console.log(JSON.parse(require('fs').readFileSync('${WORK_DIR}/tokens.json','utf8')).alice)")"
@@ -340,6 +365,8 @@ E2E_STATUS="PASS"
 pushd web >/dev/null
 if ! EW_E2E_BASE_URL="http://127.0.0.1:${PROXY_BIZ_PORT}" \
   EW_E2E_FOUNDATION_BASE_URL="http://127.0.0.1:${PROXY_FOUND_PORT}" \
+  EW_E2E_OIDC_BASE_URL="http://127.0.0.1:${PROXY_OIDC_PORT}" \
+  EW_E2E_OIDC_IDP_URL="${OIDC_ISSUER}" \
   EW_E2E_TOKEN_GLOBAL_OPS="${GLOBAL_OPS_TOKEN}" \
   EW_E2E_TOKEN_SCOPED_OPS="${SCOPED_OPS_TOKEN}" \
   EW_E2E_TOKEN_ALICE="${ALICE_TOKEN}" \

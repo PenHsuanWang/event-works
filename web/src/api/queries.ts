@@ -117,7 +117,10 @@ export function useJobInputQuery(jobId: string, enabled: boolean) {
         return await apiClient.getJobInput(jobId, signal);
       } catch (err) {
         if (isApiError(err) && (err.status === 403 || err.status === 404 || err.status === 410)) {
-          queryClient.setQueryData(key, undefined);
+          queryClient.getQueryCache().find({ queryKey: key, exact: true })?.setState({
+            data: undefined,
+            dataUpdatedAt: 0,
+          });
         }
         throw err;
       }
@@ -144,7 +147,10 @@ export function useJobResultQuery(jobId: string, enabled: boolean) {
         return await apiClient.getJobResult(jobId, signal);
       } catch (err) {
         if (isApiError(err) && (err.status === 403 || err.status === 404 || err.status === 410)) {
-          queryClient.setQueryData(key, undefined);
+          queryClient.getQueryCache().find({ queryKey: key, exact: true })?.setState({
+            data: undefined,
+            dataUpdatedAt: 0,
+          });
         }
         throw err;
       }

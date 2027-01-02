@@ -4,6 +4,8 @@ import { expect, test, type Page } from '@playwright/test';
 interface E2EFixtureEnv {
   baseUrl: string;
   foundationBaseUrl: string;
+  oidcBaseUrl: string;
+  oidcIdpUrl: string;
   globalOpsToken: string;
   scopedOpsToken: string;
   aliceToken: string;
@@ -24,6 +26,8 @@ function readFixtureEnv(): E2EFixtureEnv {
   return {
     baseUrl: required('EW_E2E_BASE_URL'),
     foundationBaseUrl: required('EW_E2E_FOUNDATION_BASE_URL'),
+    oidcBaseUrl: required('EW_E2E_OIDC_BASE_URL'),
+    oidcIdpUrl: required('EW_E2E_OIDC_IDP_URL'),
     globalOpsToken: required('EW_E2E_TOKEN_GLOBAL_OPS'),
     scopedOpsToken: required('EW_E2E_TOKEN_SCOPED_OPS'),
     aliceToken: required('EW_E2E_TOKEN_ALICE'),
@@ -132,7 +136,7 @@ test.describe('Q-08A Real-Backend Operations Portal E2E (PostgreSQL 16.13 + Kafk
     await expect(page.getByRole('alert')).toContainText('PAYLOAD_PURGED');
   });
 
-  test('Q-08A-05: audited processing retry modal submits reason + expected_generation and renders 202 audit_id', async ({
+  test('Q-08A-05 / F02: 409 RESULT_NOT_READY recovers via explicit reload after audited processing retry completes', async ({
     page,
   }) => {
     const env = readFixtureEnv();
@@ -145,6 +149,13 @@ test.describe('Q-08A Real-Backend Operations Portal E2E (PostgreSQL 16.13 + Kafk
     );
     await expect(page.getByText('PROCESSING_FAILED').first()).toBeVisible();
 
+    // F02: attempt to load result while job is PROCESSING_FAILED -> real backend returns 409 RESULT_NOT_READY
+    await page.getByRole('tab', { name: 'Processed Result' }).click();
+    await page.getByRole('button', { name: 'Load processed result' }).click();
+    await expect(page.getByRole('alert')).toContainText('RESULT_NOT_READY');
+    await expect(page.getByRole('button', { name: 'Reload processed result' })).toBeEnabled();
+
+    // Trigger audited processing retry -> real worker + Kafka completes the job
     await page.getByRole('button', { name: 'Retry processing' }).click();
     await expect(page.getByRole('dialog')).toBeVisible();
     await page.getByLabel(/Operator reason/).fill('Q-08A real backend audited processing retry');
@@ -153,6 +164,16 @@ test.describe('Q-08A Real-Backend Operations Portal E2E (PostgreSQL 16.13 + Kafk
     await expect(page.getByText(/Audited retry accepted \(HTTP 202/)).toBeVisible();
     await expect(page.getByText(/audit_id=aud_/)).toBeVisible();
     await expect(page.getByText(/transition=PROCESS_RETRYING/)).toBeVisible();
+
+    // Wait for real backend job to reach COMPLETED (poll or manual Refresh)
+    await expect(async () => {
+      await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await expect(page.getByText('COMPLETED').first()).toBeVisible({ timeout: 2000 });
+    }).toPass({ timeout: 20_000, intervals: [1000] });
+
+    // F02: explicit Reload processed result now recovers 200 OK payload verbatim
+    await page.getByRole('button', { name: 'Reload processed result' }).click();
+    await expect(page.getByLabel('Retained Processed Result JSON payload')).toContainText('ent-e2e-3');
   });
 
   test('Q-08A-01/04/06: authorization isolation (403 payload, 403 runtime, 404 cross-principal) and session switch cache purge', async ({
@@ -209,5 +230,73 @@ test.describe('Q-08A Real-Backend Operations Portal E2E (PostgreSQL 16.13 + Kafk
 
     await signInWithBearer(page, env.foundationBaseUrl, env.globalOpsToken, 'global-ops');
     await expect(page.getByRole('alert')).toContainText('Foundation health-only mode');
+  });
+
+  test('Q-08A-OIDC / F01 / R01 / R03: full-page OIDC Authorization Code + PKCE redirect, single code exchange, state cleanup, replay rejection, and session isolation', async ({
+    page,
+    request,
+  }) => {
+    const env = readFixtureEnv();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const statsBefore = (await (await request.get(`${env.oidcIdpUrl}/_test/stats`)).json()) as {
+      tokenExchangeCount: number;
+    };
+
+    // Configure controlled IdP to issue global-ops access_token on next redirect
+    await request.post(`${env.oidcIdpUrl}/_test/next-subject`, {
+      data: { subject: 'global-ops', roles: ['global-ops'] },
+    });
+
+    await page.goto(env.oidcBaseUrl);
+    await page.getByRole('button', { name: 'Sign in with OIDC' }).click();
+
+    // Full-page redirect to IdP /authorize -> back to /auth/callback -> /overview
+    await expect(page.getByTestId('active-principal')).toHaveText('global-ops');
+    await expect(page.getByRole('heading', { name: 'Operations Overview' })).toBeVisible();
+    await expect(page.getByText('GLOBAL SCOPE')).toBeVisible();
+    await expect(page.getByText('Global Capacity Counters')).toBeVisible();
+
+    // Verify exact single token exchange (no duplicate code exchange under StrictMode)
+    const statsAfterFirst = (await (await request.get(`${env.oidcIdpUrl}/_test/stats`)).json()) as {
+      tokenExchangeCount: number;
+    };
+    expect(statsAfterFirst.tokenExchangeCount - statsBefore.tokenExchangeCount).toBe(1);
+
+    // Verify transaction state is cleared after callback and ZERO tokens exist in localStorage/sessionStorage
+    const storageAfterLogin = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageAfterLogin).toEqual({ local: 0, session: 0 });
+
+    // Sign out and verify invalid/replayed callback state is rejected without extra token exchange
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page.getByRole('button', { name: 'Sign in with OIDC' })).toBeVisible();
+
+    await page.goto(`${env.oidcBaseUrl}/auth/callback?code=replayed_code&state=invalid_state`);
+    await expect(page.getByRole('alert')).toContainText('Sign-in callback failed');
+    const statsAfterReplay = (await (await request.get(`${env.oidcIdpUrl}/_test/stats`)).json()) as {
+      tokenExchangeCount: number;
+    };
+    expect(statsAfterReplay.tokenExchangeCount).toBe(statsAfterFirst.tokenExchangeCount);
+
+    // Second OIDC redirect login as scoped-ops -> verifies full session cache isolation
+    await request.post(`${env.oidcIdpUrl}/_test/next-subject`, {
+      data: { subject: 'scoped-ops', roles: ['scoped-ops'] },
+    });
+    await page.getByRole('button', { name: 'Return to sign in' }).click();
+    await page.getByRole('button', { name: 'Sign in with OIDC' }).click();
+    await expect(page.getByTestId('active-principal')).toHaveText('scoped-ops');
+    await expect(page.getByText('PIPELINE SCOPED')).toBeVisible();
+    await expect(page.getByText('Global Capacity Counters')).toHaveCount(0);
+
+    const storageAfterSecond = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageAfterSecond).toEqual({ local: 0, session: 0 });
+    expect(pageErrors).toEqual([]);
   });
 });
