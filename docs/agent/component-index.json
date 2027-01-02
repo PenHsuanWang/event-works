@@ -608,13 +608,30 @@
     },
     {
       "id": "CMP-UI",
-      "status": "deferred",
-      "actual_paths": [],
-      "test_paths": [],
-      "symbols": [],
-      "target_paths": [
-        "web"
+      "status": "implemented",
+      "actual_paths": [
+        "web/package.json",
+        "web/src/main.tsx",
+        "web/src/app/router.tsx",
+        "web/src/api/client.ts",
+        "web/src/api/rawJson.ts",
+        "web/src/auth/AuthContext.tsx",
+        "scripts/ci/run-web-check.sh",
+        "scripts/ci/run-web-e2e.sh"
       ],
+      "test_paths": [
+        "web/tests/unit/api/rawJson.test.ts",
+        "web/tests/unit/api/client.test.ts",
+        "web/tests/unit/auth/authLifecycle.test.tsx",
+        "web/tests/e2e/q08a.spec.ts"
+      ],
+      "symbols": [
+        "OperationsApiClient",
+        "parseLosslessPayloadResponse",
+        "AuthProvider",
+        "AppRoutes"
+      ],
+      "target_paths": [],
       "contract": "docs/product/operations-ui.md",
       "requirements": [
         "R-10"
