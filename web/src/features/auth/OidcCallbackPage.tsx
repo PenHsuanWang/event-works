@@ -4,11 +4,15 @@ import { useAuth } from '../../auth/AuthContext';
 import { ErrorBanner } from '../../ui';
 
 export function OidcCallbackPage() {
-  const { completeOidcCallback } = useAuth();
+  const { completeOidcCallback, session } = useAuth();
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (session) {
+      void navigate('/overview', { replace: true });
+      return;
+    }
     let active = true;
     completeOidcCallback()
       .then(() => {
@@ -24,7 +28,7 @@ export function OidcCallbackPage() {
     return () => {
       active = false;
     };
-  }, [completeOidcCallback, navigate]);
+  }, [completeOidcCallback, navigate, session]);
 
   if (error) {
     return (

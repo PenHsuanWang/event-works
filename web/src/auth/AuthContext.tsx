@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -132,16 +133,33 @@ export function AuthProvider({
     [adapter, applySession],
   );
 
+  const inflightCallbackRef = useRef<{ url: string; promise: Promise<void> } | null>(null);
+
   const completeOidcCallback = useCallback(async () => {
     if (!adapter.handleCallback) {
       return;
     }
+    const currentUrl = typeof window !== 'undefined' ? window.location.href : '';
+    if (inflightCallbackRef.current && inflightCallbackRef.current.url === currentUrl) {
+      return inflightCallbackRef.current.promise;
+    }
     setAuthError(null);
-    const next = await adapter.handleCallback();
-    applySession(next);
+    const promise = (async () => {
+      try {
+        const next = await adapter.handleCallback!();
+        applySession(next);
+      } finally {
+        if (inflightCallbackRef.current?.url === currentUrl) {
+          inflightCallbackRef.current = null;
+        }
+      }
+    })();
+    inflightCallbackRef.current = { url: currentUrl, promise };
+    return promise;
   }, [adapter, applySession]);
 
   const signOut = useCallback(async () => {
+    inflightCallbackRef.current = null;
     setAuthError(null);
     await adapter.signOut();
     applySession(null);
