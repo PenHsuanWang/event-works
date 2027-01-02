@@ -6,6 +6,7 @@ import './ui/tokens.css';
 import './ui/base.css';
 import { createPortalQueryClient } from './app/queryClient';
 import { AppRoutes } from './app/router';
+import { AuthProvider } from './auth/AuthContext';
 import { loadPortalRuntimeConfig, type PortalRuntimeConfig } from './config/runtimeConfig';
 import { ErrorBanner } from './ui';
 
@@ -50,9 +51,11 @@ export function BootstrapApp() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <AppRoutes environmentLabel={config.environment_label} />
-      </BrowserRouter>
+      <AuthProvider config={config}>
+        <BrowserRouter>
+          <AppRoutes config={config} />
+        </BrowserRouter>
+      </AuthProvider>
     </QueryClientProvider>
   );
 }

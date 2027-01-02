@@ -1,4 +1,12 @@
 import { Navigate, Route, Routes } from 'react-router';
+import { useAuth } from '../auth/AuthContext';
+import type { PortalRuntimeConfig } from '../config/runtimeConfig';
+import { OidcCallbackPage } from '../features/auth/OidcCallbackPage';
+import { SignInPage } from '../features/auth/SignInPage';
+import { JobsListPage } from '../features/jobs/JobsListPage';
+import { OverviewPage } from '../features/overview/OverviewPage';
+import { PipelinesPage } from '../features/pipelines/PipelinesPage';
+import { RuntimeStatusPage } from '../features/runtime/RuntimeStatusPage';
 import { AppShell } from './AppShell';
 
 function PlaceholderView({ title }: { title: string }) {
@@ -7,27 +15,60 @@ function PlaceholderView({ title }: { title: string }) {
       <div className="ew-page-header">
         <div>
           <h1 className="ew-page-title">{title}</h1>
-          <p className="ew-page-subtitle">EventWorks Operations Portal view</p>
         </div>
       </div>
     </section>
   );
 }
 
-export function AppRoutes({ environmentLabel }: { environmentLabel?: string }) {
+export function AppRoutes({ config }: { config: PortalRuntimeConfig }) {
+  const { initializing, session, signOut } = useAuth();
+
+  if (initializing) {
+    return (
+      <main className="ew-main" role="status" aria-live="polite">
+        <p>Checking session…</p>
+      </main>
+    );
+  }
+
   return (
     <Routes>
-      <Route element={<AppShell environmentLabel={environmentLabel} />}>
-        <Route path="/" element={<Navigate to="/overview" replace />} />
-        <Route path="/overview" element={<PlaceholderView title="Overview" />} />
-        <Route path="/pipelines" element={<PlaceholderView title="Pipelines" />} />
-        <Route path="/jobs" element={<PlaceholderView title="Jobs" />} />
-        <Route path="/jobs/:jobId" element={<PlaceholderView title="Job Detail" />} />
-        <Route path="/publications" element={<PlaceholderView title="Publications" />} />
-        <Route path="/publications/:eventId" element={<PlaceholderView title="Publication Detail" />} />
-        <Route path="/runtime" element={<PlaceholderView title="Runtime Health" />} />
-        <Route path="*" element={<Navigate to="/overview" replace />} />
-      </Route>
+      <Route path="/auth/callback" element={<OidcCallbackPage />} />
+      {!session ? (
+        <Route path="*" element={<SignInPage environmentLabel={config.environment_label} />} />
+      ) : (
+        <Route
+          element={
+            <AppShell
+              environmentLabel={config.environment_label}
+              topbarRight={
+                <>
+                  <span className="ew-kv-label ew-mono" data-testid="active-principal">
+                    {session.principal.subject}
+                  </span>
+                  <button type="button" className="ew-btn" onClick={() => void signOut()}>
+                    Sign out
+                  </button>
+                </>
+              }
+            />
+          }
+        >
+          <Route path="/" element={<Navigate to="/overview" replace />} />
+          <Route path="/overview" element={<OverviewPage />} />
+          <Route path="/pipelines" element={<PipelinesPage />} />
+          <Route path="/jobs" element={<JobsListPage />} />
+          <Route path="/jobs/:jobId" element={<PlaceholderView title="Job Detail" />} />
+          <Route path="/publications" element={<PlaceholderView title="Publications" />} />
+          <Route path="/publications/:eventId" element={<PlaceholderView title="Publication Detail" />} />
+          <Route
+            path="/runtime"
+            element={<RuntimeStatusPage externalMetricsUrl={config.external_metrics_url} />}
+          />
+          <Route path="*" element={<Navigate to="/overview" replace />} />
+        </Route>
+      )}
     </Routes>
   );
 }
