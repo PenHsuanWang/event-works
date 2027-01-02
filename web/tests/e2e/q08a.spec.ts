@@ -165,10 +165,11 @@ test.describe('Q-08A Real-Backend Operations Portal E2E (PostgreSQL 16.13 + Kafk
     await expect(page.getByText(/audit_id=aud_/)).toBeVisible();
     await expect(page.getByText(/transition=PROCESS_RETRYING/)).toBeVisible();
 
-    // Wait for real backend job to reach COMPLETED (poll or manual Refresh)
+    // Wait for real backend job authoritative status (not historical timeline rows) to reach COMPLETED
+    const metadataCard = page.locator('.ew-card', { hasText: 'Authoritative Job Metadata' });
     await expect(async () => {
       await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-      await expect(page.getByText('COMPLETED').first()).toBeVisible({ timeout: 2000 });
+      await expect(metadataCard.getByText('COMPLETED', { exact: true })).toBeVisible({ timeout: 2000 });
     }).toPass({ timeout: 20_000, intervals: [1000] });
 
     // F02: explicit Reload processed result now recovers 200 OK payload verbatim
