@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -506,9 +507,12 @@ func TestPR05F02BusinessAdmissionReadiness(t *testing.T) {
 	defer migPool.Close()
 
 	// Route runtime's PostgreSQL traffic through local TCP proxy so we can inject REAL PG outage + recovery!
-	pgTargetAddr := net.JoinHostPort(env.pgTarget.Host, "55432")
+	pgTargetAddr := net.JoinHostPort(env.pgTarget.Host, strconv.Itoa(int(env.pgTarget.Port)))
 	pgProxy := startTCPFaultProxy(t, pgTargetAddr)
 	proxiedRunDSN := strings.Replace(env.runDSN, pgTargetAddr, pgProxy.Addr(), 1)
+	if proxiedRunDSN == env.runDSN {
+		t.Fatalf("failed to route runtime DSN through PG TCP fault proxy (target=%s)", pgTargetAddr)
+	}
 
 	// Point Kafka at an unreachable closed port to prove transient Kafka outage does NOT break admission readiness!
 	deadKafkaAddr := freeLocalAddr(t)
@@ -532,6 +536,13 @@ func TestPR05F02BusinessAdmissionReadiness(t *testing.T) {
 			KafkaDialer:       newIsolatedKafkaTestDialer(deadKafkaAddr),
 		})
 	}()
+	stopped := false
+	t.Cleanup(func() {
+		cancelRun()
+		if !stopped {
+			<-done
+		}
+	})
 	baseURL := "http://" + addr
 
 	// 1. Even with Kafka unreachable, business /readyz is 200 and durable POST /api/v1/jobs succeeds (202)!
@@ -574,8 +585,10 @@ func TestPR05F02BusinessAdmissionReadiness(t *testing.T) {
 
 	// 6. Shutdown immediately flips readiness false and exits cleanly!
 	cancelRun()
-	if err := <-done; err != nil {
-		t.Fatalf("F02 shutdown error: %v", err)
+	runErr := <-done
+	stopped = true
+	if runErr != nil {
+		t.Fatalf("F02 shutdown error: %v", runErr)
 	}
 }
 

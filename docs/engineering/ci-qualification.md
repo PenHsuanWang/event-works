@@ -23,7 +23,7 @@ All 8 automatic jobs run in parallel on `ubuntu-24.04` with `permissions: { cont
 - **GitHub Actions (pinned to verified full commit SHAs):**
   - `actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803` (`v6.1.0`)
   - `actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16` (`v6.5.0`)
-  - `actions/setup-node@6044e13b5dc448478fd5baf05154b17699197238` (`v6.2.0`)
+  - `actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238` (`v6.2.0`)
   - `actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f` (`v6.0.0`)
   - `actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53` (`v6.0.0`)
 - **Tooling (kept strictly separate from application `go.mod`/`go.sum`):**

@@ -2,8 +2,11 @@
 # Provisions isolated, disposable, run-owned Apache Kafka 3.9.0 KRaft containers
 # bound strictly to loopback for CIH-PR01 Kafka integration tests (CIH-F02 & CIH-F05):
 #   1. Primary broker:
-#      - INTERNAL://0.0.0.0:29092 (advertised INTERNAL://127.0.0.1:29092) for
+#      - INTERNAL://127.0.0.1:29092 (advertised INTERNAL://127.0.0.1:29092) for
 #        container-local administration (`kafka-topics.sh`, `kafka-acls.sh`)
+#      - CONTROLLER://127.0.0.1:9093 (advertised CONTROLLER://127.0.0.1:9093) so
+#        Kafka 3.9.0 KRaft StorageTool/KafkaConfig never inherits 0.0.0.0 as a
+#        nonroutable advertised controller address
 #      - EXTERNAL://0.0.0.0:${PRIMARY_PORT} (advertised EXTERNAL://127.0.0.1:${PRIMARY_PORT},
 #        matching host port 127.0.0.1:${PRIMARY_PORT}) for runner-host Go tests
 #      - auto.create.topics.enable=false, pre-created synthetic topic `eventworks.test.ci.v1`
@@ -41,6 +44,39 @@ safe_remove_owned_container() {
   fi
 }
 
+dump_kafka_failure_diagnostics() {
+  local label="$1"
+  local cname="$2"
+  local state
+  state="$(docker inspect --format='status={{.State.Status}} running={{.State.Running}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}}' "${cname}" 2>/dev/null || echo 'status=unknown')"
+  echo "DIAGNOSTIC[${label}]: container=${cname} ${state}" >&2
+  echo "DIAGNOSTIC[${label}]: last 40 container log lines:" >&2
+  docker logs --tail 40 "${cname}" 2>&1 | sed "s/^/  [${label}] /" >&2 || true
+}
+
+wait_for_kafka_internal_listener() {
+  local label="$1"
+  local cname="$2"
+  for i in $(seq 1 60); do
+    local status
+    status="$(docker inspect --format='{{.State.Status}}' "${cname}" 2>/dev/null || echo 'missing')"
+    if [[ "${status}" != "running" && "${status}" != "created" ]]; then
+      echo "ERROR: ${label} Kafka KRaft fixture exited before INTERNAL listener became ready (status=${status})" >&2
+      dump_kafka_failure_diagnostics "${label}" "${cname}"
+      exit 1
+    fi
+    if docker exec "${cname}" /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --list >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ "$i" -eq 60 ]]; then
+      echo "ERROR: ${label} Kafka KRaft fixture INTERNAL listener failed to become ready" >&2
+      dump_kafka_failure_diagnostics "${label}" "${cname}"
+      exit 1
+    fi
+    sleep 1
+  done
+}
+
 safe_remove_owned_container "${PRIMARY_CONTAINER}"
 if [[ "${SKIP_ACL}" != "1" ]]; then
   safe_remove_owned_container "${ACL_CONTAINER}"
@@ -62,8 +98,8 @@ PRIMARY_CMD=(
   -p "127.0.0.1:${PRIMARY_PORT}:${PRIMARY_PORT}"
   -e "KAFKA_NODE_ID=1"
   -e "KAFKA_PROCESS_ROLES=broker,controller"
-  -e "KAFKA_LISTENERS=INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:${PRIMARY_PORT},CONTROLLER://0.0.0.0:9093"
-  -e "KAFKA_ADVERTISED_LISTENERS=INTERNAL://127.0.0.1:29092,EXTERNAL://127.0.0.1:${PRIMARY_PORT}"
+  -e "KAFKA_LISTENERS=INTERNAL://127.0.0.1:29092,EXTERNAL://0.0.0.0:${PRIMARY_PORT},CONTROLLER://127.0.0.1:9093"
+  -e "KAFKA_ADVERTISED_LISTENERS=INTERNAL://127.0.0.1:29092,EXTERNAL://127.0.0.1:${PRIMARY_PORT},CONTROLLER://127.0.0.1:9093"
   -e "KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL"
   -e "KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER"
   -e "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
@@ -90,8 +126,8 @@ if [[ "${SKIP_ACL}" != "1" ]]; then
     -p "127.0.0.1:${ACL_PORT}:${ACL_PORT}" \
     -e "KAFKA_NODE_ID=1" \
     -e "KAFKA_PROCESS_ROLES=broker,controller" \
-    -e "KAFKA_LISTENERS=INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:${ACL_PORT},CONTROLLER://0.0.0.0:9093" \
-    -e "KAFKA_ADVERTISED_LISTENERS=INTERNAL://127.0.0.1:29092,EXTERNAL://127.0.0.1:${ACL_PORT}" \
+    -e "KAFKA_LISTENERS=INTERNAL://127.0.0.1:29092,EXTERNAL://0.0.0.0:${ACL_PORT},CONTROLLER://127.0.0.1:9093" \
+    -e "KAFKA_ADVERTISED_LISTENERS=INTERNAL://127.0.0.1:29092,EXTERNAL://127.0.0.1:${ACL_PORT},CONTROLLER://127.0.0.1:9093" \
     -e "KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL" \
     -e "KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER" \
     -e "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT" \
@@ -108,16 +144,7 @@ if [[ "${SKIP_ACL}" != "1" ]]; then
 fi
 
 # Wait for primary broker INTERNAL listener readiness and pre-create synthetic test topic.
-for i in $(seq 1 60); do
-  if docker exec "${PRIMARY_CONTAINER}" /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --list >/dev/null 2>&1; then
-    break
-  fi
-  if [[ "$i" -eq 60 ]]; then
-    echo "ERROR: primary Kafka KRaft fixture INTERNAL listener failed to become ready" >&2
-    exit 1
-  fi
-  sleep 1
-done
+wait_for_kafka_internal_listener "primary" "${PRIMARY_CONTAINER}"
 
 docker exec "${PRIMARY_CONTAINER}" /opt/kafka/bin/kafka-topics.sh \
   --bootstrap-server 127.0.0.1:29092 \
@@ -133,6 +160,7 @@ for i in $(seq 1 15); do
   fi
   if [[ "$i" -eq 15 ]]; then
     echo "ERROR: primary Kafka EXTERNAL listener 127.0.0.1:${PRIMARY_PORT} unreachable" >&2
+    dump_kafka_failure_diagnostics "primary" "${PRIMARY_CONTAINER}"
     exit 1
   fi
   sleep 1
@@ -140,16 +168,7 @@ done
 
 # Wait for ACL-enforced broker INTERNAL listener, create denied topic, and apply DENY WRITE ACL.
 if [[ "${SKIP_ACL}" != "1" ]]; then
-  for i in $(seq 1 60); do
-    if docker exec "${ACL_CONTAINER}" /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --list >/dev/null 2>&1; then
-      break
-    fi
-    if [[ "$i" -eq 60 ]]; then
-      echo "ERROR: ACL-enforced Kafka KRaft fixture INTERNAL listener failed to become ready" >&2
-      exit 1
-    fi
-    sleep 1
-  done
+  wait_for_kafka_internal_listener "ACL-enforced" "${ACL_CONTAINER}"
 
   docker exec "${ACL_CONTAINER}" /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server 127.0.0.1:29092 \
@@ -171,6 +190,7 @@ if [[ "${SKIP_ACL}" != "1" ]]; then
     fi
     if [[ "$i" -eq 15 ]]; then
       echo "ERROR: ACL Kafka EXTERNAL listener 127.0.0.1:${ACL_PORT} unreachable" >&2
+      dump_kafka_failure_diagnostics "ACL-enforced" "${ACL_CONTAINER}"
       exit 1
     fi
     sleep 1

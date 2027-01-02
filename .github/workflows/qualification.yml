@@ -67,7 +67,7 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
-      - uses: actions/setup-node@6044e13b5dc448478fd5baf05154b17699197238 # v6.2.0
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version: "22"
       - name: Run offline checks, OpenAPI lint, govulncheck v1.9.0 and kubeconform v0.7.0
