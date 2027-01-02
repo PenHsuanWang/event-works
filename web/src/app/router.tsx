@@ -3,6 +3,7 @@ import { useAuth } from '../auth/AuthContext';
 import type { PortalRuntimeConfig } from '../config/runtimeConfig';
 import { OidcCallbackPage } from '../features/auth/OidcCallbackPage';
 import { SignInPage } from '../features/auth/SignInPage';
+import { JobDetailPage } from '../features/jobs/JobDetailPage';
 import { JobsListPage } from '../features/jobs/JobsListPage';
 import { OverviewPage } from '../features/overview/OverviewPage';
 import { PipelinesPage } from '../features/pipelines/PipelinesPage';
@@ -59,7 +60,7 @@ export function AppRoutes({ config }: { config: PortalRuntimeConfig }) {
           <Route path="/overview" element={<OverviewPage />} />
           <Route path="/pipelines" element={<PipelinesPage />} />
           <Route path="/jobs" element={<JobsListPage />} />
-          <Route path="/jobs/:jobId" element={<PlaceholderView title="Job Detail" />} />
+          <Route path="/jobs/:jobId" element={<JobDetailPage />} />
           <Route path="/publications" element={<PlaceholderView title="Publications" />} />
           <Route path="/publications/:eventId" element={<PlaceholderView title="Publication Detail" />} />
           <Route
